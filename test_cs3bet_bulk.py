@@ -30,11 +30,13 @@ class PlannerTests(unittest.TestCase):
         self.assertGreater(Decimal(plan['highest_planned_coefficient']),Decimal('29.9'))
         self.assertGreater(len({len(i['legs']) for i in plan['items']}),1)
         self.assertEqual(len({i['account'] for i in plan['items']}),25)
-        for i,item in enumerate(plan['items']):
+        priorities = [(Decimal(item['coefficient']), Decimal(item['stake'])) for item in plan['items']]
+        self.assertEqual(priorities, sorted(priorities, reverse=True))
+        self.assertEqual(plan['items'][0]['account'], 'acc00')
+        for item in plan['items']:
             self.assertLessEqual(Decimal(item['coefficient']),30)
             self.assertLessEqual(Decimal(item['stake']),50000)
-            self.assertEqual(item['variant'],i%plan['variant_count']+1)
-            self.assertEqual(item['round'],i//plan['variant_count']+1)
+            self.assertIn(item['variant'], range(1, plan['variant_count'] + 1))
             self.assertEqual(len({leg['match_id'] for leg in item['legs']}),len(item['legs']))
         maxima,totals=[],[]
         for outcome in itertools.product(('1','2'),repeat=8):
@@ -280,7 +282,7 @@ class BulkTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status,409)
 
 
-    async def test_parallel_queue_continues_after_explicit_rejection(self):
+    async def test_priority_queue_continues_after_explicit_rejection(self):
         self.bulk.parallelism=3;self.bulk.continue_on_error=True
         active=0;maximum=0;sent=[]
         async def submit(name,client,stake,picks,state):
@@ -295,7 +297,7 @@ class BulkTests(unittest.IsolatedAsyncioTestCase):
             if name=='acc00':return web.json_response({'ok':False,'status':400,'error':'Отклонено: лимит','response':{'success':False}})
             return result
         self.bulk.submit=guarded;plan=await self.plan();await self.bulk.start(Request({'plan_id':plan['id']}));await self.bulk.task
-        self.assertEqual(maximum,3)
+        self.assertEqual(maximum,1)
         self.assertEqual(len(sent),len(set(sent)))
         self.assertEqual(len(sent),8)
         self.assertEqual(self.bulk.job['items'][0]['state'],'rejected')

@@ -21,6 +21,18 @@ import unsub
 
 
 class ScheduleTests(unittest.TestCase):
+    def test_running_job_has_wait_for_each_queued_account(self):
+        items = [
+            {'account': 'one', 'delay': 30, 'at': 30, 'state': 'wait', 'note': '', 'until': 1030},
+            {'account': 'two', 'delay': 30, 'at': 60, 'state': 'queue', 'note': ''},
+            {'account': 'three', 'delay': 30, 'at': 90, 'state': 'queue', 'note': ''},
+        ]
+        job = {'id': 'id', 'link': 'https://t.me/example/1', 'title': 'Пост 1',
+               'status': 'running', 'items': items, 'total': 90, 'started': 1000}
+        with patch('channels.time.time', return_value=1005):
+            public = channels.ChannelJoiner._pub(job)
+        self.assertEqual([item['wait_left'] for item in public['items']], [25, 55, 85])
+
     @staticmethod
     def moscow(day, hour, minute=0):
         return datetime(2026, 11, day, hour, minute, tzinfo=timezone(timedelta(hours=3))).timestamp()
@@ -379,6 +391,12 @@ class EligibilityTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await plan_options.wait_before_action(joiner._action_extra(job,item)))
         with patch('multi.time.time',return_value=deadline):
             self.assertTrue(await plan_options.wait_before_action(joiner._action_extra(job,job['items'][0])))
+        flags['one'] = 'public'
+        with (patch.object(joiner, '_run', AsyncMock()), patch('multi.random.randrange', return_value=99)):
+            capped = await joiner.start_giveaway('capped', 'https://t.me/example/12', [], deadline, True, account_limit=1)
+            await capped['task']
+        self.assertEqual(len(capped['items']), 1)
+        self.assertIn(capped['items'][0]['account'], ('one', 'two'))
 
     async def test_subentry_subscribes_and_visits_posts_in_order(self):
         accounts = {'a': client()}
@@ -419,6 +437,57 @@ class EligibilityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(calls,[('sub','second'),('sub','first'),('view',('second',22)),
                                 ('react',('second',22),'👍'),('button',('second',22)),
                                 ('view',('first',11)),('button',('first',11))])
+
+    async def test_giveaway_participates_in_linked_post_before_the_source(self):
+        connected = client()
+        connected.get_messages.return_value = NS(reply_markup=types.ReplyInlineMarkup([
+            types.KeyboardInlineButtonRow([
+                types.KeyboardInlineButton('Участвовать', types.InlineButtonTypeCallback(b'enter')),
+            ]),
+        ]))
+        joiner = multi.MultiJoiner(lambda: {'one': connected})
+        joiner.account_metadata = lambda name: {'flag': 'public'}
+        cutoff = time.time() + 900
+        dependency = {'link': 'https://t.me/linked/15', 'channels': ['@shared'], 'deadline': cutoff, 'heart': True}
+        with (patch.object(joiner, '_run', AsyncMock()),
+              patch('multi.random.randrange', return_value=99)):
+            job = await joiner.start_giveaway('root', 'https://t.me/example/12', ['@shared', '@other'],
+                                             cutoff + 600, False, [dependency])
+            await job['task']
+        self.assertEqual(job['extra']['giveaway_deadline'], cutoff)
+        calls = []
+
+        async def join(_, kind, target, extra):
+            self.assertTrue(extra['require_membership'])
+            calls.append(('join', target))
+            return 'ok', 'подписка'
+
+        async def view(_, kind, target, extra):
+            calls.append(('view', tuple(target)))
+            return 'ok', 'просмотр'
+
+        async def press(_, channel, mid, extra):
+            calls.append(('press', (channel, mid), extra['giveaway_heart']))
+            return 'ok', 'участие'
+
+        with (patch.object(multi.ChannelJoiner, '_join', new=join),
+              patch.object(multi.ViewsJoiner, '_join', new=view),
+              patch.object(multi, 'click_first_button', new=press),
+              patch('multi.random.uniform', return_value=0)):
+            status, _ = await joiner._steps(job, job['items'][0], connected, job['key'])
+        self.assertEqual(status, 'ok')
+        self.assertEqual(calls, [('join', 'linked'), ('join', 'shared'), ('view', ('linked', 15)),
+                                 ('press', ('linked', 15), True), ('join', 'example'), ('join', 'other'),
+                                 ('view', ('example', 12)), ('press', ('example', 12), False)])
+
+        with (patch.object(multi.ChannelJoiner, '_join', AsyncMock(return_value=('ok', 'подписка'))) as joined,
+              patch.object(multi.ViewsJoiner, '_join', AsyncMock(return_value=('ok', 'просмотр'))),
+              patch.object(multi, 'click_first_button', AsyncMock(return_value=('err', 'кнопка недоступна'))) as pressed,
+              patch('multi.random.uniform', return_value=0)):
+            status, _ = await joiner._steps(job, job['items'][0], connected, job['key'])
+        self.assertEqual(status, 'err')
+        self.assertEqual([call.args[2] for call in joined.await_args_list], ['linked', 'shared'])
+        pressed.assert_awaited_once()
 
     async def test_reposts_forward_once_to_each_selected_accounts_saved_messages(self):
         clients = {'first': client(), 'second': client()}

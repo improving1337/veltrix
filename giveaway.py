@@ -10,6 +10,10 @@ DEADLINE = re.compile(r"\b(?:итог\w*|заверш\w*|оконч\w*|резу�
 DATE = re.compile(r"(?<!\d)(\d{1,2})[./](\d{1,2})(?:[./](\d{4}|\d{2})(?!\d))?(?![\d./])(?:[ \t]*(?:в[ \t]*)?(\d{1,2}):(\d{2}))?")
 RELATIVE = re.compile(r"\bчерез\s+(\d{1,3})\s*(день|дня|дней|сутки|суток|час\w*|минут\w*)\b", re.I)
 CHANNEL = re.compile(r"(?<![\w./])(?:https?://)?(?:t\.me|telegram\.me)/(?:\+[-_\w]+|joinchat/[-_\w]+|[A-Za-z][A-Za-z0-9_]{3,})(?![\w/])|(?<![\w@])@[A-Za-z][A-Za-z0-9_]{3,}", re.I)
+POST = re.compile(r'(?<![\w./])(?:https?://)?(?:t\.me|telegram\.me)/([A-Za-z][A-Za-z0-9_]{3,})/(\d+)(?![\w/])', re.I)
+PARTICIPATE = r'\b(?:поучаств\w*|участв(?:овать|уй\w*)|прин(?:ять|ими\w*)\s+участие)\b'
+BOT_START = r'\b(?:запуст\w*|старт\w*|откр\w*|перей\w*)\b[^\n,.]{0,40}\bбот\w*'
+CONDITION = re.compile(rf'(?P<bot>{BOT_START})|(?P<join>{JOIN.pattern})|(?P<entry>{PARTICIPATE})|(?:{PRESS.pattern}|{DEADLINE.pattern})', re.I)
 
 
 def relative_offset(match):
@@ -50,28 +54,29 @@ def select_button(buttons, heart):
     return candidates[0] if len(candidates) == 1 else None
 
 
-def read_giveaway(text, published, buttons):
+def read_giveaway(text, published, buttons, *, fallback_deadline=None):
     text = text.translate({0x200b: None, 0x2060: None, 0xfeff: None})
     press = PRESS.search(text)
-    if not (GIVEAWAY.search(text) and press):
+    if not buttons and not (GIVEAWAY.search(text) and press):
         return None
-    heart = "❤" in press.string[press.end():].split("\n", 1)[0]
+    heart = bool(press and "❤" in text[press.end():].split("\n", 1)[0])
     if select_button(buttons, heart) is None:
         return {"status":"skipped", "note":"Не удалось однозначно определить кнопку" + (" ❤️" if heart else "")}
-    channels = []
-    collecting = False
-    for line in text.splitlines():
-        if JOIN.search(line):
-            collecting = True
-        elif PRESS.search(line) or DEADLINE.search(line):
-            collecting = False
-        if collecting:
-            links = CHANNEL.findall(line)
-            channels.extend(link if link.startswith(("@", "http")) else "https://" + link for link in links)
-    channels = list(dict.fromkeys(channels))
+    channels, related = [], []
+    conditions = list(CONDITION.finditer(text))
+    boundaries = [condition.start() for condition in conditions[1:]] + [len(text)]
+    for condition, end in zip(conditions, boundaries):
+        clause = text[condition.end():end]
+        if condition.lastgroup == 'join':
+            links = CHANNEL.findall(POST.sub('', clause))
+            channels.extend(link if link.lower().startswith(("@", "http")) else "https://" + link for link in links)
+        elif condition.lastgroup == 'entry':
+            related.extend(f'https://t.me/{channel.lower()}/{int(mid)}' for channel, mid in POST.findall(clause))
     if JOIN.search(text) and not channels:
         return {"status":"skipped", "note":"В условиях подписки нет ссылок на каналы"}
-    deadline = giveaway_deadline(text, published)
+    deadline = giveaway_deadline(text, published) or fallback_deadline
     if deadline is None:
         return {"status":"skipped", "note":"Не удалось определить срок"}
-    return {"status":"pending", "channels":channels, "deadline":deadline.isoformat(), "heart":heart}
+    skipped = ["Запуск бота"] if any(condition.lastgroup == 'bot' for condition in conditions) else []
+    return {"status":"pending", "channels":list(dict.fromkeys(channels)), "skipped_conditions":skipped,
+            "related":list(dict.fromkeys(related)), "deadline":deadline.isoformat(), "heart":heart}

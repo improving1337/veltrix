@@ -7,7 +7,7 @@ import SortableTable from './tables'
 import {Dialog} from '@dashral/ui/components/dialog'
 import {Input} from '@dashral/ui/components/input'
 import {accountPath,connected,del,moscow,patch,post,useAction,useData,url} from './api'
-import {AccountPicker,Empty,FormActions,Loading,Problem,useConfirm} from './ui'
+import {AccountPicker,Empty,FormActions,Loading,Picker,Problem,useConfirm} from './ui'
 import {PageHeader} from './page-header'
 
 const recordLabel=record=>record.username?'@'+record.username:record.name
@@ -173,6 +173,9 @@ function VpnSettings({settings,refresh}) {
       })
     }}>
       <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
+        <Picker label="Метка аккаунтов для VPN" value={form.account_flag||'default'}
+          items={[[ 'default','Общий и Публичный'],['general','Общий'],['autopilot','Автопилот'],['public','Публичный']]}
+          onValueChange={value=>change('account_flag',value==='default'?'':value)}/>
         {[['channel','Канал для подписки'],['bot','Бот'],['host','Домен ссылки'],['poll_delay','Пауза между проверками, с',1,30],['attempts','Количество попыток',1,10]].map(([key,label,min,max])=>
           <Input key={key} label={label} value={form[key]} type={min?'number':'text'} min={min} max={max} onChange={event=>change(key,event.target.value)} required={key!=='channel'}/>)}
       </div>

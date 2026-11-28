@@ -56,11 +56,28 @@ def rich_content(message):
     return '\n'.join(lines), buttons
 
 
-def giveaway_buttons(message, article_buttons):
+def inline_buttons(message, article_buttons):
     markup = getattr(message, 'reply_markup', None)
     rows = ([row.buttons for row in markup.rows] if isinstance(markup, types.ReplyInlineMarkup)
             else getattr(message, 'buttons', None))
-    candidates = [button for row in (rows or []) for button in row] + article_buttons
-    return [button for button in candidates
+    return [button for row in (rows or []) for button in row] + article_buttons
+
+
+def action_buttons(buttons):
+    return [button for button in buttons
             if isinstance(getattr(button, 'type', None), types.InlineButtonTypeCallback)
             and not button.type.requires_password]
+
+
+def giveaway_buttons(message, article_buttons):
+    return action_buttons(inline_buttons(message, article_buttons))
+
+
+def button_post_kind(buttons):
+    if action_buttons(buttons):
+        return 'giveaway'
+    if any(isinstance(getattr(button, 'type', None),
+                      (types.InlineButtonTypeUrl, types.InlineButtonTypeUrlAuth, types.InlineButtonTypeWebView))
+           for button in buttons):
+        return 'ad'
+    return None

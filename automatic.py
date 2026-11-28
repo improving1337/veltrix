@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from time import monotonic
+from types import SimpleNamespace
 from weakref import WeakValueDictionary
 
 import aiohttp
@@ -25,12 +26,13 @@ from giveaway import read_giveaway
 from telethon import functions, types
 from telethon.helpers import add_surrogate, del_surrogate
 from telethon.errors import ChannelPrivateError, FloodPremiumWaitError, FloodWaitError, UserNotParticipantError
-from telegram_content import giveaway_buttons, rich_content
+from telegram_content import action_buttons, button_post_kind, inline_buttons, rich_content
 
 # Activity at 00:00 through 23:00 Moscow time, on a relative scale.
 DEFAULT_VIEW_ACTIVITY = [43, 29, 20, 13, 12, 15, 26, 47, 73, 80, 75, 67,
                          64, 66, 64, 66, 73, 81, 91, 100, 98, 88, 73, 57]
 DEFAULT_VIEW_DAY2_PCT = 10
+DEFAULT_MORNING_PEAK = 8.5
 VIEW_HOURS = 48
 VIEW_SHAPE_SPREAD = .07
 MOSCOW = timezone(timedelta(hours=3))
@@ -44,7 +46,8 @@ DEFAULT_PROMPT = 'Подбирай реакции по содержанию но
 INTENSITY_RATIOS = {'low': 0.25, 'normal': 0.5, 'high': 0.85}
 LOG = logging.getLogger(__name__)
 POST_SETTINGS = ('hours', 'max_views', 'max_reactions', 'execute_plan', 'views_enabled',
-                 'allowed_reactions', 'reaction_prompt', 'subscribers_only', 'view_activity', 'view_day2_pct', 'view_mode', 'giveaway_entries')
+                 'allowed_reactions', 'reaction_prompt', 'subscribers_only', 'view_activity', 'view_day2_pct',
+                 'view_mode', 'morning_peak', 'opening_views_pct', 'giveaway_entries', 'giveaway_limit')
 EMOJI_PATTERN = r'[\U0001f000-\U0001faff\u2600-\u27bf]\ufe0f?'
 REACTION_POLICY_VERSION = 3
 VIEW_MODES = ('legacy', 'realistic')
@@ -120,6 +123,8 @@ def reaction_system_prompt(allowed, max_reactions, guidance, needs_vote_analysis
         'Верни строго JSON с sentiment=positive|sad|angry|critical|neutral, intensity=low|normal|high, '
         'reactions=[{"emoji":"...","count":1}], reason, repost_caption, post_kind=ad|news и '
         'repost_priority=routine|notable|major|exceptional. '
+        'В reason кратко объясни выбор и в reaction_reasons укажи по одной причине для каждого эмодзи '
+        'в виде объекта {"❤️":"причина","👍":"причина"}. '
         'Оцени вероятность, что публикацией захотят поделиться, по содержанию, независимо от реакций. '
         'routine: рядовая сводка, обычная реклама или пост без нового существенного факта. '
         'notable: яркий результат или заметная новость. major: событие с последствиями для будущего, '
@@ -353,12 +358,28 @@ def validated_reaction_plan(data, configured_max, allowed=None):
             proportions.setdefault('❤️', 0)
     allocation = reaction_allocation(configured_max, proportions, heart_dominant)
     result = [{'emoji': e, 'count': n} for e, n in allocation.items() if n > 0]
+    raw_reasons = data.get('reaction_reasons')
+    reaction_reasons = ({EMOJI_ALIASES.get(emoji, emoji): text.strip()[:250] for emoji, text in raw_reasons.items()
+                         if isinstance(emoji, str) and isinstance(text, str) and text.strip()}
+                        if isinstance(raw_reasons, dict) else {})
+    explanations = {}
+    for item in result:
+        emoji = item['emoji']
+        explanation = reaction_reasons.get(emoji)
+        if not explanation and emoji == '❤️':
+            explanation = 'Основная положительная реакция по правилам канала.'
+        if not explanation and kind == 'poll':
+            explanation = 'Вариант голосования из текста поста.'
+        if not explanation and kind == 'ad':
+            explanation = 'Часть реакций на рекламную публикацию.'
+        if explanation:
+            explanations[emoji] = explanation
     result.sort(key=lambda x: -x['count'])
     return {
         'status': 'ok', 'policy_version': REACTION_POLICY_VERSION, 'reactions': result, 'total': sum(x['count'] for x in result),
         'limit': configured_max, 'intensity': intensity, 'sentiment': sentiment, 'post_kind': kind,
         'proportions': proportions, 'heart_dominant': heart_dominant,
-        'reason': reason,
+        'reason': reason, 'reaction_reasons': explanations,
         'repost_caption': str(data.get('repost_caption', ''))[:500],
     }
 
@@ -477,7 +498,7 @@ def reaction_snapshot(msg):
     return total, result
 
 
-def view_curve(published, activity, rng=random):
+def view_curve(published, activity, rng=random, *, morning_peak=DEFAULT_MORNING_PEAK):
     """Integrate a smooth activity profile over post-age hours."""
     local = published.astimezone(MOSCOW)
     hour = (local.hour * 3600 + local.minute * 60 + local.second) / 3600
@@ -488,7 +509,7 @@ def view_curve(published, activity, rng=random):
         return x * x * (3 - 2 * x)
 
     night = ease((evening_hour + 2.5) / 2.5) * ease((7 - evening_hour) / 2.5)
-    peak_age = 8.5 + rng.uniform(-.5, .5) - evening_hour
+    peak_age = morning_peak + rng.uniform(-.5, .5) - evening_hour
     width = rng.uniform(1.15, 1.85)
     activity_scale = max(activity)
     variation = [rng.uniform(-VIEW_SHAPE_SPREAD, VIEW_SHAPE_SPREAD) for _ in range(17)]
@@ -521,13 +542,17 @@ def view_day_totals(total, day2_pct):
     return apportion(total, [100 - day2_pct, day2_pct])
 
 
-def validate_view_profile(activity, percent):
+def validate_view_profile(activity, percent, morning_peak=DEFAULT_MORNING_PEAK, opening=None):
     if (not isinstance(activity, list) or len(activity) != 24 or any(
             type(value) not in (int, float) or not 0 <= value <= 100 for value in activity)
             or not any(activity)):
         raise ValueError('Укажи 24 значения активности от 0 до 100, хотя бы одно выше нуля')
     if type(percent) is not int or not 0 <= percent <= 100:
         raise ValueError('Доля просмотров на вторые сутки должна быть целым числом от 0 до 100')
+    if type(morning_peak) not in (int, float) or not 0 <= morning_peak < 24:
+        raise ValueError('Укажите время утреннего пика по МСК')
+    if opening is not None and (type(opening) is not int or not 0 <= opening <= 100):
+        raise ValueError('Доля первого часа должна быть целым числом от 0 до 100')
 
 
 def validate_legacy_hours(hours):
@@ -538,9 +563,15 @@ def validate_legacy_hours(hours):
         raise ValueError('Сумма долей должна быть 100%')
 
 
-def view_counts(total, weights, day2_pct):
+def view_counts(total, weights, day2_pct, opening_pct=None):
     first, second = view_day_totals(total, day2_pct)
-    return apportion(first, weights[:24]) + apportion(second, weights[24:])
+    if opening_pct is None:
+        day_one = apportion(first, weights[:24])
+    else:
+        opening = min(first, (total * opening_pct + 50) // 100)
+        later = weights[1:24]
+        day_one = [opening, *apportion(first - opening, later if any(later) else [1] * 23)]
+    return day_one + apportion(second, weights[24:])
 
 
 def view_window(post):
@@ -598,7 +629,7 @@ MAX_ACTIONS_PER_TICK = 4
 MAX_PARALLEL_ACTIONS = 3
 
 
-def timed_slots(total, weights, published, now, *, day2_pct=None, retained=(), deadline=None):
+def timed_slots(total, weights, published, now, *, day2_pct=None, retained=(), deadline=None, opening_pct=None):
     """Spread new actions through the future part of the publication window."""
     published = parse_timestamp(published)
     window = len(weights)
@@ -631,6 +662,12 @@ def timed_slots(total, weights, published, now, *, day2_pct=None, retained=(), d
             apportion(first, remaining[:24] if any(remaining[:24]) else fractions[:24])
             + apportion(second, remaining[24:] if any(remaining[24:]) else fractions[24:])
         )
+        if opening_pct is not None and fractions[0] and any(fractions[1:24]):
+            first_end = published + timedelta(hours=1)
+            kept = sum((parse_timestamp(a.get('due')) or end) < first_end for a in retained)
+            opening = min(first, max(0, ((total + len(retained)) * opening_pct + 50) // 100 - kept))
+            later = remaining[1:24] if any(remaining[1:24]) else fractions[1:24]
+            by_hour[:24] = [opening, *apportion(first - opening, later)]
     slots = []
     for h, count in enumerate(by_hour):
         if count <= 0:
@@ -714,6 +751,7 @@ class Monitor:
             'hours': DEFAULT_HOURS.copy(), 'view_activity': DEFAULT_VIEW_ACTIVITY.copy(),
             'view_day2_pct': DEFAULT_VIEW_DAY2_PCT, 'view_mode': 'legacy', 'max_views': 0, 'max_reactions': 0,
             'execute_plan': False, 'views_enabled': True, 'subscribers_only': False, 'giveaway_entries': False,
+            'giveaway_limit': 0, 'morning_peak': DEFAULT_MORNING_PEAK, 'opening_views_pct': None,
             'allowed_reactions': list(ALLOWED_EMOJI), 'reaction_prompt': DEFAULT_PROMPT,
             'posts': [], 'subscriber_roster': None,
         }
@@ -761,6 +799,7 @@ class Monitor:
         self.membership_cache = {}
         self.giveaway_order = None
         self.stop_giveaway_order = None
+        self.public_account_count = lambda: 0
         self.roster_lock = asyncio.Lock()
         self.reactions_cache = None
         migrated = False
@@ -1021,8 +1060,9 @@ class Monitor:
         if window == VIEW_HOURS:
             curve = post['view_curve']
             percent = settings['view_day2_pct']
-            result['model_view_hours'] = view_counts(result['view_target'], curve, percent)
-            result['model_view_shares'] = view_counts(1000, curve, percent)
+            opening = settings.get('opening_views_pct')
+            result['model_view_hours'] = view_counts(result['view_target'], curve, percent, opening)
+            result['model_view_shares'] = view_counts(1000, curve, percent, opening)
         else:
             result['model_view_hours'] = apportion(result['view_target'], settings['hours'])
             result['model_view_shares'] = [x * 10 for x in settings['hours']]
@@ -1185,10 +1225,16 @@ class Monitor:
         post['samples'] = samples[-2400:]
 
     def add_post(self, message, now):
+        post = self.build_post(message, now, self.capture_settings())
+        self.state['posts'].append(post)
+        return post
+
+    def build_post(self, message, now, settings, *, testing=False):
         raw_text = getattr(message, 'message', '') or ''
         article_text, article_buttons = rich_content(message)
         text = article_text or raw_text
-        settings = self.capture_settings()
+        buttons = inline_buttons(message, article_buttons)
+        button_kind = button_post_kind(buttons)
         post = {
             'post_id': int(message.id),
             'post_text': article_text or text_with_links(raw_text, getattr(message, 'entities', None)),
@@ -1204,10 +1250,14 @@ class Monitor:
                            {'status': 'unavailable', 'message': 'Для анализа DeepSeek нужен текст новости'}),
             'samples': [], 'missing': False,
         }
+        if button_kind:
+            post['button_kind'] = button_kind
+            post['reaction_context']['post_kind'] = button_kind
+            if button_kind == 'ad':
+                post['reaction_context']['repost_priority'] = 'routine'
         published = parse_timestamp(post['post_date'])
-        if published and settings["giveaway_entries"] and settings["execute_plan"]:
-            buttons = giveaway_buttons(message, article_buttons)
-            entry = read_giveaway(post["post_text"], published, buttons)
+        if published and button_kind != 'ad' and (testing or settings["giveaway_entries"] and settings["execute_plan"]):
+            entry = read_giveaway(post["post_text"], published, action_buttons(buttons))
             if entry is not None:
                 post["giveaway"] = entry
         poll = native_poll(message, published)
@@ -1215,10 +1265,9 @@ class Monitor:
             post['poll'] = poll
             post['suggestion'] = None
         if settings['view_mode'] == 'realistic':
-            post['view_curve'] = view_curve(published, settings['view_activity'])
+            post['view_curve'] = view_curve(published, settings['view_activity'], morning_peak=settings['morning_peak'])
             post['reaction_timing'] = 'realistic'
         self.sample_message(post, message, now)
-        self.state['posts'].append(post)
         return post
 
     def needs_analysis(self, post, now=None):
@@ -1258,7 +1307,57 @@ class Monitor:
         task.add_done_callback(lambda t, pid=post_id:
             self.analysis_tasks.pop(pid, None) if self.analysis_tasks.get(pid) is t else None)
 
-    async def queue_giveaways(self):
+    async def giveaway_dependencies(self, reader, root_link, entry):
+        """Resolve a prerequisite once and place it after its own dependencies."""
+        from posts import parse_post_link
+
+        def key(link):
+            _, (channel, mid) = parse_post_link(link)
+            return channel.lower(), mid
+
+        root = key(root_link)
+        visiting, resolved = {root}, set()
+        dependencies = []
+
+        async def visit(link, parent_deadline):
+            identity = key(link)
+            if identity in visiting:
+                raise ValueError(f'Цикл связанных розыгрышей · {link}')
+            if identity in resolved:
+                return
+            visiting.add(identity)
+            channel, mid = identity
+            try:
+                message = await reader.get_messages(channel, ids=mid)
+            except (ValueError, ChannelPrivateError, UserNotParticipantError) as exc:
+                raise ValueError(f'Связанный пост недоступен · {link}') from exc
+            if not message or isinstance(message, types.MessageEmpty) or not getattr(message, 'date', None):
+                raise ValueError(f'Связанный пост недоступен · {link}')
+            article_text, article_buttons = rich_content(message)
+            text = article_text or text_with_links(getattr(message, 'message', '') or '', getattr(message, 'entities', None))
+            buttons = inline_buttons(message, article_buttons)
+            callbacks = action_buttons(buttons)
+            related_entry = (read_giveaway(text, message.date, callbacks, fallback_deadline=parent_deadline)
+                             if callbacks else None)
+            if related_entry is None or related_entry['status'] != 'pending':
+                note = related_entry['note'] if related_entry else 'нет кнопки участия'
+                raise ValueError(f'Связанный розыгрыш · {link} · {note}')
+            deadline = parse_timestamp(related_entry['deadline'])
+            if deadline <= utc_now():
+                raise ValueError(f'Срок связанного розыгрыша истёк · {link}')
+            for next_link in related_entry['related']:
+                await visit(next_link, min(deadline, parent_deadline))
+            dependencies.append({'link': link, 'channels': related_entry['channels'],
+                                 'deadline': deadline.timestamp(), 'heart': related_entry['heart'],
+                                 'skipped_conditions': related_entry.get('skipped_conditions', [])})
+            visiting.remove(identity)
+            resolved.add(identity)
+
+        for link in entry['related']:
+            await visit(link, parse_timestamp(entry['deadline']))
+        return dependencies
+
+    async def queue_giveaways(self, reader=None):
         if not self.giveaway_order:
             return
         channel = self.state["channel"]
@@ -1278,11 +1377,19 @@ class Monitor:
             link = f"{channel}/{post['post_id']}"
             order_id = hashlib.sha256(("giveaway:" + link.lower()).encode()).hexdigest()[:32]
             try:
-                job = await self.giveaway_order(order_id, link, entry["channels"], deadline.timestamp(), entry["heart"])
+                dependencies = (await self.giveaway_dependencies(reader or self.client(random_reader=True), link, entry)
+                                if entry.get('related') else [])
+                job = await self.giveaway_order(order_id, link, entry["channels"], deadline.timestamp(),
+                                                entry["heart"], dependencies, self.post_settings(post).get('giveaway_limit', 0))
             except ValueError as exc:
                 entry.update(status="skipped", note=str(exc))
             else:
-                entry.update(status="queued", order_id=order_id, account_count=len(job["items"]))
+                entry.update(status="queued", order_id=order_id, account_count=len(job["items"]),
+                             related_count=len(dependencies))
+                if dependencies:
+                    first_deadline = min(item['deadline'] for item in dependencies)
+                    if first_deadline < deadline.timestamp():
+                        entry['schedule_deadline'] = datetime.fromtimestamp(first_deadline, MOSCOW).isoformat()
             self.save()
 
     async def refresh(self, sample_stats=True):
@@ -1336,7 +1443,7 @@ class Monitor:
                         analyses_started = True
                 if analyses_started:
                     self.save()
-                await self.queue_giveaways()
+                await self.queue_giveaways(client)
                 await self.dispatch_actions()
             except asyncio.CancelledError:
                 raise
@@ -1346,8 +1453,8 @@ class Monitor:
                 self.save()
                 LOG.warning('Channel monitoring: %s', exc)
 
-    async def channel_reactions(self):
-        channel = self.state['channel']
+    async def channel_reactions(self, channel=None):
+        channel = channel or self.state['channel']
         now = asyncio.get_running_loop().time()
         if self.reactions_cache and self.reactions_cache[0] == channel and self.reactions_cache[1] > now:
             return self.reactions_cache[2]
@@ -1373,8 +1480,9 @@ class Monitor:
         if 'repost_pct' in post and post['repost_pct'] is None:
             post['repost_pct'] = repost_percent(post['post_text'], data)
 
-    async def analyze(self, post_id):
-        post = self.find_post(post_id)
+    async def analyze(self, post_id, *, test_post=None, test_channel=None):
+        testing = test_post is not None
+        post = test_post if testing else self.find_post(post_id)
         if not post:
             return
         settings = self.post_settings(post)
@@ -1389,15 +1497,31 @@ class Monitor:
         poll = post.get('poll')
         needs_vote_analysis = poll_open(post, utc_now()) and not poll['weights']
         local_policy = context.get('post_kind') in ('poll', 'ad')
-        missing_key = not key and not local_policy and not poll
+        missing_key = not key and not local_policy and not poll and not testing
+        if testing:
+            post['analysis_source'] = 'local'
+
+        async def complete(suggestion):
+            result = post if testing else self.find_post(post_id)
+            if result is not None and not result.get('missing'):
+                result['suggestion'] = suggestion
+                if not testing:
+                    self.save()
+                    await self.dispatch_actions()
+
         reaction_error = None
         try:
-            available = await self.channel_reactions() if max_reactions and (not missing_key or settings['execute_plan']) else set()
-        except Exception:
-            reaction_error = {'status': 'unavailable', 'reason_code': 'reaction_permissions',
-                              'retry_at': (utc_now() + timedelta(minutes=1)).isoformat(),
-                              'message': 'Не удалось проверить разрешённые реакции канала'}
             available = set()
+            if max_reactions and (not missing_key or settings['execute_plan']):
+                available = await (self.channel_reactions(test_channel) if testing else self.channel_reactions())
+        except Exception:
+            if testing:
+                post['analysis_note'] = 'Не удалось прочитать реакции Telegram. Использованы настройки канала в панели.'
+                available = set(settings['allowed_reactions'])
+            else:
+                reaction_error = {'status': 'unavailable', 'reason_code': 'reaction_permissions',
+                                  'retry_at': (utc_now() + timedelta(minutes=1)).isoformat(),
+                                  'message': 'Не удалось проверить разрешённые реакции канала'}
         # Telegram can use U+2764 without the variation selector. Keep the
         # canonical name in plans and send the spelling the server advertises.
         by_name = {EMOJI_ALIASES.get(raw, raw): raw
@@ -1409,7 +1533,7 @@ class Monitor:
             poll['analysis'] = 'missing_key'
         use_model = bool(key) and (needs_vote_analysis or
                     (context.get('post_kind') != 'ad' and (allowed or needs_repost_analysis)))
-        if ((use_model or missing_key) and settings['execute_plan'] and max_reactions and allowed
+        if (not testing and (use_model or missing_key) and settings['execute_plan'] and max_reactions and allowed
                 and not (post.get('giveaway') or post.get('missing') or post.get('opening_reaction')
                          or (post.get('execution') or {}).get('reactions', {}).get('actions'))):
             starter = validated_reaction_plan(context, 1, allowed)['reactions']
@@ -1420,17 +1544,13 @@ class Monitor:
                 await self.dispatch_actions()
         if missing_key:
             self.set_repost_budget(post, context)
-            post['suggestion'] = reaction_error or {'status': 'unavailable', 'reason_code': 'missing_key',
-                                                    'message': 'Добавь DEEPSEEK_API_KEY в .env для рекомендаций ИИ'}
-            self.save()
-            await self.dispatch_actions()
+            await complete(reaction_error or {'status': 'unavailable', 'reason_code': 'missing_key',
+                                              'message': 'Добавь DEEPSEEK_API_KEY в .env для рекомендаций ИИ'})
             return
         if not use_model:
             self.set_repost_budget(post, context)
             suggestion = validated_reaction_plan(context, max_reactions, allowed)
-            post['suggestion'] = reaction_error or {**suggestion, 'wire_emojis': wire_emojis}
-            self.save()
-            await self.dispatch_actions()
+            await complete(reaction_error or {**suggestion, 'wire_emojis': wire_emojis})
             return
         prompt = reaction_system_prompt(allowed, max_reactions, settings['reaction_prompt'], needs_vote_analysis)
         user_input = post_text
@@ -1467,22 +1587,22 @@ class Monitor:
                 self.set_repost_budget(post, data)
                 suggestion = validated_reaction_plan({**data, **context}, max_reactions, allowed)
                 suggestion['wire_emojis'] = wire_emojis
+                if testing:
+                    post['analysis_source'] = 'deepseek'
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             self.set_repost_budget(post, context)
             if needs_vote_analysis:
                 poll.update(analysis='retry', retry_at=(utc_now() + timedelta(minutes=5)).isoformat())
-            if poll or local_policy:
+            if testing:
+                post['analysis_note'] = 'DeepSeek не ответил. Использованы правила реакций панели.'
+            if poll or local_policy or testing:
                 suggestion = validated_reaction_plan(context, max_reactions, allowed) | {'wire_emojis': wire_emojis}
             else:
                 suggestion = {'status': 'error', 'message': str(exc)[:250]}
         # Post-local result: a newer publication must never steal an older result.
-        post = self.find_post(post_id)
-        if post:
-            post['suggestion'] = reaction_error or suggestion
-            self.save()
-            await self.dispatch_actions()
+        await complete(reaction_error or suggestion)
 
     def update_execution_plan(self, post, service, target, emojis, now, live=None):
         """One action per Telegram user/post/service, including resumed plans.
@@ -1548,9 +1668,12 @@ class Monitor:
                       if self.account_identity(name, client) not in reserved]
         random.shuffle(candidates)  # Do not always choose the first account names.
         needed = min(max(0, target - len(fixed) - len(pending)), len(candidates))
+        opening_pct = settings.get('opening_views_pct') if service == 'views' and new_view_timing else None
         slots = timed_slots(needed, weights, post['post_date'], now, day2_pct=day2_pct,
-                            retained=fixed + pending, deadline=deadline)
-        if slots and service in ('views', 'reactions', 'reposts') and not (fixed or pending):
+                            retained=fixed + pending, deadline=deadline, opening_pct=opening_pct)
+        if (slots and service in ('views', 'reactions', 'reposts') and not (fixed or pending)
+                and not (service == 'views' and day2_pct == 100)
+                and (opening_pct is None or parse_timestamp(slots[0]) < parse_timestamp(post['post_date']) + timedelta(hours=1))):
             slots[0] = now.isoformat()
         new_actions = [
             {'account': name, 'account_id': self.account_identity(name, client),
@@ -1835,12 +1958,17 @@ class Monitor:
         view_mode = payload.get('view_mode', self.state['view_mode'])
         activity = payload.get('view_activity', self.state['view_activity'])
         day2_pct = payload.get('view_day2_pct', self.state['view_day2_pct'])
+        morning_peak = payload.get('morning_peak', self.state['morning_peak'])
+        opening = payload.get('opening_views_pct', self.state['opening_views_pct'])
+        giveaway_limit = payload.get('giveaway_limit', self.state['giveaway_limit'])
         hours = payload.get('hours')
         try:
             if view_mode not in VIEW_MODES:
                 raise ValueError('Выбери «Легаси» или «Реалистик»')
-            validate_view_profile(activity, day2_pct)
+            validate_view_profile(activity, day2_pct, morning_peak, opening)
             validate_legacy_hours(hours)
+            if type(giveaway_limit) is not int or giveaway_limit < 0:
+                raise ValueError('Лимит участников должен быть целым числом от 0')
         except ValueError as exc:
             raise web.HTTPBadRequest(text=json.dumps({'error': str(exc)}, ensure_ascii=False),
                                      content_type='application/json') from None
@@ -1880,6 +2008,7 @@ class Monitor:
             max_views = min(max_views, len(roster['identities']))
         self.state.update({'hours': [float(x) for x in hours],
                            'view_activity': activity, 'view_day2_pct': day2_pct, 'view_mode': view_mode,
+                           'morning_peak': morning_peak, 'opening_views_pct': opening, 'giveaway_limit': giveaway_limit,
                            'max_views': max_views, 'max_reactions': max_reactions,
                            'execute_plan': execute, 'views_enabled': views_enabled,
                            'subscribers_only': subscribers_only, 'allowed_reactions': allowed,
@@ -1897,6 +2026,82 @@ class Monitor:
             raise web.HTTPBadRequest(text=json.dumps({'error': 'Проверьте настройки реакций'}, ensure_ascii=False), content_type='application/json')
         return web.json_response({'prompt': reaction_system_prompt(allowed, count, guidance, payload.get('poll') is True)})
 
+    async def test_post(self, request):
+        from multi import subscription_targets, with_source_channel
+        from posts import parse_post_link
+
+        payload = await request.json()
+        if not isinstance(payload, dict):
+            payload = {}
+        link = str(payload.get('link') or '').strip()
+        text = str(payload.get('text') or '').strip()
+        simulate = payload.get('button', 'none')
+        now = utc_now()
+        reader = None
+        try:
+            if link:
+                _, (name, mid) = parse_post_link(link)
+                channel = f'https://t.me/{name.lower()}'
+                link = f'{channel}/{mid}'
+                reader = self.client(random_reader=True)
+                message = await reader.get_messages(name, ids=mid)
+                if not message or isinstance(message, types.MessageEmpty):
+                    raise ValueError('Пост недоступен')
+            elif text and simulate in ('none', 'link', 'action'):
+                channel = self.state['channel']
+                message = SimpleNamespace(id=0, message=text, date=now)
+                if simulate != 'none':
+                    button_type = (types.InlineButtonTypeUrl('https://example.org') if simulate == 'link'
+                                   else types.InlineButtonTypeCallback(b'preview'))
+                    button = types.KeyboardInlineButton('❤️ Участвовать', button_type)
+                    message.reply_markup = types.ReplyInlineMarkup([types.KeyboardInlineButtonRow([button])])
+            else:
+                raise ValueError('Укажите ссылку на пост или вставьте его текст')
+        except (ValueError, RuntimeError, ChannelPrivateError, UserNotParticipantError) as exc:
+            return web.json_response({'error': str(exc)}, status=400)
+        settings = self.capture_settings()
+        sample = self.build_post(message, now.isoformat(), settings, testing=True)
+        entry = sample.get('giveaway')
+        plan = None
+        if entry and entry['status'] == 'pending':
+            deadline = parse_timestamp(entry['deadline'])
+            try:
+                if deadline <= now:
+                    raise ValueError('Срок исходного розыгрыша истёк')
+                linked = (await self.giveaway_dependencies(reader or self.client(random_reader=True),
+                                                          link or f'{channel}/0', entry) if entry['related'] else [])
+            except (ValueError, RuntimeError) as exc:
+                entry.update(status='skipped', note=str(exc))
+            else:
+                root = {**entry, 'link': link, 'deadline': deadline.timestamp()}
+                steps = []
+                already_planned = set()
+                for requirement in [*linked, root]:
+                    source = (requirement['link'].rsplit('/', 1)[0] if requirement['link'] else channel)
+                    targets = with_source_channel(source.rsplit('/', 1)[-1], subscription_targets(requirement['channels']))
+                    subscriptions = []
+                    for target in targets:
+                        identity = (target['kind'], target['key'].lower() if target['kind'] == 'public' else target['key'])
+                        if identity not in already_planned:
+                            subscriptions.append(target['link'])
+                            already_planned.add(identity)
+                    steps.append({'service': 'Саб+Уч' if len(targets) > 1 else 'Уч', 'post': requirement['link'],
+                                  'channel': source, 'subscribe': subscriptions,
+                                  'skipped_conditions': requirement.get('skipped_conditions', [])})
+                services = list(dict.fromkeys(step['service'] for step in steps))
+                available = self.public_account_count()
+                limit = settings['giveaway_limit']
+                plan = {'service': ' и '.join(services), 'steps': steps,
+                        'accounts': min(limit, available) if limit else available, 'limit': limit,
+                        'deadline': min([deadline.timestamp(), *(node['deadline'] for node in linked)])}
+        await self.analyze(sample['post_id'], test_post=sample, test_channel=channel)
+        kind = sample.get('button_kind') or ('giveaway' if entry else (sample.get('suggestion') or {}).get('post_kind', 'news'))
+        result = {'kind': kind,
+                  'text': sample['post_text'], 'suggestion': sample.get('suggestion'), 'giveaway': entry,
+                  'analysis_source': sample.get('analysis_source'), 'analysis_note': sample.get('analysis_note'),
+                  'plan': plan}
+        return web.json_response(result, headers={'Cache-Control': 'no-store'})
+
     async def preview_views(self, request):
         payload = await request.json()
         try:
@@ -1907,9 +2112,11 @@ class Monitor:
                 raise ValueError('Выбери «Легаси» или «Реалистик»')
             activity = payload.get('view_activity', self.state['view_activity'])
             day2_pct = payload.get('view_day2_pct', self.state['view_day2_pct'])
+            morning_peak = payload.get('morning_peak', self.state['morning_peak'])
+            opening = payload.get('opening_views_pct', self.state['opening_views_pct'])
             hours = payload.get('hours', self.state['hours'])
             if mode == 'realistic':
-                validate_view_profile(activity, day2_pct)
+                validate_view_profile(activity, day2_pct, morning_peak, opening)
             else:
                 validate_legacy_hours(hours)
             published = parse_timestamp(payload.get('published'))
@@ -1922,7 +2129,8 @@ class Monitor:
             raise web.HTTPBadRequest(text=json.dumps({'error': str(exc)}, ensure_ascii=False),
                                      content_type='application/json') from None
         if mode == 'realistic':
-            counts = view_counts(total, view_curve(published, activity), day2_pct)
+            curve = view_curve(published, activity, morning_peak=morning_peak)
+            counts = view_counts(total, curve, day2_pct, opening)
         else:
             counts = apportion(total, hours)
         return web.json_response({'counts': counts, 'view_mode': mode, 'published': published.isoformat()},

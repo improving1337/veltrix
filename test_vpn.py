@@ -87,6 +87,16 @@ class VpnTests(unittest.IsolatedAsyncioTestCase):
             self.mail_args.append(args)
         return vpn.VpnSubscriptions(self.root, lambda: self.accounts, lambda: self.now, self.sleep, mail)
 
+    async def test_issue_uses_selected_account_flag(self):
+        selected = NS(name='auto', me=types.User(999, username='auto'), client=Telegram())
+        self.accounts['auto'] = selected
+        service = vpn.VpnSubscriptions(self.root, lambda: self.accounts, lambda: self.now, self.sleep,
+                                       account_flag=lambda account: 'autopilot' if account is selected else 'public')
+        service.save({}, vpn.validated_settings({'account_flag': 'autopilot'}))
+        await service.issue()
+        self.assertIn('999', service.records)
+        self.assertEqual(self.telegram.commands, [])
+
     async def test_issue_complete_link_once_and_mail_through_authenticated_routes(self):
         service = self.make_service()
         app = web.Application(middlewares=[main.auth_mw])

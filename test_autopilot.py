@@ -15,6 +15,14 @@ from automatic_multi import Hub, _JsonRequest, channel_key
 
 
 class ViewCurveTests(unittest.TestCase):
+    def test_fixed_opening_share_matches_chart_and_schedule(self):
+        published = datetime(2026, 11, 27, 5, tzinfo=automatic.MOSCOW)
+        curve = automatic.view_curve(published, automatic.DEFAULT_VIEW_ACTIVITY, random.Random(1), morning_peak=9)
+        counts = automatic.view_counts(100, curve, 10, opening_pct=23)
+        slots = automatic.timed_slots(100, curve, published.isoformat(), published, day2_pct=10, opening_pct=23)
+        opening = sum(automatic.parse_timestamp(slot) < published + timedelta(hours=1) for slot in slots)
+        self.assertEqual((counts[0], opening, len(slots), sum(counts[24:])), (23, 23, 100, 10))
+
     @staticmethod
     def counts(hour, minute=0, seed=1, day=25, total=200):
         published = datetime(2026, 11, day, hour, minute, tzinfo=automatic.MOSCOW)
@@ -120,7 +128,9 @@ class AutopilotTests(unittest.IsolatedAsyncioTestCase):
             await mon.queue_giveaways()
         self.assertEqual(post['giveaway']['status'],'queued')
         mon.giveaway_order.assert_awaited_once()
-        _, link, channels, deadline, heart = mon.giveaway_order.await_args.args
+        _, link, channels, deadline, heart, dependencies, limit = mon.giveaway_order.await_args.args
+        self.assertEqual(dependencies, [])
+        self.assertEqual(limit, 0)
         self.assertEqual(channels,['https://t.me/test','@second'])
         self.assertEqual(link,'https://t.me/example/7')
         self.assertTrue(heart)
@@ -176,7 +186,8 @@ class AutopilotTests(unittest.IsolatedAsyncioTestCase):
         post = mon.find_post(7)
         self.assertIn('СПОНСОР(https://t.me/sponsor)', post['post_text'])
         self.assertEqual(post['giveaway']['status'], 'queued')
-        _, link, channels, deadline, heart = mon.giveaway_order.await_args.args
+        _, link, channels, deadline, heart, dependencies, _ = mon.giveaway_order.await_args.args
+        self.assertEqual(dependencies, [])
         self.assertEqual((link, channels, deadline, heart),
                          ('https://t.me/example/7', ['https://t.me/sponsor'], result_time.timestamp(), True))
 
@@ -186,6 +197,13 @@ class AutopilotTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(state, 'ok')
         request, = selected.await_args.args
         self.assertEqual((request.peer, request.msg_id, request.data), (entity, 7, b'enter'))
+        selected.get_messages.side_effect = None
+        selected.get_messages.return_value = message
+        selected.return_value = SimpleNamespace(message='Вы не подписаны на спонсора')
+        state, note = await multi.click_first_button(selected, 'example', 7, {
+            'giveaway_deadline': deadline, 'giveaway_heart': True,
+        })
+        self.assertEqual((state, note), ('err', 'Вы не подписаны на спонсора'))
 
     async def test_queued_giveaway_still_dispatches_its_autopilot_view_plan(self):
         mon = self.monitor
@@ -210,6 +228,87 @@ class AutopilotTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result['execution_views']['done'], 2)
         self.assertEqual(result['execution_views']['target'], 2)
         self.assertEqual(result['giveaway']['order_id'], 'existing-order')
+
+    async def test_button_type_classifies_ads_and_unlabelled_giveaways(self):
+        mon = self.monitor
+        mon.state.update(giveaway_entries=True, execute_plan=True)
+        url = types.KeyboardInlineButton('Участвовать', types.InlineButtonTypeUrl('https://example.org'))
+        callback = types.KeyboardInlineButton('Участвовать', types.InlineButtonTypeCallback(b'g'))
+        ad = self.message(1, 'Условия розыгрыша: нажмите кнопку.\nИтоги через 3 дня')
+        ad.reply_markup = types.ReplyInlineMarkup([types.KeyboardInlineButtonRow([url])])
+        entry = self.message(2, '🎁 AK-47\nИтоги через 3 дня')
+        entry.reply_markup = types.ReplyInlineMarkup([types.KeyboardInlineButtonRow([url, callback])])
+        ad_post = mon.add_post(ad, self.now.isoformat())
+        entry_post = mon.add_post(entry, self.now.isoformat())
+        self.assertEqual(ad_post['reaction_context']['post_kind'], 'ad')
+        self.assertNotIn('giveaway', ad_post)
+        self.assertEqual(entry_post['button_kind'], 'giveaway')
+        self.assertEqual(entry_post['giveaway']['status'], 'pending')
+
+    async def test_linked_giveaways_parse_hidden_post_and_sponsor_and_reject_cycles(self):
+        mon = self.monitor
+        mon.state.update(channel='https://t.me/example', giveaway_entries=True, execute_plan=True)
+        markup = types.ReplyInlineMarkup([types.KeyboardInlineButtonRow([
+            types.KeyboardInlineButton('Участвовать', types.InlineButtonTypeCallback(b'g')),
+        ])])
+        root = self.message(8, 'Поучаствовать тут и подписаться на @sponsor\nИтоги через 3 дня')
+        root.entities = [types.MessageEntityTextUrl(root.message.index('тут'), 3, 'https://t.me/child/12')]
+        root.reply_markup = markup
+        child = self.message(12, 'Поучаствовать тут (t.me/grand/14)\nПодписаться на @second\nИтоги через 2 дня')
+        child.reply_markup = markup
+        grand = self.message(14, 'Нажмите кнопку\nИтоги через 1 день')
+        grand.reply_markup = markup
+        post = mon.add_post(root, self.now.isoformat())
+        reader = SimpleNamespace(get_messages=AsyncMock(side_effect=[child, grand]))
+        mon.giveaway_order = AsyncMock(return_value={'items': [{'account': 'public'}]})
+        with patch('automatic.utc_now', return_value=self.now):
+            await mon.queue_giveaways(reader)
+        self.assertEqual(post['giveaway']['related_count'], 2)
+        _, _, channels, _, _, dependencies, _ = mon.giveaway_order.await_args.args
+        self.assertEqual(channels, ['@sponsor'])
+        self.assertEqual([(dep['link'], dep['channels']) for dep in dependencies],
+                         [('https://t.me/grand/14', []), ('https://t.me/child/12', ['@second'])])
+        self.assertEqual([call.args for call in reader.get_messages.await_args_list], [('child',), ('grand',)])
+        self.assertEqual(automatic.parse_timestamp(post['giveaway']['schedule_deadline']), self.now + timedelta(days=1))
+
+        child.message = 'Поучаствовать тут (t.me/example/8)\nИтоги через 1 день'
+        reader.get_messages.side_effect = [child]
+        post['giveaway']['status'] = 'pending'
+        mon.giveaway_order.reset_mock()
+        with patch('automatic.utc_now', return_value=self.now):
+            await mon.queue_giveaways(reader)
+        self.assertIn('Цикл', post['giveaway']['note'])
+        mon.giveaway_order.assert_not_called()
+
+    async def test_post_preview_does_not_create_jobs_and_skips_bot_start(self):
+        mon = self.monitor
+        mon.state.update(channel='https://t.me/example', giveaway_limit=3, execute_plan=True, max_reactions=10)
+        mon.public_account_count = lambda: 7
+        child = self.message(15, 'Нажать кнопку ❤️\nИтоги через 1 день')
+        child.reply_markup = types.ReplyInlineMarkup([types.KeyboardInlineButtonRow([
+            types.KeyboardInlineButton('❤️', types.InlineButtonTypeCallback(b'entry')),
+        ])])
+        self.clients = {'reader': SimpleNamespace(get_messages=AsyncMock(return_value=child))}
+        request = _JsonRequest({
+            'text': 'Поучаствовать тут(t.me/linked/15), подписаться на @sponsor и запустить бота (t.me/anotherbot)\nИтоги через 2 дня',
+            'button': 'action',
+        })
+        mon.giveaway_order = AsyncMock()
+        with (patch('automatic.utc_now', return_value=self.now),
+              patch('automatic.env_value', return_value=''),
+              patch.object(mon, 'channel_reactions', AsyncMock(return_value={'❤️', '👍'})),
+              patch.object(mon, 'dispatch_actions', AsyncMock()) as dispatch):
+            response = await mon.test_post(request)
+        result = json.loads(response.text)
+        self.assertEqual(result['kind'], 'giveaway')
+        self.assertEqual(result['plan']['service'], 'Уч и Саб+Уч')
+        self.assertEqual(result['plan']['accounts'], 3)
+        self.assertEqual(result['plan']['steps'][-1]['subscribe'], ['https://t.me/example', '@sponsor'])
+        self.assertEqual(result['plan']['steps'][-1]['skipped_conditions'], ['Запуск бота'])
+        self.assertEqual(mon.state['posts'], [])
+        self.assertFalse(mon.storage.exists())
+        mon.giveaway_order.assert_not_awaited()
+        dispatch.assert_not_awaited()
 
     async def test_text_url_entities_follow_telegram_utf16_offsets(self):
         message = self.message(7,'⚡ 🐱 Канал и текст')

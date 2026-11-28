@@ -21,6 +21,7 @@ from telethon.errors import BotResponseTimeoutError, FloodWaitError, RPCError, U
 from channels import view_after_join
 from gmail_delivery import GmailSettings, send_gmail_api
 from template_library import atomic_json_save
+from account_flags import AUTOPILOT, FLAGS, GENERAL
 
 DAYS = 86400
 LOG = logging.getLogger(__name__)
@@ -35,6 +36,7 @@ DEFAULTS = {
     ],
     'poll_delay': 5,
     'attempts': 3,
+    'account_flag': '',
 }
 TG_NAME = re.compile(r'(?:https?://(?:t\.me|telegram\.me)/|@)?([A-Za-z][A-Za-z0-9_]{3,31})/?')
 DOMAIN = re.compile(r'(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}')
@@ -45,6 +47,8 @@ def validated_settings(data):
     if not isinstance(data, dict):
         raise ValueError('Нужен объект настроек')
     settings = DEFAULTS | data
+    if settings['account_flag'] not in ('', *FLAGS):
+        raise ValueError('Выберите метку аккаунтов для VPN')
     for key in ('bot', 'channel'):
         value = settings[key]
         if not isinstance(value, str) or (value.strip() or key == 'bot') and not TG_NAME.fullmatch(value.strip()):
@@ -197,11 +201,13 @@ def send_gmail(directory, recipient, link, settings=None):
 
 
 class VpnSubscriptions:
-    def __init__(self, directory, accounts, clock=time.time, sleep=asyncio.sleep, mail=None, *, eligible=None):
+    def __init__(self, directory, accounts, clock=time.time, sleep=asyncio.sleep, mail=None, *,
+                 eligible=None, account_flag=None):
         self.directory = Path(directory)
         self.path = self.directory / 'security' / 'vpn.json'
         self.accounts = accounts
         self.eligible = eligible or (lambda account: True)
+        self.account_flag = account_flag or (lambda account: GENERAL)
         self.clock = clock
         self.sleep = sleep
         self.gmail = GmailSettings(self.directory)
@@ -292,14 +298,16 @@ class VpnSubscriptions:
         if self.issue_lock.locked():
             raise ValueError('Получение ссылки уже выполняется')
         async with self.issue_lock:
+            flag = self.settings['account_flag']
             live = {str(account.me.id): account for account in self.accounts().values()
-                    if account.me is not None and account.client.is_connected() and self.eligible(account)}
+                    if account.me is not None and account.client.is_connected() and self.eligible(account)
+                    and (self.account_flag(account) == flag if flag else self.account_flag(account) != AUTOPILOT)}
             for account_id, record in self.records.items():
                 if account_id in live and not record.get('excluded') and record.get('issued_at') is None:
                     return await self.complete(account_id, live[account_id].client, record)
             target = next((account_id for account_id in live if account_id not in self.records), None)
             if target is None:
-                raise ValueError('Нет подключённых аккаунтов, которые ещё не запрашивали подписку')
+                raise ValueError('Нет подключённых аккаунтов с подходящей меткой, которые ещё не запрашивали подписку')
             account = live[target]
             client = account.client
             settings = self.settings

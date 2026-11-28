@@ -337,15 +337,29 @@ function ProfileCopy({base,settings,reload}) {
 }
 
 function Security({account,reload}) {
-  const inventory=useData('/api/2fa?name='+url(account.name))
+  const inventory=useData('/api/2fa?name='+url(account.name),4000)
   const action=useAction()
   const confirm=useConfirm()
   const [sessions,setSessions]=useState([])
+  const [password,setPassword]=useState('')
+  const [reissuing,setReissuing]=useState(false)
   const item=inventory.data?.items?.find(item=>item.name===account.name)
+  const active=inventory.data?.job?.running
+  useEffect(()=>{
+    if(reissuing&&inventory.data&&!active&&!item?.needs_password&&!item){
+      setReissuing(false)
+      reload()
+    }
+  },[reissuing,inventory.data,active,item,reload])
   return <Card title="Сессии и 2FA" description={`Последняя проверка: ${moscow(account.security?.sessions_checked_at)}`}>
     <div className="grid gap-4">
       <Input label="Пароль 2FA панели" type="password" value={item?.password||''} readOnly placeholder="Пароль не сохранён"/>
       <FormActions>
+        <Button variant="outline" disabled={action.busy||active||!account.connected||item?.needs_password} onClick={()=>action.run(async()=>{
+          if(!await confirm({title:'Перевыпустить сессию?',text:'Панель проверит вход в новую сессию перед заменой текущей.'}))return
+          await post('/api/2fa/reissue-one',{name:account.name,confirmed_reissue:true})
+          setReissuing(true);await inventory.reload()
+        })}>Перевыпустить сессию</Button>
         <Button variant="outline" disabled={action.busy} onClick={()=>action.run(async()=>{
           const result=await post('/api/2fa/check',{name:account.name})
           setSessions(result.authorizations||[]);reload()
@@ -357,6 +371,13 @@ function Security({account,reload}) {
           }
         })}>Отключить все кроме своей</Button>
       </FormActions>
+      {item?.status&&<p className="text-sm text-muted-foreground">{item.status}</p>}
+      {item?.needs_password&&<div className="flex flex-wrap items-end gap-2">
+        <Input label="Текущий пароль 2FA" type="password" value={password} onChange={event=>setPassword(event.target.value)}/>
+        <Button disabled={action.busy||!password} onClick={()=>action.run(async()=>{
+          await post('/api/2fa/password',{name:account.name,password});setPassword('');await inventory.reload();await reload()
+        })}>Продолжить вход</Button>
+      </div>}
       <Problem message={action.error||inventory.error}/>
       {sessions.map((session,index)=><div key={index} className="rounded-lg border border-divider p-3 text-sm">
         {session.current?'● Текущая':'○ Другая'} · {session.app||session.device||'Устройство'} · {moscow(session.created_at)}

@@ -15,6 +15,7 @@ import {Check,Empty,FormActions,Loading,Picker,Problem,TextArea,useConfirm} from
 import {PageHeader} from './page-header'
 
 const actions=[['views','Просмотры'],['reactions','Реакции'],['reposts','Репосты'],['votes','Голоса']]
+const postKinds={ad:'Реклама',giveaway:'Розыгрыш',poll:'Голосование реакциями',news:'Новость'}
 const statuses={active:['Активен','success'],completed:['Завершён','neutral'],deleted:['Удалён','destructive']}
 const targets={views:'view_target',reactions:'reaction_target',reposts:'repost_target'}
 const progress=(post,key)=>{
@@ -31,6 +32,7 @@ export function Autopilot() {
   const [selected,setSelected]=useState('all')
   const [postDetail,setPostDetail]=useState(null)
   const [settings,setSettings]=useState(false)
+  const [testing,setTesting]=useState(false)
   const [added,setAdded]=useState(false)
   const [link,setLink]=useState('')
   const action=useAction()
@@ -63,6 +65,7 @@ export function Autopilot() {
   ]
   return <>
     <PageHeader title="Автопилот" description="Состояние мониторинга, выполнение плана и журнал публикаций.">
+      {channels.length>0&&<Button variant="outline" onClick={()=>setTesting(true)}>Тест поста</Button>}
       {channel&&<Button variant="outline" onClick={()=>setSettings(true)}><Settings2/>Настройки</Button>}
       {channel ? <Button variant="outline" disabled={action.busy} onClick={()=>command(channel.active?'stop':'start')}>{channel.active?<CircleStop/>:<CirclePlay/>}{channel.active?'Остановить':'Запустить'}</Button> :
         channels.length>0&&<><Button variant="outline" disabled={action.busy} onClick={()=>command('start')}><CirclePlay/>Запустить все</Button>
@@ -111,6 +114,7 @@ export function Autopilot() {
         await del(channelPath);setSelected('all');setSettings(false);await monitor.reload()
       })}/>}
     {detail&&<PostDetail post={detail} close={()=>setPostDetail(null)}/>}
+    {testing&&<TestPost channels={channels} initialId={channel?.id} close={()=>setTesting(false)}/>}
   </>
 }
 
@@ -120,6 +124,10 @@ function ChannelSettings({channel,path,close,refresh,remove}) {
     giveaway_entries:!!channel.giveaway_entries,execute_plan:!!channel.execute_plan,views_enabled:!!channel.views_enabled,subscribers_only:!!channel.subscribers_only,
     allowed_reactions:channel.allowed_reactions||['❤️'],reaction_prompt:channel.reaction_prompt||'',
     view_day2_pct:channel.view_day2_pct??10,
+    giveaway_limit:channel.giveaway_limit??0,
+    opening_views_pct:channel.opening_views_pct??'',
+    morning_peak:[Math.floor(channel.morning_peak??8.5),Math.round((channel.morning_peak??8.5)%1*60)]
+      .map(value=>String(value).padStart(2,'0')).join(':'),
     hours:channel.hours||Array(24).fill(0),view_activity:channel.view_activity||Array(24).fill(0),
   })
   const [testAt,setTestAt]=useState('')
@@ -139,6 +147,8 @@ function ChannelSettings({channel,path,close,refresh,remove}) {
   }
   const action=useAction()
   const payload=()=>({...form,max_views:Number(clampViews(form.max_views)),max_reactions:Number(form.max_reactions),view_day2_pct:Number(form.view_day2_pct),
+    giveaway_limit:Number(form.giveaway_limit),opening_views_pct:form.opening_views_pct===''?null:Number(form.opening_views_pct),
+    morning_peak:form.morning_peak.split(':').reduce((total,value,index)=>total+Number(value)/60**index,0),
     hours:form.hours.map(Number),view_activity:form.view_activity.map(Number)})
   const editHour=(key,index,value)=>update(key,form[key].map((current,hour)=>hour===index?value:current))
   function refreshSubscribers(){
@@ -170,7 +180,9 @@ function ChannelSettings({channel,path,close,refresh,remove}) {
           if(key==='subscribers_only'&&value&&roster.count==null)refreshSubscribers()
         }}>{label}</Check>)}
       </div>
-      {form.giveaway_entries&&<p className="text-sm text-muted-foreground">При включённом выполнении плана Автопилот создаёт заказ «Уч» для доступных аккаунтов с меткой «Публичный».</p>}
+      {form.giveaway_entries&&<Input label="Лимит аккаунтов на розыгрыш" type="number" min={0} step={1}
+        value={form.giveaway_limit} onChange={event=>update('giveaway_limit',event.target.value)}
+        description="0 — все доступные аккаунты с меткой «Публичный»." required/>}
       {form.subscribers_only&&<div className="grid gap-2 rounded-lg border border-divider p-3 text-sm">
         <p>{roster.count==null?'Список подписчиков ещё не проверен.':'Подтверждено подписчиков: '+roster.count}
           {roster.checkedAt&&<span className="ms-2 text-muted-foreground">{moscow(roster.checkedAt)} МСК</span>}</p>
@@ -180,6 +192,13 @@ function ChannelSettings({channel,path,close,refresh,remove}) {
         <summary className="cursor-pointer text-sm font-medium">Прайм-тайм и распределение по часам</summary>
         <div className="mt-3 grid gap-3">
           <p className="text-sm text-muted-foreground">Реалистик использует активность по времени МСК. Легаси распределяет проценты по часам с момента публикации.</p>
+          <div className="grid gap-3 sm:grid-cols-2">
+            <Input label="Пик после ночной публикации (МСК)" type="time" value={form.morning_peak}
+              onChange={event=>update('morning_peak',event.target.value)} required/>
+            <Input label="Просмотры в первый час, %" type="number" min={0} max={100} step={1}
+              value={form.opening_views_pct} onChange={event=>update('opening_views_pct',event.target.value)}
+              description="Пусто — автоматически. Доля учитывает резерв второго дня."/>
+          </div>
           <p className="text-sm">Сумма долей Легаси <b>{num(Math.round(form.hours.reduce((sum,value)=>sum+Number(value),0)*100)/100)}%</b> из 100%</p>
           <div className="grid max-h-60 gap-2 overflow-y-auto pe-2">
             {form.hours.map((value,hour)=><div className="grid grid-cols-2 gap-3" key={hour}>
@@ -235,6 +254,60 @@ function Hourly({data,title,published,observed}) {
   return rows.length?<BarChart data={rows} index="label" height={230} aria-label={title} showLegend={!!observed}
     series={[{key:'plan',label:title,color:'var(--primary)'},...(observed?[{key:'actual',label:'Фактический прирост',color:'var(--success)'}]:[])]}/>:<Empty>Данные графика пока недоступны.</Empty>
 }
+function ReactionExplanation({suggestion}) {
+  if(!suggestion?.reactions?.length&&!suggestion?.reason)return null
+  return <section className="grid gap-2 rounded-lg border border-divider p-3 text-sm">
+    <h3 className="font-medium">Рекомендации по реакциям</h3>
+    {suggestion.reason&&<p className="text-muted-foreground">{suggestion.reason}</p>}
+    {suggestion.reactions?.length>0&&<ul className="grid gap-1">
+      {suggestion.reactions.map(({emoji,count})=><li key={emoji}>
+        <span className="font-medium">{emoji} · {num(count)}</span>
+        {suggestion.reaction_reasons?.[emoji]&&<span className="ms-2 text-muted-foreground">{suggestion.reaction_reasons[emoji]}</span>}
+      </li>)}
+    </ul>}
+  </section>
+}
+
+function TestPost({channels,initialId,close}) {
+  const [channel,setChannel]=useState(initialId||channels[0].id)
+  const [link,setLink]=useState('')
+  const [text,setText]=useState('')
+  const [button,setButton]=useState('none')
+  const [result,setResult]=useState(null)
+  const action=useAction()
+  return <Dialog open size="xl" title="Тест поста" description="Предпросмотр анализа и действий по условиям розыгрыша."
+    onOpenChange={open=>{if(!open)close()}} form={{onSubmit:event=>{
+      event.preventDefault()
+      action.run(async()=>setResult(await post('/api/automatic/channels/'+url(channel)+'/test-post',{link,text,button})))
+    }}} footer={<Button type="submit" disabled={action.busy||!(link.trim()||text.trim())}>Проверить пост</Button>}>
+    <div className="grid gap-4">
+      <Picker label="Настройки канала" items={channels.map(item=>[item.id,name(item.channel)])} value={channel} onValueChange={setChannel}/>
+      <Input label="Ссылка на публикацию" placeholder="https://t.me/channel/123" value={link} onChange={event=>setLink(event.target.value)}/>
+      {!link.trim()&&<>
+        <TextArea label="Текст публикации" rows={5} value={text} onChange={event=>setText(event.target.value)}/>
+        <Picker label="Кнопка под постом" items={[[ 'none','Без кнопки'],['link','Ссылка'],['action','Кнопка с действием']]} value={button} onValueChange={setButton}/>
+      </>}
+      <Problem message={action.error}/>
+      {result&&<>
+        <p className="text-sm font-medium">{postKinds[result.kind]||result.kind} · {result.analysis_source==='deepseek'?'DeepSeek':'Правила панели'}</p>
+        {result.analysis_note&&<p className="text-sm text-muted-foreground">{result.analysis_note}</p>}
+        {result.giveaway?.note&&<p className="text-sm text-muted-foreground">{result.giveaway.note}</p>}
+        {result.plan&&<section className="grid gap-2 rounded-lg border border-divider p-3 text-sm">
+          <h3 className="font-medium">{result.plan.service} · {num(result.plan.accounts)} аккаунтов «Публичный»</h3>
+          <p className="text-muted-foreground">Расписание «Реалистик» до {moscow(result.plan.deadline)} МСК</p>
+          <ol className="grid list-decimal gap-2 ps-5">{result.plan.steps.map((step,index)=><li key={index}>
+            <p>{step.service} · {step.post||step.channel}</p>
+            {step.subscribe.length>0&&<p>Подписаться на {step.subscribe.join(', ')}.</p>}
+            <p>Посмотреть пост и нажать кнопку участия. Шанс ❤️ — 50%.</p>
+            {step.skipped_conditions.length>0&&<p className="text-muted-foreground">Пропуск условий · {step.skipped_conditions.join(', ')}</p>}
+          </li>)}</ol>
+        </section>}
+        <ReactionExplanation suggestion={result.suggestion}/>
+      </>}
+    </div>
+  </Dialog>
+}
+
 function PostDetail({post,close}) {
   const [metric,setMetric]=useState('views')
   const [now,setNow]=useState(Date.now)
@@ -246,10 +319,14 @@ function PostDetail({post,close}) {
   return <Dialog open onOpenChange={open=>{if(!open)close()}} size="xl" title={name(post.channel)+' · #'+post.post_id} description={moscow(post.post_date)+' МСК'}>
     <div className="grid gap-4">
       {post.status==='deleted'&&<div><Badge variant="soft" color="destructive">Удалён</Badge></div>}
+      {post.button_kind==='ad'&&<p className="text-sm text-muted-foreground">Реклама · кнопка-ссылка</p>}
+      {post.button_kind==='giveaway'&&!post.giveaway&&<p className="text-sm text-muted-foreground">Розыгрыш · кнопка с действием</p>}
       {post.giveaway&&<p className="text-sm text-muted-foreground">
         {post.giveaway.status==='queued'?'Розыгрыш · создан заказ «Уч» · аккаунтов: '+post.giveaway.account_count:
           post.giveaway.status==='pending'?'Розыгрыш · подготавливается заказ «Уч»':'Розыгрыш · '+post.giveaway.note}
         {post.giveaway.deadline&&' · до '+moscow(post.giveaway.deadline)+' МСК'}
+        {!!post.giveaway.related_count&&' · связанных розыгрышей: '+post.giveaway.related_count}
+        {post.giveaway.schedule_deadline&&' · дедлайн цепочки '+moscow(post.giveaway.schedule_deadline)+' МСК'}
       </p>}
       {post.post_text&&<p className="max-h-32 overflow-auto whitespace-pre-wrap text-sm">{post.post_text}</p>}
       <div className="grid gap-2 sm:grid-cols-2">
@@ -272,6 +349,7 @@ function PostDetail({post,close}) {
       {post.poll&&<Card title={post.poll.question} description={post.poll.open?'Опрос открыт':'Опрос закрыт'}>
         <ul className="grid gap-2 text-sm">{post.poll.options.map((option,index)=><li key={index} className="flex justify-between gap-2">{option.text}<b>{option.done}/{option.planned}</b></li>)}</ul>
       </Card>}
+      <ReactionExplanation suggestion={post.suggestion}/>
       {post.suggestion?.message&&<p className="text-sm text-muted-foreground">{post.suggestion.message}</p>}
     </div>
   </Dialog>

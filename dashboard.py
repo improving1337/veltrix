@@ -14,11 +14,12 @@ ORDER_SERVICES = web.AppKey("dashboard_order_services", dict)
 
 
 class Dashboard:
-    def __init__(self, directory, accounts, balances, history_ready=None):
+    def __init__(self, directory, accounts, balances, history_ready=None, history_periods=None):
         self.path = Path(directory) / "security" / "dashboard.json"
         self.accounts = accounts
         self.balances = balances
         self.history_ready = history_ready or (lambda: True)
+        self.history_periods = history_periods or (lambda: [1, 7, 14])
         self.state = {"series": [], "completed": {}} | json_load(self.path)
 
     def archive_order(self, service, job):
@@ -90,16 +91,19 @@ class Dashboard:
         for key, done in recorded.items():
             totals[key.split('/', 1)[0]] += done
         series = self.state["series"]
+        periods = self.history_periods()
         ready = self.history_ready()
         if save and ready and (not series or point['at'] // 300 > series[-1]['at'] // 300
                                or point['active'] != series[-1]['active']):
             series.append(point)
-            del series[:-4032]
+            cutoff = point['at'] - max(14, *periods) * 86400
+            series[:] = [row for row in series if row['at'] >= cutoff]
         if save:
             atomic_json_save(self.path, self.state)
         return {"accounts": len(accounts), "active": len(active), "frozen": len(frozen),
                 "completed": sum(totals.values()), "services": dict(totals), "series": series,
                 "history_ready": ready,
+                "history_periods_days": periods,
                 "balance": point['balance'], "largest": point['largest'], "running": running,
                 "posts": sorted(posts, key=lambda row: row['date'], reverse=True)[:6]}
 

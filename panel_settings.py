@@ -7,6 +7,7 @@ from template_library import atomic_json_save, json_load
 
 TABS = {'accounts', 'examples', 'upload', 'twofa', 'messages', 'orders', 'miniapp', 'cs3bet', 'automatic', 'vpn', 'scenarios'}
 DEFAULTS = {'hidden_tabs': [], 'view_spread': 10, 'reaction_spread': 20, 'search_workers': 5,
+            'history_periods_days': [1, 7, 14],
             'profile_group': 'https://t.me/minecraft_beseda764',
             'autopilot_for_new_accounts': False}
 
@@ -30,6 +31,11 @@ class PanelSettings:
         if not isinstance(payload, dict):
             return web.json_response({'error': 'Некорректные настройки'}, status=400)
         values = self.get()
+        periods = payload.get('history_periods_days', values['history_periods_days'])
+        if (not isinstance(periods, list) or not periods
+                or any(type(days) not in (int, float) or not 0 < days < float('inf') for days in periods)):
+            return web.json_response({'error': 'Укажите положительные периоды истории в днях'}, status=400)
+        values['history_periods_days'] = sorted(set(periods))
         for key in ('view_spread', 'reaction_spread'):
             value = payload.get(key, values[key])
             if type(value) is not int or not 0 <= value <= 100:

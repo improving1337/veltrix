@@ -33,7 +33,7 @@ def channel_key(link):
 
 class Hub:
     def __init__(self, directory, clients, account_ids=None, preferences=None,
-                 giveaway_order=None, stop_giveaway_order=None):
+                 giveaway_order=None, stop_giveaway_order=None, public_account_count=None):
         self.directory = Path(directory)
         self.registry_path = self.directory / 'automatic_channels.json'
         self.clients = clients
@@ -41,6 +41,7 @@ class Hub:
         self.preferences = preferences
         self.giveaway_order = giveaway_order
         self.stop_giveaway_order = stop_giveaway_order
+        self.public_account_count = public_account_count or (lambda: 0)
         self.monitors = {}
         # Shared cross-channel limits, so adding channels does not multiply the
         # number of simultaneous Telegram actions / DeepSeek HTTP requests.
@@ -99,6 +100,7 @@ class Hub:
             mon.membership_requests = self.membership_requests
             mon.giveaway_order = self.giveaway_order
             mon.stop_giveaway_order = self.stop_giveaway_order
+            mon.public_account_count = self.public_account_count
             # A stored monitor for this channel may have been stopped and removed
             # from registry; the same JSON is recovered if it is later re-added.
             self.monitors[ident] = mon
@@ -189,11 +191,14 @@ class Hub:
             'hours': payload.get('hours', mon.state['hours']),
             'view_activity': payload.get('view_activity', mon.state['view_activity']),
             'view_day2_pct': payload.get('view_day2_pct', mon.state['view_day2_pct']),
+            'morning_peak': payload.get('morning_peak', mon.state['morning_peak']),
+            'opening_views_pct': payload.get('opening_views_pct', mon.state['opening_views_pct']),
             'view_mode': payload.get('view_mode', mon.state['view_mode']),
             'max_views': payload.get('max_views', mon.state['max_views']),
             'max_reactions': payload.get('max_reactions', mon.state['max_reactions']),
             'execute_plan': payload.get('execute_plan', mon.state['execute_plan']),
             'giveaway_entries': payload.get('giveaway_entries', mon.state['giveaway_entries']),
+            'giveaway_limit': payload.get('giveaway_limit', mon.state['giveaway_limit']),
             'views_enabled': payload.get('views_enabled', mon.state['views_enabled']),
             'subscribers_only': payload.get('subscribers_only', mon.state['subscribers_only']),
             'allowed_reactions': payload.get('allowed_reactions', mon.state['allowed_reactions']),
@@ -211,6 +216,9 @@ class Hub:
 
     async def preview_views(self, request):
         return await self.lookup(request.match_info['id']).preview_views(request)
+
+    async def test_post(self, request):
+        return await self.lookup(request.match_info['id']).test_post(request)
 
     async def start_all(self, request):
         failures = {}
@@ -247,8 +255,8 @@ class Hub:
 
 
 def register(app, clients, directory, account_ids=None, preferences=None,
-             giveaway_order=None, stop_giveaway_order=None):
-    hub = Hub(directory, clients, account_ids, preferences, giveaway_order, stop_giveaway_order)
+             giveaway_order=None, stop_giveaway_order=None, public_account_count=None):
+    hub = Hub(directory, clients, account_ids, preferences, giveaway_order, stop_giveaway_order, public_account_count)
     app['automatic_hub'] = hub
     app.on_startup.append(hub.startup)
     app.on_cleanup.append(hub.shutdown)
@@ -259,6 +267,7 @@ def register(app, clients, directory, account_ids=None, preferences=None,
     app.router.add_post('/api/automatic/channels/{id}/stop', hub.channel_stop)
     app.router.add_post('/api/automatic/channels/{id}/config', hub.channel_config)
     app.router.add_post('/api/automatic/channels/{id}/preview-views', hub.preview_views)
+    app.router.add_post('/api/automatic/channels/{id}/test-post', hub.test_post)
     app.router.add_post('/api/automatic/channels/{id}/subscribers', hub.refresh_subscribers)
     app.router.add_post('/api/automatic/channels/{id}/preview-reaction-prompt', hub.preview_reaction_prompt)
     app.router.add_post('/api/automatic/start-all', hub.start_all)

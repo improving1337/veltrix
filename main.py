@@ -2912,7 +2912,8 @@ async def main():
     app = web.Application(middlewares=[auth_mw, error_mw], client_max_size=15 * 1024 * 1024)
     app[dashboard.ORDER_SERVICES] = {}
     history_ready = asyncio.Event()
-    overview = dashboard.Dashboard(BASE_DIR, lambda: ACCOUNTS, lambda: cs3bet.STATE, history_ready.is_set)
+    overview = dashboard.Dashboard(BASE_DIR, lambda: ACCOUNTS, lambda: cs3bet.STATE,
+                                   history_ready.is_set, lambda: preferences.get()['history_periods_days'])
     app[dashboard.OVERVIEW] = overview
     overview.register(app)
     app[LOGIN_SESSIONS] = {}
@@ -2952,7 +2953,7 @@ async def main():
     app.router.add_get('/api/panel-settings', preferences.read)
     app.router.add_post('/api/panel-settings', preferences.update)
     vpn.VpnSubscriptions(BASE_DIR, lambda: ACCOUNTS,
-                         eligible=lambda acc: general_account(acc.name) and not is_frozen(acc)).register(app)
+                         eligible=lambda acc: not is_frozen(acc), account_flag=lambda acc: flag_for(acc.name)).register(app)
     scenarios.Scenarios(BASE_DIR, lambda: {name: acc for name, acc in ACCOUNTS.items() if not is_frozen(acc)},
                         account_flag=flag_for).register(app)
 
@@ -3037,10 +3038,15 @@ async def main():
         if job and job["status"] == "running":
             service.stop(order_id)
 
+    def public_account_count():
+        return len({account.me.id for name, account in ACCOUNTS.items()
+                    if account.me and account.client.is_connected() and not is_frozen(account)
+                    and flag_for(name) == account_flags.PUBLIC})
+
     automatic_multi.register(app, service_clients, BASE_DIR,
                        account_ids=lambda: {n: a.me.id for n, a in ACCOUNTS.items()
                                             if a.me is not None}, preferences=preferences.get, giveaway_order=giveaway_order,
-                       stop_giveaway_order=stop_giveaway_order)
+                       stop_giveaway_order=stop_giveaway_order, public_account_count=public_account_count)
     app[channels.ORDER_JOBS_DIRECTORY] = BASE_DIR / "order_jobs"
     app[channels.ORDER_ACCOUNT_CONNECTING] = (
         lambda name: name in ACCOUNTS and not is_frozen(ACCOUNTS[name])

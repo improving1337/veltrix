@@ -17,7 +17,7 @@ export function Settings({settings,reload}) {
 }
 
 function PanelSettings({data,reload}) {
-  const [form,setForm]=useState(data)
+  const [form,setForm]=useState({...data,periods:(data.history_periods_days||[1,7,14]).join('; ')})
   const [saved,setSaved]=useState(false)
   const action=useAction()
   const set=(key,value)=>{setSaved(false);setForm(current=>({...current,[key]:value}))}
@@ -25,7 +25,9 @@ function PanelSettings({data,reload}) {
     <form className="grid gap-4" onSubmit={event=>{
       event.preventDefault()
       action.run(async()=>{
-        await post('/api/panel-settings',{...form,view_spread:Number(form.view_spread),reaction_spread:Number(form.reaction_spread),search_workers:Number(form.search_workers)})
+        const {periods,...values}=form
+        await post('/api/panel-settings',{...values,view_spread:Number(form.view_spread),reaction_spread:Number(form.reaction_spread),search_workers:Number(form.search_workers),
+          history_periods_days:periods.trim().split(/[;\s]+/).filter(Boolean).map(value=>Number(value.replace(',','.')))})
         await reload();setSaved(true)
       })
     }}>
@@ -36,6 +38,7 @@ function PanelSettings({data,reload}) {
       <div className="grid gap-3 sm:grid-cols-2">
         {[['view_spread','Разброс просмотров (±%)',0,100],['reaction_spread','Разброс реакций ниже лимита (%)',0,100],['search_workers','Аккаунтов для поиска профилей',1],['profile_group','Группа для поиска профилей']].map(([key,label,min,max])=>
           <Input key={key} label={label} type={min==null?'text':'number'} min={min} max={max} value={form[key]} onChange={event=>set(key,event.target.value)} required={min!=null}/>)}
+        <Input label="Периоды статистики в днях" description="Через точку с запятой. Например, 0,5; 1; 7; 30." value={form.periods} onChange={event=>set('periods',event.target.value)} required/>
       </div>
       <Check checked={form.autopilot_for_new_accounts} onChange={value=>set('autopilot_for_new_accounts',value)}>Назначать «Автопилот» новым аккаунтам</Check>
       <Problem message={action.error}/>

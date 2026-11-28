@@ -514,10 +514,21 @@ class ChannelJoiner:
     def _pub(j):
         now = time.time()
         un = usernames()
-        items = [{"account": i["account"], "username": un.get(i["account"], ""), "delay": i["delay"], "at": i["at"], "state": i["state"],
-                  "note": i["note"], "wait_left": max(0, round(i["until"] - now)) if i["until"] else 0,
-                  "finished": i.get("finished")}
-                 for i in j["items"]]
+        items, next_at = [], now
+        for i in j["items"]:
+            wait = None
+            if j["status"] == "running" and i["state"] in ("queue", "wait"):
+                if i.get("until") is not None:
+                    next_at = max(next_at, i["until"])
+                elif j.get("finish_at") and j.get("started") is not None:
+                    next_at = max(next_at, j["started"] + i["at"])
+                else:
+                    next_at += i.get("base_delay", i["delay"])
+                next_at = plan_options.quiet_end(next_at, j.get("quiet")) or next_at
+                wait = max(0, round(next_at - now))
+            items.append({"account": i["account"], "username": un.get(i["account"], ""), "delay": i["delay"],
+                          "at": i["at"], "state": i["state"], "note": i["note"],
+                          "wait_left": wait, "finished": i.get("finished")})
         return {"id": j["id"], "link": j["link"], "title": j["title"], "status": j["status"],
                 "total": j["total"], "items": items, "error": j.get("error"),
                 "seq": j.get("seq"), "service": j.get("service", ""), "started": j.get("started"), "now": now,

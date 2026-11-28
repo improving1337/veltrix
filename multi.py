@@ -32,6 +32,11 @@ from posts import REACTIONS, ReactionJoiner, ViewsJoiner, explain, parse_post_li
 from telegram_content import giveaway_buttons, rich_content
 
 
+GIVEAWAY_REFUSAL = re.compile(
+    r'\b(?:не подпис\w*|не выполн\w*|не удалось|сначала подпиш\w*|'
+    r'розыгрыш (?:заверш\w*|законч\w*|оконч\w*)|при[её]м заявок закрыт)\b', re.I)
+
+
 # ======================= МУЛЬТИ =======================
 async def click_first_button(client, channel, mid, extra=None):
     """Нажимает первую кнопку [0, 0] под постом. -> (state, note)"""
@@ -57,12 +62,16 @@ async def click_first_button(client, channel, mid, extra=None):
                 return "skip", "остановлено"
             res = await msg.click(0, 0)
     except BotResponseTimeoutError:
+        if extra.get("giveaway_deadline"):
+            return "err", "бот не подтвердил участие"
         return "ok", "кнопка нажата, бот не ответил"
     except Exception as e:
         return explain(e)
     if isinstance(res, str):
         return "ok", "кнопка-ссылка: " + res
     text = getattr(res, "message", None)
+    if extra.get("giveaway_deadline") and isinstance(text, str) and GIVEAWAY_REFUSAL.search(text):
+        return "err", text
     return "ok", "кнопка нажата" + (f": {text}" if text else "")
 
 
@@ -208,15 +217,20 @@ class MultiJoiner(ChannelJoiner):
                 extra["reaction_accounts"] = reaction_accounts(plan["items"], percent)
         return await super().start(plan_id)
 
-    async def start_giveaway(self, order_id, link, channels, deadline, heart):
+    async def start_giveaway(self, order_id, link, channels, deadline, heart, dependencies=(), account_limit=0):
         if order_id in self.jobs:
             return self.jobs[order_id]
+        requirements = [{"link": entry["link"], "key": parse_post_link(entry["link"])[1],
+                         "channels": subscription_targets(entry["channels"]), "heart": entry["heart"]}
+                        for entry in dependencies]
+        deadline = min([deadline] + [entry["deadline"] for entry in dependencies])
         remaining = deadline - time.time()
         if remaining <= 0:
             raise ValueError("Срок розыгрыша истёк")
         finish = deadline - min(600, remaining * .1)
         public_filter = {"field": "flag", "op": "=", "value": "public"}
-        result = await self.make_plan(link, max(1, len(self._alive())), 0, 0, {
+        size = max(1, len(self._alive()))
+        result = await self.make_plan(link, min(size, account_limit) if account_limit else size, 0, 0, {
             "channels": channels, "reaction_percent": 50, "emoji": "❤️",
             "account_filters": [public_filter], "finish_at": finish,
             "realistic": {"minutes": 60, "boost": 70},
@@ -226,7 +240,8 @@ class MultiJoiner(ChannelJoiner):
         if order_id in self.jobs:
             return self.jobs[order_id]
         plan["id"] = order_id
-        plan["extra"].update(giveaway_deadline=deadline, giveaway_heart=heart)
+        plan["extra"].update(giveaway_deadline=deadline, giveaway_heart=heart,
+                             giveaway_dependencies=requirements)
         self.plans[order_id] = plan
         await self.start(order_id)
         return self.jobs[order_id]
@@ -272,10 +287,11 @@ class MultiJoiner(ChannelJoiner):
             pres_notes.append(f"✗ не удалось выйти из сети ({off_err})")
         return state, " · ".join([note] + pres_notes if note else pres_notes)
 
-    async def _steps(self, job, it, client, key):
+    async def _steps(self, job, it, client, key, joined_targets=None):
         """Действия одного аккаунта (пока он в сети). -> (state, note)"""
         extra = self._action_extra(job, it) or {}
         notes, failed, stop_all = [], False, False
+        joined_targets = set() if joined_targets is None else joined_targets
 
         def log(res):
             nonlocal failed, stop_all
@@ -295,6 +311,16 @@ class MultiJoiner(ChannelJoiner):
             except asyncio.TimeoutError:
                 return False
 
+        for entry in extra.get("giveaway_dependencies", []):
+            if job["stop"].is_set() or await plan_options.wait_before_action(extra):
+                return "skip", "выполнение связанного розыгрыша остановлено"
+            child = {**job, "extra": {**job["extra"], "channels": entry["channels"],
+                                     "giveaway_heart": entry["heart"], "giveaway_dependencies": []}}
+            state, note = await self._steps(child, it, client, entry["key"], joined_targets)
+            log((state, f'{entry["link"]}: {note}'))
+            if state != "ok":
+                return state, " · ".join(notes + ["условие связанного розыгрыша не выполнено"])
+
         # 1. подписка на каналы
         chans = extra.get("channels") or []
         posts = extra.get("posts")
@@ -302,17 +328,21 @@ class MultiJoiner(ChannelJoiner):
             # Saved orders from older versions may lack the source channel.
             chans = with_source_channel(key[0], chans)
         joined = 0
+        giveaway_entry = bool(extra.get("giveaway_deadline"))
         for i, ch in enumerate(chans):
             if job["stop"].is_set():
                 break
             it["note"] = f"подписывается ({i + 1}/{len(chans)})…"
             required_source = not posts and i == 0
-            join_extra = {**extra, "require_membership": True} if required_source else extra
-            state, note = await ChannelJoiner._join(client, ch["kind"], ch["key"], join_extra)
+            join_extra = {**extra, "require_membership": True} if required_source or giveaway_entry else extra
+            identity = (ch["kind"], ch["key"].lower() if ch["kind"] == "public" else ch["key"])
+            state, note = (("ok", "уже в канале") if identity in joined_targets
+                           else await ChannelJoiner._join(client, ch["kind"], ch["key"], join_extra))
             if required_source and state != "ok":
                 return state, f"{ch['link']}: {note} · подписка на канал поста обязательна"
             if state == "ok":
                 joined += 1
+                joined_targets.add(identity)
             else:
                 log((state, f"{ch['link']}: {note}"))
             if stop_all:
@@ -321,33 +351,41 @@ class MultiJoiner(ChannelJoiner):
                 break
         if chans and joined == len(chans):
             log(("ok", f"подписка {joined}/{len(chans)}"))
-        if extra.get("giveaway_deadline") and joined < len(chans):
+        if giveaway_entry and joined < len(chans):
             return "err", " · ".join(notes + ["условия подписки не выполнены"])
 
         # Handle each post in order, completing its actions before the next one.
         chosen = extra.get("reaction_accounts")
+        entry_state = None
         for target in posts or [key]:
             channel, mid = target
             react = (random.randrange(100) < extra["reaction_percent"] if posts
                      else chosen is None or it["account"] in chosen)
             steps = [("смотрит пост…", lambda: ViewsJoiner._join(client, "post", target, extra))]
             button = ("нажимает кнопку…", lambda: click_first_button(client, channel, mid, extra))
-            giveaway_entry = extra.get("giveaway_deadline")
             if giveaway_entry:
                 steps.append(button)
             if react:
                 steps.append(("ставит реакцию…", lambda: ReactionJoiner._join(client, "post", target, extra)))
             if not giveaway_entry:
                 steps.append(button)
-            for label, fn in steps:
+            for step in steps:
                 if stop_all or job["stop"].is_set() or await pause():
                     break
+                label, fn = step
                 it["note"] = " · ".join(notes + [label])
-                log(await fn())
+                result = await fn()
+                if step is button and giveaway_entry:
+                    entry_state = result[0]
+                log(result)
+                if step is button and giveaway_entry and entry_state != "ok":
+                    break
             if stop_all or job["stop"].is_set():
                 break
         if job["stop"].is_set() or stop_all:
             notes.append("прервано")
+        if giveaway_entry:
+            return entry_state or ("skip" if job["stop"].is_set() else "err"), " · ".join(notes)
         return ("err" if failed else "ok"), " · ".join(notes)
 
 

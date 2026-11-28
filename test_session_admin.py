@@ -119,6 +119,16 @@ class SessionAdminTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status,400)
         self.assertIsNone(self.manager.task)
 
+    async def test_single_reissue_can_replace_owned_session_after_confirmation(self):
+        self.manager.mark_owned(self.source)
+        response = await self.manager.start_one(Request({'name': 'imported'}))
+        self.assertEqual(response.status, 409)
+        self.manager.replace = AsyncMock()
+        response = await self.manager.start_one(Request({'name': 'imported', 'confirmed_reissue': True}))
+        self.assertEqual(response.status, 200)
+        await self.manager.task
+        self.manager.replace.assert_awaited_once_with(self.source, force=True)
+
     async def test_bulk_still_processes_all_external_accounts(self):
         other=NS(name='other',me=NS(id=456),client=self.source.client)
         self.accounts['other']=other

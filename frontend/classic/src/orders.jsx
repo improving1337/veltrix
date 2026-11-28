@@ -100,13 +100,14 @@ function JobDetails({order,back,reload}) {
     {accessorKey:'account',header:'Аккаунт'},
     {accessorKey:'state',header:'Статус',cell:({getValue})=>statusBadge(getValue())},
     {accessorKey:'note',header:'Результат'},
-    {accessorKey:'wait_left',header:'Ожидание, с',cell:({getValue})=>getValue()||'—'},
+    {accessorKey:'wait_left',header:'Ожидание, с',cell:({getValue})=>getValue()??'—'},
     {accessorKey:'finished',header:'Завершён',cell:({getValue})=>moscow(getValue())},
   ]
   return <>
-    <PageHeader title={`Заказ #${order.seq||order.id.slice(0,7)}`} description={`${services[order.service]} · ${order.link}`}>
+    <PageHeader title={`Заказ #${order.seq||order.id.slice(0,7)} · ${services[order.service]}`} description={order.title||order.link}>
       <Button variant="outline" onClick={back}><ArrowLeft/>Заказы</Button>
     </PageHeader>
+    {order.link&&<p className="mb-3 break-all text-sm text-muted-foreground">{order.link}</p>}
     <Card title={`${done} из ${total} успешно`} action={statusBadge(order.status)}>
       <Progress value={100*done/(total||1)} aria-label="Прогресс"/>
       {running&&<div className="mt-4"><FormActions><Button variant="outline" disabled={action.busy} onClick={()=>command('skip')}>Ускорить текущий шаг</Button><Button variant="outline" color="destructive" disabled={action.busy} onClick={()=>command('stop')}>Остановить</Button></FormActions></div>}

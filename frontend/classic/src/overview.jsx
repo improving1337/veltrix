@@ -32,7 +32,9 @@ const balanceSeries=[{key:'balance',label:'Общий баланс',color:'var(-
 
 export function History({data, type = 'active'}) {
   const [range,setRange]=useState('7')
-  const cutoff=Date.now()/1000-Number(range)*86400
+  const periods=data?.history_periods_days||[1,7,14]
+  const selected=periods.includes(Number(range))?range:String(periods[0])
+  const cutoff=Date.now()/1000-Number(selected)*86400
   const isBalance=type==='balance'
   const series=isBalance?balanceSeries:accountSeries
   const points=(data?.series||[]).filter(point=>point.at>=cutoff && series.some(item=>point[item.key]!=null))
@@ -49,7 +51,7 @@ export function History({data, type = 'active'}) {
   return <Card title={isBalance?'История баланса':'Активные аккаунты'}
     description={!isBalance&&chart.length?`Минимум ${num(minimum)} · максимум ${num(maximum)} · последняя точка ${num(activeCounts.at(-1))}. Ноль на шкале соответствует минимуму.`:'Данные Veltrix по московскому времени'}
     className="min-w-0 xl:col-span-2"
-    action={<Picker items={[[1,'24 часа'],[7,'7 дней'],[14,'14 дней']]} aria-label="Период" size="sm" value={range} onValueChange={setRange}/>}>
+    action={<Picker items={periods.map(days=>[days,days<=1?num(days*24)+' ч':num(days)+' дн.'])} aria-label="Период" size="sm" value={selected} onValueChange={setRange}/>}>
     {chart.length ? <Chart data={chart} index="label" series={series} height={288} locale="ru-RU" showLegend={isBalance} aria-label="История по времени"/> :
       <Empty>{data?.history_ready===false?'Ждём завершения первой проверки аккаунтов.':'График появится после первого замера.'}</Empty>}
     {changes.length>0&&<ul className="mt-3 grid gap-1 border-t border-divider pt-3 text-sm" aria-label="Последние изменения числа аккаунтов">

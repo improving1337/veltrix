@@ -185,16 +185,18 @@ def build_plan(matches, accounts, max_variants=20, *, lengths=None, single=False
     allocation = list(range(len(variants)))
     if single:
         allocation.sort(key=lambda variant: variants[variant][1][0][1])
-    elif modern:
-        # Give the lowest-paying covering coupons the strongest initial balances.
-        allocation.sort(key=lambda variant: variants[variant][0])
-    for index, account in enumerate(pool):
-        variant = allocation[index % len(variants)] if index < len(variants) or single else index % len(variants)
+    else:
+        allocation.sort(key=lambda variant: variants[variant][0], reverse=True)
+        pool.sort(key=lambda account: (account['stake'], account['balance']), reverse=True)
+    assignments = [(allocation[index % len(variants)], index // len(variants) + 1) for index in range(len(pool))]
+    if not single:
+        assignments.sort(key=lambda slot: variants[slot[0]][0], reverse=True)
+    for account, (variant, round_number) in zip(pool, assignments):
         coef, picks, _ = variants[variant]
         legs = [{'match_id':eligible[i]['id'],'side':str(side+1),'odds':str(eligible[i]['odds'][side]),
                  'team_a':eligible[i].get('team_a',''),'team_b':eligible[i].get('team_b','')} for i,side in picks]
         win = sum(payout(part * coef) for part in account['parts'])
-        item = {'account':account['name'],'variant':variant+1,'round':index//len(variants)+1,
+        item = {'account':account['name'],'variant':variant+1,'round':round_number,
                 'balance':str(account['balance']),'balance_ts':account.get('balance_ts'),
                 'stake':str(account['stake']),'remaining':str(account['balance']-account['stake']),
                 'coefficient':str(coef),'potential':str(win),
@@ -328,6 +330,9 @@ def legacy_cover(candidates, capacity, outcome_count, universe, cover):
     return sorted(chosen)
 
 RESUMABLE = {'error', 'not_run', 'skipped', 'rejected'}
+
+def express_priority(item):
+    return amount(item['coefficient']), amount(item['stake'])
 
 def error_message(exc):
     if isinstance(exc, web.HTTPException):
@@ -494,6 +499,9 @@ class BulkGame:
 
     async def run(self):
         queue = [item for item in self.job['items'] if item['state']=='queue']
+        express = any(len(item['legs']) > 1 for item in queue)
+        if express:
+            queue.sort(key=express_priority, reverse=True)
         halt = asyncio.Event()
         async def worker():
             while queue and not halt.is_set() and not self.job['stop_requested']:
@@ -506,7 +514,7 @@ class BulkGame:
                 await self.run_item(item, client)
                 if item['state'] not in ('ok', 'partial') and not self.continue_on_error:
                     halt.set()
-        tasks=[asyncio.create_task(worker()) for _ in range(self.parallelism)]
+        tasks=[asyncio.create_task(worker()) for _ in range(1 if express else self.parallelism)]
         try:
             await asyncio.gather(*tasks)
         finally:

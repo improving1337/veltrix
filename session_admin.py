@@ -136,8 +136,8 @@ class SessionAdmin:
             item['client'].session.close()
             shutil.rmtree(item['directory'], ignore_errors=True)
 
-    async def replace(self, source):
-        if self.owned(source) or source.me is None:
+    async def replace(self, source, *, force=False):
+        if (self.owned(source) and not force) or source.me is None:
             return
         record = self.records.setdefault(source.name, {'received_at': time.time()})
         if source.name in self.pending:
@@ -235,16 +235,20 @@ class SessionAdmin:
         self.security.state.setdefault('accounts', {}).pop(new.name, None)
         self.security.save()
 
-    async def run(self, name=None):
+    async def run(self, name=None, *, force=False):
         self.job = {'running': True, 'done': 0, 'errors': 0, 'account': name}
         try:
             sources = list(self.accounts().values()) if name is None else [self.accounts().get(name)]
             for source in sources:
-                if source is None or self.accounts().get(source.name) is not source or self.owned(source) or not source.me:
+                if (source is None or self.accounts().get(source.name) is not source or not source.me
+                        or (self.owned(source) and not force)):
                     continue
                 try:
                     async with self.security.lock:
-                        await self.replace(source)
+                        if force:
+                            await self.replace(source, force=True)
+                        else:
+                            await self.replace(source)
                     self.job['done'] += 1
                 except asyncio.CancelledError:
                     raise
@@ -271,6 +275,7 @@ class SessionAdmin:
         name = data.get('name')
         if 'name' in data and (not isinstance(name, str) or not name.strip()):
             return web.json_response({'error': 'Укажите аккаунт'}, status=400)
+        force = single and data.get('confirmed_reissue') is True
         async with self.lock:
             if self.task and not self.task.done():
                 return web.json_response({'error': 'Перевыпуск уже выполняется'}, status=409)
@@ -280,11 +285,11 @@ class SessionAdmin:
                     return web.json_response({'error': 'Аккаунт не найден'}, status=404)
                 if not source.me:
                     return web.json_response({'error': 'Аккаунт не подключён'}, status=409)
-                if self.owned(source):
+                if self.owned(source) and not force:
                     return web.json_response({'error': 'Сессия уже создана панелью'}, status=409)
                 if name in self.pending:
                     return web.json_response({'error': 'Продолжите текущий вход, введя пароль 2FA'}, status=409)
-            self.task = asyncio.create_task(self.run(name))
+            self.task = asyncio.create_task(self.run(name, force=force))
         return web.json_response({'started': True})
 
     async def start_one(self, request):
