@@ -15,6 +15,13 @@ PARTICIPATE = r'\b(?:поучаств\w*|участв(?:овать|уй\w*)|пр
 BOT_START = r'\b(?:запуст\w*|старт\w*|откр\w*|перей\w*)\b[^\n,.]{0,40}\bбот\w*'
 CONDITION = re.compile(rf'(?P<bot>{BOT_START})|(?P<join>{JOIN.pattern})|(?P<entry>{PARTICIPATE})|(?:{PRESS.pattern}|{DEADLINE.pattern})', re.I)
 
+BOT_LINK = re.compile(r'(?:https?://)?(?:t\.me|telegram\.me)/[A-Za-z0-9_]+\?(?:[^\s()<>]*&)?(?:start|startapp|startgroup|startchannel)(?:=[^\s()<>]*)?(?=$|[\s()<>])', re.I)
+NAMED_INVITE = re.compile(r'(@[A-Za-z][A-Za-z0-9_]{3,})[ \t]*\(\s*((?:https?://)?(?:t\.me|telegram\.me)/(?:\+|joinchat/)[-\w]+)\s*\)', re.I)
+
+
+def telegram_link(link):
+    return link if link.lower().startswith(("@", "http")) else "https://" + link
+
 
 def relative_offset(match):
     value, units = match.groups()
@@ -62,14 +69,29 @@ def read_giveaway(text, published, buttons, *, fallback_deadline=None):
     heart = bool(press and "❤" in text[press.end():].split("\n", 1)[0])
     if select_button(buttons, heart) is None:
         return {"status":"skipped", "note":"Не удалось однозначно определить кнопку" + (" ❤️" if heart else "")}
-    channels, related = [], []
+    skipped = ["Запуск бота"] if BOT_LINK.search(text) or re.search(BOT_START, text, re.I) else []
+    text = BOT_LINK.sub('', text)
+    channels, related, aliases = [], [], {}
     conditions = list(CONDITION.finditer(text))
     boundaries = [condition.start() for condition in conditions[1:]] + [len(text)]
     for condition, end in zip(conditions, boundaries):
         clause = text[condition.end():end]
         if condition.lastgroup == 'join':
-            links = CHANNEL.findall(POST.sub('', clause))
-            channels.extend(link if link.lower().startswith(("@", "http")) else "https://" + link for link in links)
+            # Bare links can continue on the next line. New instructions cannot.
+            lines = clause.split('\n')
+            parts = lines[:1]
+            for line in lines[1:]:
+                if not line.strip():
+                    continue
+                if not CHANNEL.match(line.strip()):
+                    break
+                parts.append(line)
+            clause = '\n'.join(parts)
+            for named in NAMED_INVITE.finditer(clause):
+                username, invite = named.groups()
+                aliases[username[1:].lower()] = telegram_link(invite)
+            clause = NAMED_INVITE.sub(lambda match: match[2], clause)
+            channels.extend(telegram_link(link) for link in CHANNEL.findall(POST.sub('', clause)))
         elif condition.lastgroup == 'entry':
             related.extend(f'https://t.me/{channel.lower()}/{int(mid)}' for channel, mid in POST.findall(clause))
     if JOIN.search(text) and not channels:
@@ -77,6 +99,6 @@ def read_giveaway(text, published, buttons, *, fallback_deadline=None):
     deadline = giveaway_deadline(text, published) or fallback_deadline
     if deadline is None:
         return {"status":"skipped", "note":"Не удалось определить срок"}
-    skipped = ["Запуск бота"] if any(condition.lastgroup == 'bot' for condition in conditions) else []
     return {"status":"pending", "channels":list(dict.fromkeys(channels)), "skipped_conditions":skipped,
+            **({"invite_aliases": aliases} if aliases else {}),
             "related":list(dict.fromkeys(related)), "deadline":deadline.isoformat(), "heart":heart}

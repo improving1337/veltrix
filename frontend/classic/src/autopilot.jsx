@@ -91,6 +91,7 @@ export function Autopilot() {
           {channel.subscribers_only&&<Badge variant="soft" color="info">Только подписчики{channel.subscriber_count!=null?' · '+channel.subscriber_count:''}</Badge>}
           <span className="text-sm text-muted-foreground">Последняя проверка {moscow(channel.last_checked)}</span>
         </div>
+        <ChannelSchedule key={channel.id} channel={channel} path={channelPath} refresh={monitor.reload}/>
       </Card>}
       <Card title="Журнал публикаций" description="Откройте пост для просмотра графиков и списка действий.">
         <SortableTable columns={columns} data={posts} getRowId={row=>row.channelId+':'+row.post_id} autoResetPage={false} emptyMessage="Публикаций пока нет"/>
@@ -118,27 +119,100 @@ export function Autopilot() {
   </>
 }
 
+function ChannelSchedule({channel,path,refresh}) {
+  const [form,setForm]=useState(()=>{
+    const minutes=Math.round((channel.morning_peak??8.5)*60)%1440
+    return {view_mode:channel.view_mode||'legacy', view_day2_pct:channel.view_day2_pct??10,
+      morning_peak:[Math.floor(minutes/60),minutes%60].map(value=>String(value).padStart(2,'0')).join(':'),
+      opening:[channel.opening_views_pct??'',...(channel.next_hours_pct||[null,null]).map(value=>value??'')],
+      hours:channel.hours, view_activity:channel.view_activity}
+  })
+  const [testAt,setTestAt]=useState(()=>new Date(Date.now()+3*3600000).toISOString().slice(0,16))
+  const [preview,setPreview]=useState(null)
+  const [saved,setSaved]=useState(false)
+  const action=useAction()
+  const realistic=form.view_mode==='realistic'
+  const hourField=realistic?'view_activity':'hours'
+  const update=(key,value)=>{setForm(current=>({...current,[key]:value}));setPreview(null);setSaved(false)}
+  const payload=()=>({...form,view_day2_pct:Number(form.view_day2_pct),
+    opening_views_pct:form.opening[0]===''?null:Number(form.opening[0]),
+    next_hours_pct:form.opening.slice(1).map(value=>value===''?null:Number(value)),
+    morning_peak:form.morning_peak.split(':').reduce((total,value,index)=>total+Number(value)/60**index,0),
+    hours:form.hours.map(Number),view_activity:form.view_activity.map(Number)})
+  const chartRows=form[hourField].map((value,hour)=>({
+    hour:realistic?String(hour).padStart(2,'0')+':00':String(hour+1), value:Number(value),
+  }))
+  return <form className="mt-4 grid gap-4 border-t border-divider pt-4" onSubmit={event=>{
+    event.preventDefault()
+    action.run(async()=>{await post(path+'/schedule',payload());await refresh();setSaved(true)})
+  }}>
+    <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
+      <Picker label="График" items={[[ 'legacy','Легаси'],['realistic','Реалистик']]} value={form.view_mode} onValueChange={value=>update('view_mode',value)}/>
+      {realistic&&<>
+        <Input label="Утренний пик (МСК)" type="time" value={form.morning_peak} onChange={event=>update('morning_peak',event.target.value)} required/>
+        <Input label="Доля второго дня, %" type="number" min={0} max={100} step={1} value={form.view_day2_pct}
+          onChange={event=>update('view_day2_pct',event.target.value)} required/>
+      </>}
+    </div>
+    {realistic&&<table className="w-full max-w-lg text-left text-sm">
+      <caption className="mb-2 text-left text-muted-foreground">Доли от цели просмотров. Пустое поле — автоматически.</caption>
+      <thead><tr><th scope="col">Час после публикации</th><th scope="col">Доля, %</th></tr></thead>
+      <tbody>{form.opening.map((value,hour)=><tr key={hour} className="border-t border-divider">
+        <th scope="row" className="py-2 font-normal">{hour+1}</th>
+        <td className="w-32 py-2"><Input aria-label={'Доля за час '+(hour+1)} type="number" min={0} max={100} step={1}
+          value={value} placeholder="Авто" onChange={event=>update('opening',form.opening.map((item,i)=>i===hour?event.target.value:item))}/></td>
+      </tr>)}</tbody>
+    </table>}
+    <div className="grid min-w-0 gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(14rem,.55fr)]">
+      <div className="min-w-0">
+        <h3 className="mb-2 text-sm font-medium">{realistic?'Прайм-тайм по МСК':'Доли по часам после публикации'}</h3>
+        <BarChart data={chartRows} index="hour" series={[{key:'value',label:realistic?'Активность':'Доля, %',color:'var(--primary)'}]} height={220} locale="ru-RU"/>
+      </div>
+      <div className="max-h-64 overflow-auto rounded-md border border-divider px-3">
+        <table className="w-full text-left text-sm">
+          <thead className="sticky top-0 bg-card"><tr><th scope="col" className="py-2">{realistic?'Час (МСК)':'Час'}</th>
+            <th scope="col">{realistic?'Активность':'Доля, %'}</th></tr></thead>
+          <tbody>{chartRows.map(({hour},i)=><tr key={i} className="border-t border-divider">
+            <th scope="row" className="py-1 font-normal">{hour}</th>
+            <td className="w-28 py-1"><Input aria-label={(realistic?'Активность в ':'Доля за час ')+hour} type="number" min={0} max={100} step="any"
+              value={form[hourField][i]} onChange={event=>update(hourField,form[hourField].map((item,j)=>j===i?event.target.value:item))}/></td>
+          </tr>)}</tbody>
+        </table>
+      </div>
+    </div>
+    {!realistic&&<p className="text-sm">Сумма долей <b>{num(Math.round(form.hours.reduce((sum,value)=>sum+Number(value),0)*100)/100)}%</b> из 100%</p>}
+    <FormActions>
+      <Button type="submit" disabled={action.busy}>Сохранить расписание</Button>
+      <Input type="datetime-local" label="Время тестовой публикации (МСК)" value={testAt} onChange={event=>{setTestAt(event.target.value);setPreview(null)}}/>
+      <Button type="button" variant="outline" disabled={action.busy||!testAt} onClick={()=>action.run(async()=>{
+        const now=new Date(testAt+'+03:00')
+        if(!Number.isFinite(now.getTime()))throw new Error('Укажите дату публикации')
+        setPreview(await post(path+'/preview-views',{...payload(),published:now.toISOString(),total:Number(channel.max_views)||100}))
+      })}>Предпросмотр по МСК</Button>
+    </FormActions>
+    {saved&&<p className="text-sm text-success-text" role="status">Расписание сохранено.</p>}
+    <Problem message={action.error}/>
+    {preview?.counts?.length>0&&<section>
+      <h3 className="mb-2 text-sm font-medium">План просмотров</h3>
+      <Hourly data={preview.counts} title="План просмотров" published={preview.published}/>
+    </section>}
+  </form>
+}
+
 function ChannelSettings({channel,path,close,refresh,remove}) {
   const [form,setForm]=useState({
-    view_mode:channel.view_mode||'legacy',max_views:channel.max_views||0,max_reactions:channel.max_reactions||0,
+    max_views:channel.max_views||0,max_reactions:channel.max_reactions||0,
     giveaway_entries:!!channel.giveaway_entries,execute_plan:!!channel.execute_plan,views_enabled:!!channel.views_enabled,subscribers_only:!!channel.subscribers_only,
     allowed_reactions:channel.allowed_reactions||['❤️'],reaction_prompt:channel.reaction_prompt||'',
-    view_day2_pct:channel.view_day2_pct??10,
     giveaway_limit:channel.giveaway_limit??0,
-    opening_views_pct:channel.opening_views_pct??'',
-    morning_peak:[Math.floor(channel.morning_peak??8.5),Math.round((channel.morning_peak??8.5)%1*60)]
-      .map(value=>String(value).padStart(2,'0')).join(':'),
-    hours:channel.hours||Array(24).fill(0),view_activity:channel.view_activity||Array(24).fill(0),
   })
-  const [testAt,setTestAt]=useState('')
-  const [preview,setPreview]=useState(null)
   const [fullPrompt,setFullPrompt]=useState('')
   const [pollPrompt,setPollPrompt]=useState(false)
   const [roster,setRoster]=useState({count:channel.subscriber_count,checkedAt:channel.subscribers_checked_at})
   const viewLimit=form.subscribers_only ? roster.count : channel.connected_accounts
   const clampViews=value=>value!==''&&viewLimit!=null&&Number(value)>viewLimit?viewLimit:value
   const update=(key,value)=>{
-    setPreview(null);setFullPrompt('')
+    setFullPrompt('')
     setForm(state=>{
       const next={...state,[key]:value}
       if(key==='subscribers_only'&&value&&roster.count!=null)next.max_views=Math.min(Number(next.max_views),roster.count)
@@ -146,11 +220,8 @@ function ChannelSettings({channel,path,close,refresh,remove}) {
     })
   }
   const action=useAction()
-  const payload=()=>({...form,max_views:Number(clampViews(form.max_views)),max_reactions:Number(form.max_reactions),view_day2_pct:Number(form.view_day2_pct),
-    giveaway_limit:Number(form.giveaway_limit),opening_views_pct:form.opening_views_pct===''?null:Number(form.opening_views_pct),
-    morning_peak:form.morning_peak.split(':').reduce((total,value,index)=>total+Number(value)/60**index,0),
-    hours:form.hours.map(Number),view_activity:form.view_activity.map(Number)})
-  const editHour=(key,index,value)=>update(key,form[key].map((current,hour)=>hour===index?value:current))
+  const payload=()=>({...form,max_views:Number(clampViews(form.max_views)),max_reactions:Number(form.max_reactions),
+    giveaway_limit:Number(form.giveaway_limit)})
   function refreshSubscribers(){
     action.run(async()=>{
       const result=await post(path+'/subscribers')
@@ -168,9 +239,8 @@ function ChannelSettings({channel,path,close,refresh,remove}) {
     footer={<><Button type="button" variant="ghost" color="destructive" disabled={action.busy} onClick={remove}>Удалить канал</Button><Button type="submit" disabled={action.busy}>Сохранить</Button></>}>
     <div className="grid gap-4">
       <div className="grid gap-3 sm:grid-cols-2">
-        <Picker label="График" items={[[ 'legacy','Легаси'],['realistic','Реалистик']]} value={form.view_mode} onValueChange={value=>update('view_mode',value)}/>
-        {[['max_views','Цель просмотров'],['max_reactions','Лимит реакций'],['view_day2_pct','Доля второго дня, %']].map(([key,label])=><Input key={key} label={label} type="number" min={0}
-          max={key==='view_day2_pct'?100:key==='max_views'?undefined:channel.connected_accounts}
+        {[['max_views','Цель просмотров'],['max_reactions','Лимит реакций']].map(([key,label])=><Input key={key} label={label} type="number" min={0}
+          max={key==='max_views'?undefined:channel.connected_accounts}
           description={key==='max_views'&&viewLimit!=null?'Максимум: '+viewLimit:undefined}
           value={form[key]} onChange={event=>update(key,key==='max_views'?clampViews(event.target.value):event.target.value)} required/>)}
       </div>
@@ -188,37 +258,6 @@ function ChannelSettings({channel,path,close,refresh,remove}) {
           {roster.checkedAt&&<span className="ms-2 text-muted-foreground">{moscow(roster.checkedAt)} МСК</span>}</p>
         <div><Button type="button" variant="outline" size="sm" disabled={action.busy} onClick={refreshSubscribers}>Обновить список подписчиков</Button></div>
       </div>}
-      <details className="rounded-lg border border-divider p-3">
-        <summary className="cursor-pointer text-sm font-medium">Прайм-тайм и распределение по часам</summary>
-        <div className="mt-3 grid gap-3">
-          <p className="text-sm text-muted-foreground">Реалистик использует активность по времени МСК. Легаси распределяет проценты по часам с момента публикации.</p>
-          <div className="grid gap-3 sm:grid-cols-2">
-            <Input label="Пик после ночной публикации (МСК)" type="time" value={form.morning_peak}
-              onChange={event=>update('morning_peak',event.target.value)} required/>
-            <Input label="Просмотры в первый час, %" type="number" min={0} max={100} step={1}
-              value={form.opening_views_pct} onChange={event=>update('opening_views_pct',event.target.value)}
-              description="Пусто — автоматически. Доля учитывает резерв второго дня."/>
-          </div>
-          <p className="text-sm">Сумма долей Легаси <b>{num(Math.round(form.hours.reduce((sum,value)=>sum+Number(value),0)*100)/100)}%</b> из 100%</p>
-          <div className="grid max-h-60 gap-2 overflow-y-auto pe-2">
-            {form.hours.map((value,hour)=><div className="grid grid-cols-2 gap-3" key={hour}>
-              <Input label={'Час '+(hour+1)+' · %'} type="number" min={0} max={100} step="any"
-                value={value} onChange={event=>editHour('hours',hour,event.target.value)}/>
-              <Input label={String(hour).padStart(2,'0')+':00 МСК · активность'} type="number" min={0} max={100} step="any"
-                value={form.view_activity[hour]} onChange={event=>editHour('view_activity',hour,event.target.value)}/>
-            </div>)}
-          </div>
-          <div className="flex flex-wrap items-end gap-2">
-            <Input type="datetime-local" label="Время тестовой публикации (МСК)" value={testAt} onChange={event=>setTestAt(event.target.value)}/>
-            <Button type="button" variant="outline" disabled={action.busy||!testAt} onClick={()=>action.run(async()=>{
-              const now=new Date(testAt+'+03:00')
-              if(!Number.isFinite(now.getTime()))throw new Error('Укажите дату публикации')
-              setPreview(await post(path+'/preview-views',{...payload(),published:now.toISOString(),total:Number(form.max_views)}))
-            })}>Показать график</Button>
-          </div>
-          {preview?.counts?.length>0&&<Hourly data={preview.counts} title="План просмотров" published={preview.published}/>}
-        </div>
-      </details>
       <div className="grid gap-2">
         <strong className="text-sm">Разрешённые реакции</strong>
         <div className="flex flex-wrap gap-2">

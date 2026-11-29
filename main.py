@@ -820,6 +820,9 @@ def record_runtime_account_issue(name, error):
         _failed_connect(acc, DEAD_REASONS.get(error, "Требуется повторный вход"), "session")
 
 
+UNAUTHORIZED_SESSION = "сессия не авторизована — требуется повторный вход"
+
+
 FROZEN_ERRORS = (FrozenMethodInvalidError, FrozenParticipantMissingError)
 
 
@@ -867,7 +870,7 @@ async def connect_account(acc):
             if me is not None:
                 acc.freeze = await check_account_freeze(acc.client)
         if me is None:
-            _failed_connect(acc, "сессия не авторизована — требуется повторный вход", "session")
+            _failed_connect(acc, UNAUTHORIZED_SESSION, "session")
             try:
                 await asyncio.wait_for(acc.client.disconnect(), timeout=10)
             except Exception:
@@ -1175,6 +1178,7 @@ async def api_accounts(request):
                 ACCOUNT_ACTIVITY.issue(name, "session")
     return web.json_response({"items": [ser_account(a) for a in ACCOUNTS.values()],
                               "notices": ACCOUNT_ACTIVITY.notices() if ACCOUNT_ACTIVITY else [],
+                              "unauthorized": [acc.name for acc in ACCOUNTS.values() if unauthorized_session(acc)],
                               "load_errors": [{"name": name, "error": error}
                                               for name, error in sorted(ACCOUNT_LOAD_ERRORS.items())]})
 
@@ -1193,13 +1197,37 @@ async def api_account_flag(request):
 
 async def api_delete_account(request):
     async with SECURITY.lock:
-        return await _api_delete_account(request)
+        return web.json_response(await delete_account(request.match_info["acc"]))
 
 
-async def _api_delete_account(request):
-    """Удаляет аккаунт из панели: отключает клиент, стирает Account/<имя>.json и Session/<имя>.session.
-    Сессия в самом Telegram не завершается (log_out не вызываем) — удаляются только файлы."""
-    name = request.match_info["acc"]
+def unauthorized_session(acc):
+    return (acc.me is None and not acc.connecting and acc.error_kind == "session"
+            and acc.status == UNAUTHORIZED_SESSION)
+
+
+async def api_delete_unauthorized_accounts(request):
+    payload = await request.json()
+    names = payload.get("names") if isinstance(payload, dict) and payload.get("confirmed") is True else None
+    if not isinstance(names, list) or not names or any(not isinstance(name, str) for name in names):
+        fail("Подтвердите список аккаунтов для удаления")
+    removed, skipped, errors = [], [], []
+    async with SECURITY.lock:
+        for name in dict.fromkeys(names):
+            acc = ACCOUNTS.get(name)
+            if acc is None or not unauthorized_session(acc):
+                skipped.append(name)
+                continue
+            try:
+                await delete_account(name)
+            except web.HTTPException as exc:
+                errors.append({"name": name, "message": json.loads(exc.text)["error"]})
+            else:
+                removed.append(name)
+    return web.json_response({"removed": removed, "skipped": skipped, "errors": errors})
+
+
+async def delete_account(name):
+    """Remove local account and session files from the panel."""
     acc = ACCOUNTS.get(name)
     if acc is None:
         fail("Аккаунт не найден", web.HTTPNotFound)
@@ -1239,7 +1267,7 @@ async def _api_delete_account(request):
         fail("Аккаунт убран из панели, но файлы не удалились: " + "; ".join(errors))
     if ACCOUNT_FLAGS:
         ACCOUNT_FLAGS.forget(name)
-    return web.json_response({"ok": True, "removed": removed})
+    return {"ok": True, "removed": removed}
 
 
 async def api_my_avatar(request):
@@ -3245,6 +3273,7 @@ async def main():
         web.post("/api/accounts/{acc}/leave", api_account_leave_start),
         web.post("/api/accounts/{acc}/leave/stop", api_account_leave_stop),
         web.delete("/api/accounts/{acc}", api_delete_account),
+        web.post("/api/accounts/delete-unauthorized", api_delete_unauthorized_accounts),
         web.post("/api/accounts/{acc}/flag", api_account_flag),
         web.get("/api/accounts/{acc}/avatar", api_my_avatar),
         web.get("/api/accounts/{acc}/profile-photos", api_account_photos),
@@ -3294,8 +3323,8 @@ async def main():
     ])
     general_clients = lambda: service_clients(general_only=True)
     channels.set_usernames(lambda: {n: (a.me.username or "") for n, a in ACCOUNTS.items() if a.me is not None})
-    async def giveaway_order(*args):
-        return await app[dashboard.ORDER_SERVICES]["multi"].start_giveaway(*args)
+    async def giveaway_order(*args, **kwargs):
+        return await app[dashboard.ORDER_SERVICES]["multi"].start_giveaway(*args, **kwargs)
 
     def stop_giveaway_order(order_id):
         service = app[dashboard.ORDER_SERVICES]["multi"]

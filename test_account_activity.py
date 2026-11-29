@@ -3,7 +3,7 @@ import json
 import tempfile
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
@@ -107,6 +107,26 @@ class PanelActivityIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual([card["chat_id"] for card in view["items"]], [777000, 2])
                 await main.api_inbox_clear(None)
                 self.assertEqual(json.loads((await main.api_inbox(None)).text), {"items": [], "unread": 0})
+
+    async def test_bulk_delete_accepts_only_confirmed_unauthorized_sessions(self):
+        unauthorized = SimpleNamespace(me=None, connecting=False, error_kind="session", status=main.UNAUTHORIZED_SESSION)
+        authorized = SimpleNamespace(me=object(), connecting=False, error_kind=None, status="онлайн")
+        temporary = SimpleNamespace(me=None, connecting=False, error_kind="temporary", status="нет связи")
+        app = web.Application()
+        app.router.add_post("/accounts/delete-unauthorized", main.api_delete_unauthorized_accounts)
+        accounts = {"expired": unauthorized, "connected": authorized, "temporary": temporary}
+        with (patch.object(main, "ACCOUNTS", accounts),
+              patch.object(main, "SECURITY", SimpleNamespace(lock=asyncio.Lock())),
+              patch.object(main, "delete_account", new_callable=AsyncMock) as delete):
+            async with TestClient(TestServer(app)) as client:
+                response = await client.post("/accounts/delete-unauthorized", json={"names": list(accounts)})
+                self.assertEqual(response.status, 400)
+                delete.assert_not_awaited()
+                response = await client.post("/accounts/delete-unauthorized",
+                                             json={"names": list(accounts), "confirmed": True})
+                self.assertEqual(await response.json(),
+                                 {"removed": ["expired"], "skipped": ["connected", "temporary"], "errors": []})
+                delete.assert_awaited_once_with("expired")
 
     async def test_leave_distinguishes_groups_channels_and_folders(self):
         class Client:

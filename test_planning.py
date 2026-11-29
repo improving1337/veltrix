@@ -383,7 +383,7 @@ class EligibilityTests(unittest.IsolatedAsyncioTestCase):
             job = await joiner.start_giveaway('contest','https://t.me/example/12',['@second'],deadline,True)
             await job['task']
         self.assertCountEqual([item['account'] for item in job['items']],['one','two'])
-        self.assertEqual([target['key'] for target in job['extra']['channels']], ['example', 'second'])
+        self.assertEqual([target['key'] for target in job['extra']['channels']], ['second', 'example'])
         self.assertEqual(len(job['extra']['reaction_accounts']),1)
         self.assertLess(job['finish_at'],deadline)
         flags['one']='general'
@@ -476,8 +476,8 @@ class EligibilityTests(unittest.IsolatedAsyncioTestCase):
               patch('multi.random.uniform', return_value=0)):
             status, _ = await joiner._steps(job, job['items'][0], connected, job['key'])
         self.assertEqual(status, 'ok')
-        self.assertEqual(calls, [('join', 'linked'), ('join', 'shared'), ('view', ('linked', 15)),
-                                 ('press', ('linked', 15), True), ('join', 'example'), ('join', 'other'),
+        self.assertEqual(calls, [('join', 'shared'), ('join', 'other'), ('join', 'example'), ('join', 'linked'),
+                                 ('view', ('linked', 15)), ('press', ('linked', 15), True),
                                  ('view', ('example', 12)), ('press', ('example', 12), False)])
 
         with (patch.object(multi.ChannelJoiner, '_join', AsyncMock(return_value=('ok', 'подписка'))) as joined,
@@ -486,7 +486,7 @@ class EligibilityTests(unittest.IsolatedAsyncioTestCase):
               patch('multi.random.uniform', return_value=0)):
             status, _ = await joiner._steps(job, job['items'][0], connected, job['key'])
         self.assertEqual(status, 'err')
-        self.assertEqual([call.args[2] for call in joined.await_args_list], ['linked', 'shared'])
+        self.assertEqual([call.args[2] for call in joined.await_args_list], ['shared', 'other', 'example', 'linked'])
         pressed.assert_awaited_once()
 
     async def test_reposts_forward_once_to_each_selected_accounts_saved_messages(self):

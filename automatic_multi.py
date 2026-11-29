@@ -193,6 +193,7 @@ class Hub:
             'view_day2_pct': payload.get('view_day2_pct', mon.state['view_day2_pct']),
             'morning_peak': payload.get('morning_peak', mon.state['morning_peak']),
             'opening_views_pct': payload.get('opening_views_pct', mon.state['opening_views_pct']),
+            'next_hours_pct': payload.get('next_hours_pct', mon.state['next_hours_pct']),
             'view_mode': payload.get('view_mode', mon.state['view_mode']),
             'max_views': payload.get('max_views', mon.state['max_views']),
             'max_reactions': payload.get('max_reactions', mon.state['max_reactions']),
@@ -205,6 +206,10 @@ class Hub:
             'reaction_prompt': payload.get('reaction_prompt', mon.state['reaction_prompt']),
         }))
         return web.json_response(self.snapshot())
+
+    async def channel_schedule(self, request):
+        response = await self.lookup(request.match_info['id']).configure_schedule(request)
+        return response if response.status != 200 else web.json_response(self.snapshot())
 
     async def refresh_subscribers(self, request):
         monitor = self.lookup(request.match_info['id'])
@@ -266,6 +271,7 @@ def register(app, clients, directory, account_ids=None, preferences=None,
     app.router.add_post('/api/automatic/channels/{id}/start', hub.channel_start)
     app.router.add_post('/api/automatic/channels/{id}/stop', hub.channel_stop)
     app.router.add_post('/api/automatic/channels/{id}/config', hub.channel_config)
+    app.router.add_post('/api/automatic/channels/{id}/schedule', hub.channel_schedule)
     app.router.add_post('/api/automatic/channels/{id}/preview-views', hub.preview_views)
     app.router.add_post('/api/automatic/channels/{id}/test-post', hub.test_post)
     app.router.add_post('/api/automatic/channels/{id}/subscribers', hub.refresh_subscribers)

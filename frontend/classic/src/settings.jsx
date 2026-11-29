@@ -33,14 +33,15 @@ function PanelSettings({data,reload}) {
     }}>
       <div><p className="mb-2 text-sm font-medium">Видимые вкладки</p>
         <div className="grid gap-2 sm:grid-cols-2 xl:grid-cols-4">{Object.entries(labels).filter(([key])=>!['overview','settings','cs3bet'].includes(key)).map(([key,label])=>
-          <Check key={key} checked={!form.hidden_tabs.includes(key)} onChange={checked=>set('hidden_tabs',checked?form.hidden_tabs.filter(item=>item!==key):[...form.hidden_tabs,key])}>{label}</Check>)}</div>
+          <Check key={key} checked={!form.hidden_tabs.includes(key)} onChange={checked=>set('hidden_tabs',checked?form.hidden_tabs.filter(item=>item!==key):[...form.hidden_tabs,key])}>{label}</Check>)}
+          <Check checked={form.cs3bet_enabled} onChange={value=>set('cs3bet_enabled',value)}>Включить CS3BET</Check>
+        </div>
       </div>
       <div className="grid gap-3 sm:grid-cols-2">
         {[['view_spread','Разброс просмотров (±%)',0,100],['reaction_spread','Разброс реакций ниже лимита (%)',0,100],['search_workers','Аккаунтов для поиска профилей',1],['profile_group','Группа для поиска профилей']].map(([key,label,min,max])=>
           <Input key={key} label={label} type={min==null?'text':'number'} min={min} max={max} value={form[key]} onChange={event=>set(key,event.target.value)} required={min!=null}/>)}
         <Input label="Периоды статистики в днях" description="Через точку с запятой. Например, 0,5; 1; 7; 30." value={form.periods} onChange={event=>set('periods',event.target.value)} required/>
       </div>
-      <Check checked={form.cs3bet_enabled} onChange={value=>set('cs3bet_enabled',value)}>Включить CS3BET</Check>
       <Check checked={form.inbox_russian_only} onChange={value=>set('inbox_russian_only',value)}>Показывать диалоги с русским текстом последнего сообщения и сообщения Telegram (777000)</Check>
       <Check checked={form.autopilot_for_new_accounts} onChange={value=>set('autopilot_for_new_accounts',value)}>Назначать «Автопилот» новым аккаунтам</Check>
       <Problem message={action.error}/>

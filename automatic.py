@@ -47,7 +47,7 @@ INTENSITY_RATIOS = {'low': 0.25, 'normal': 0.5, 'high': 0.85}
 LOG = logging.getLogger(__name__)
 POST_SETTINGS = ('hours', 'max_views', 'max_reactions', 'execute_plan', 'views_enabled',
                  'allowed_reactions', 'reaction_prompt', 'subscribers_only', 'view_activity', 'view_day2_pct',
-                 'view_mode', 'morning_peak', 'opening_views_pct', 'giveaway_entries', 'giveaway_limit')
+                 'view_mode', 'morning_peak', 'opening_views_pct', 'next_hours_pct', 'giveaway_entries', 'giveaway_limit')
 EMOJI_PATTERN = r'[\U0001f000-\U0001faff\u2600-\u27bf]\ufe0f?'
 REACTION_POLICY_VERSION = 3
 VIEW_MODES = ('legacy', 'realistic')
@@ -547,7 +547,7 @@ def view_day_totals(total, day2_pct):
     return apportion(total, [100 - day2_pct, day2_pct])
 
 
-def validate_view_profile(activity, percent, morning_peak=DEFAULT_MORNING_PEAK, opening=None):
+def validate_view_profile(activity, percent, morning_peak=DEFAULT_MORNING_PEAK, opening=None, next_hours=(None, None)):
     if (not isinstance(activity, list) or len(activity) != 24 or any(
             type(value) not in (int, float) or not 0 <= value <= 100 for value in activity)
             or not any(activity)):
@@ -559,6 +559,12 @@ def validate_view_profile(activity, percent, morning_peak=DEFAULT_MORNING_PEAK, 
     if opening is not None and (type(opening) is not int or not 0 <= opening <= 100):
         raise ValueError('Доля первого часа должна быть целым числом от 0 до 100')
 
+    if (not isinstance(next_hours, (tuple, list)) or len(next_hours) != 2
+            or any(value is not None and (type(value) is not int or not 0 <= value <= 100) for value in next_hours)):
+        raise ValueError('Доли второго и третьего часа должны быть целыми числами от 0 до 100')
+    if sum(value or 0 for value in (opening, *next_hours)) > 100:
+        raise ValueError('Сумма долей первых трёх часов не может превышать 100%')
+
 
 def validate_legacy_hours(hours):
     if not isinstance(hours, list) or len(hours) != 24 or any(
@@ -568,14 +574,27 @@ def validate_legacy_hours(hours):
         raise ValueError('Сумма долей должна быть 100%')
 
 
-def view_counts(total, weights, day2_pct, opening_pct=None):
+def opening_distribution(total, first, weights, shares, retained_counts=None, available=None):
+    reserved = retained_counts or [0] * 3
+    manual = {hour: max(0, (total * share + 50) // 100 - reserved[hour])
+              for hour, share in enumerate(shares) if share is not None and (available is None or available[hour])}
+    if not manual or (available is not None and not any(value for hour, value in enumerate(available) if hour not in manual)):
+        return apportion(first, weights)
+    if sum(manual.values()) > first:
+        manual = dict(zip(manual, apportion(first, manual.values())))
+    automatic = [0 if hour in manual else weight for hour, weight in enumerate(weights)]
+    if not any(automatic):
+        automatic = [0 if hour in manual else available[hour] if available is not None else 1
+                     for hour in range(len(weights))]
+    counts = apportion(first - sum(manual.values()), automatic)
+    for hour, count in manual.items():
+        counts[hour] = count
+    return counts
+
+
+def view_counts(total, weights, day2_pct, opening_pct=None, next_hours=(None, None)):
     first, second = view_day_totals(total, day2_pct)
-    if opening_pct is None:
-        day_one = apportion(first, weights[:24])
-    else:
-        opening = min(first, (total * opening_pct + 50) // 100)
-        later = weights[1:24]
-        day_one = [opening, *apportion(first - opening, later if any(later) else [1] * 23)]
+    day_one = opening_distribution(total, first, weights[:24], (opening_pct, *next_hours))
     return day_one + apportion(second, weights[24:])
 
 
@@ -634,7 +653,7 @@ MAX_ACTIONS_PER_TICK = 4
 MAX_PARALLEL_ACTIONS = 3
 
 
-def timed_slots(total, weights, published, now, *, day2_pct=None, retained=(), deadline=None, opening_pct=None):
+def timed_slots(total, weights, published, now, *, day2_pct=None, retained=(), deadline=None, opening_pct=None, next_hours=(None, None)):
     """Spread new actions through the future part of the publication window."""
     published = parse_timestamp(published)
     window = len(weights)
@@ -667,12 +686,18 @@ def timed_slots(total, weights, published, now, *, day2_pct=None, retained=(), d
             apportion(first, remaining[:24] if any(remaining[:24]) else fractions[:24])
             + apportion(second, remaining[24:] if any(remaining[24:]) else fractions[24:])
         )
-        if opening_pct is not None and fractions[0] and any(fractions[1:24]):
-            first_end = published + timedelta(hours=1)
-            kept = sum((parse_timestamp(a.get('due')) or end) < first_end for a in retained)
-            opening = min(first, max(0, ((total + len(retained)) * opening_pct + 50) // 100 - kept))
-            later = remaining[1:24] if any(remaining[1:24]) else fractions[1:24]
-            by_hour[:24] = [opening, *apportion(first - opening, later)]
+        shares = (opening_pct, *next_hours)
+        if any(share is not None for share in shares):
+            reserved_counts = [0] * len(shares)
+            for action in retained:
+                due = parse_timestamp(action.get('due'))
+                if due is not None:
+                    hour = int((due - published).total_seconds() // 3600)
+                    if 0 <= hour < len(shares):
+                        reserved_counts[hour] += 1
+            first_weights = remaining[:24] if any(remaining[:24]) else fractions[:24]
+            by_hour[:24] = opening_distribution(total + len(retained), first, first_weights, shares,
+                                                 reserved_counts, fractions[:24])
     slots = []
     for h, count in enumerate(by_hour):
         if count <= 0:
@@ -756,7 +781,7 @@ class Monitor:
             'hours': DEFAULT_HOURS.copy(), 'view_activity': DEFAULT_VIEW_ACTIVITY.copy(),
             'view_day2_pct': DEFAULT_VIEW_DAY2_PCT, 'view_mode': 'legacy', 'max_views': 0, 'max_reactions': 0,
             'execute_plan': False, 'views_enabled': True, 'subscribers_only': False, 'giveaway_entries': False,
-            'giveaway_limit': 0, 'morning_peak': DEFAULT_MORNING_PEAK, 'opening_views_pct': None,
+            'giveaway_limit': 0, 'morning_peak': DEFAULT_MORNING_PEAK, 'opening_views_pct': None, 'next_hours_pct': [None, None],
             'allowed_reactions': list(ALLOWED_EMOJI), 'reaction_prompt': DEFAULT_PROMPT,
             'posts': [], 'subscriber_roster': None,
         }
@@ -1066,8 +1091,9 @@ class Monitor:
             curve = post['view_curve']
             percent = settings['view_day2_pct']
             opening = settings.get('opening_views_pct')
-            result['model_view_hours'] = view_counts(result['view_target'], curve, percent, opening)
-            result['model_view_shares'] = view_counts(1000, curve, percent, opening)
+            next_hours = settings.get('next_hours_pct', (None, None))
+            result['model_view_hours'] = view_counts(result['view_target'], curve, percent, opening, next_hours)
+            result['model_view_shares'] = view_counts(1000, curve, percent, opening, next_hours)
         else:
             result['model_view_hours'] = apportion(result['view_target'], settings['hours'])
             result['model_view_shares'] = [x * 10 for x in settings['hours']]
@@ -1354,7 +1380,8 @@ class Monitor:
                 await visit(next_link, min(deadline, parent_deadline))
             dependencies.append({'link': link, 'channels': related_entry['channels'],
                                  'deadline': deadline.timestamp(), 'heart': related_entry['heart'],
-                                 'skipped_conditions': related_entry.get('skipped_conditions', [])})
+                                 'skipped_conditions': related_entry.get('skipped_conditions', []),
+                                 **({'invite_aliases': related_entry['invite_aliases']} if related_entry.get('invite_aliases') else {})})
             visiting.remove(identity)
             resolved.add(identity)
 
@@ -1385,7 +1412,8 @@ class Monitor:
                 dependencies = (await self.giveaway_dependencies(reader or self.client(random_reader=True), link, entry)
                                 if entry.get('related') else [])
                 job = await self.giveaway_order(order_id, link, entry["channels"], deadline.timestamp(),
-                                                entry["heart"], dependencies, self.post_settings(post).get('giveaway_limit', 0))
+                                                entry["heart"], dependencies, self.post_settings(post).get('giveaway_limit', 0),
+                                                invite_aliases=entry.get('invite_aliases'))
             except ValueError as exc:
                 entry.update(status="skipped", note=str(exc))
             else:
@@ -1674,11 +1702,14 @@ class Monitor:
         random.shuffle(candidates)  # Do not always choose the first account names.
         needed = min(max(0, target - len(fixed) - len(pending)), len(candidates))
         opening_pct = settings.get('opening_views_pct') if service == 'views' and new_view_timing else None
+        next_hours = settings.get('next_hours_pct', (None, None)) if service == 'views' and new_view_timing else (None, None)
+        custom_opening = any(share is not None for share in (opening_pct, *next_hours))
         slots = timed_slots(needed, weights, post['post_date'], now, day2_pct=day2_pct,
-                            retained=fixed + pending, deadline=deadline, opening_pct=opening_pct)
+                            retained=fixed + pending, deadline=deadline, opening_pct=opening_pct,
+                            next_hours=next_hours)
         if (slots and service in ('views', 'reactions', 'reposts') and not (fixed or pending)
                 and not (service == 'views' and day2_pct == 100)
-                and (opening_pct is None or parse_timestamp(slots[0]) < parse_timestamp(post['post_date']) + timedelta(hours=1))):
+                and (not custom_opening or parse_timestamp(slots[0]) < parse_timestamp(post['post_date']) + timedelta(hours=1))):
             slots[0] = now.isoformat()
         new_actions = [
             {'account': name, 'account_id': self.account_identity(name, client),
@@ -1958,20 +1989,34 @@ class Monitor:
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
 
+    def schedule_settings(self, payload):
+        values = {key: payload.get(key, self.state[key]) for key in
+                  ('view_mode', 'hours', 'view_activity', 'view_day2_pct', 'morning_peak', 'opening_views_pct', 'next_hours_pct')}
+        if values['view_mode'] not in VIEW_MODES:
+            raise ValueError('Выбери «Легаси» или «Реалистик»')
+        validate_view_profile(values['view_activity'], values['view_day2_pct'], values['morning_peak'],
+                              values['opening_views_pct'], values['next_hours_pct'])
+        validate_legacy_hours(values['hours'])
+        values['hours'] = [float(value) for value in values['hours']]
+        return values
+
+    async def configure_schedule(self, request):
+        payload = await request.json()
+        try:
+            if not isinstance(payload, dict):
+                raise ValueError('Проверьте параметры расписания')
+            settings = self.schedule_settings(payload)
+        except ValueError as exc:
+            return web.json_response({'error': str(exc)}, status=400)
+        self.state.update(settings)
+        self.save()
+        return web.json_response(self.snapshot())
+
     async def configure(self, request):
         payload = await request.json()
-        view_mode = payload.get('view_mode', self.state['view_mode'])
-        activity = payload.get('view_activity', self.state['view_activity'])
-        day2_pct = payload.get('view_day2_pct', self.state['view_day2_pct'])
-        morning_peak = payload.get('morning_peak', self.state['morning_peak'])
-        opening = payload.get('opening_views_pct', self.state['opening_views_pct'])
         giveaway_limit = payload.get('giveaway_limit', self.state['giveaway_limit'])
-        hours = payload.get('hours')
         try:
-            if view_mode not in VIEW_MODES:
-                raise ValueError('Выбери «Легаси» или «Реалистик»')
-            validate_view_profile(activity, day2_pct, morning_peak, opening)
-            validate_legacy_hours(hours)
+            schedule = self.schedule_settings(payload)
             if type(giveaway_limit) is not int or giveaway_limit < 0:
                 raise ValueError('Лимит участников должен быть целым числом от 0')
         except ValueError as exc:
@@ -2011,9 +2056,7 @@ class Monitor:
         roster = self.subscriber_roster()
         if subscribers_only and roster is not None:
             max_views = min(max_views, len(roster['identities']))
-        self.state.update({'hours': [float(x) for x in hours],
-                           'view_activity': activity, 'view_day2_pct': day2_pct, 'view_mode': view_mode,
-                           'morning_peak': morning_peak, 'opening_views_pct': opening, 'giveaway_limit': giveaway_limit,
+        self.state.update({**schedule, 'giveaway_limit': giveaway_limit,
                            'max_views': max_views, 'max_reactions': max_reactions,
                            'execute_plan': execute, 'views_enabled': views_enabled,
                            'subscribers_only': subscribers_only, 'allowed_reactions': allowed,
@@ -2032,7 +2075,7 @@ class Monitor:
         return web.json_response({'prompt': reaction_system_prompt(allowed, count, guidance, payload.get('poll') is True)})
 
     async def test_post(self, request):
-        from multi import subscription_targets, with_source_channel
+        from multi import giveaway_subscriptions
         from posts import parse_post_link
 
         payload = await request.json()
@@ -2079,19 +2122,14 @@ class Monitor:
                 entry.update(status='skipped', note=str(exc))
             else:
                 root = {**entry, 'link': link, 'deadline': deadline.timestamp()}
+                subscriptions = giveaway_subscriptions(channel.rsplit('/', 1)[-1], entry['channels'], linked,
+                                                       entry.get('invite_aliases'))
                 steps = []
-                already_planned = set()
                 for requirement in [*linked, root]:
-                    source = (requirement['link'].rsplit('/', 1)[0] if requirement['link'] else channel)
-                    targets = with_source_channel(source.rsplit('/', 1)[-1], subscription_targets(requirement['channels']))
-                    subscriptions = []
-                    for target in targets:
-                        identity = (target['kind'], target['key'].lower() if target['kind'] == 'public' else target['key'])
-                        if identity not in already_planned:
-                            subscriptions.append(target['link'])
-                            already_planned.add(identity)
-                    steps.append({'service': 'Саб+Уч' if len(targets) > 1 else 'Уч', 'post': requirement['link'],
-                                  'channel': source, 'subscribe': subscriptions,
+                    source = requirement['link'].rsplit('/', 1)[0] if requirement['link'] else channel
+                    steps.append({'service': 'Саб+Уч' if not steps and len(subscriptions) > 1 else 'Уч',
+                                  'post': requirement['link'], 'channel': source,
+                                  'subscribe': [target['link'] for target in subscriptions] if not steps else [],
                                   'skipped_conditions': requirement.get('skipped_conditions', [])})
                 services = list(dict.fromkeys(step['service'] for step in steps))
                 available = self.public_account_count()
@@ -2119,9 +2157,10 @@ class Monitor:
             day2_pct = payload.get('view_day2_pct', self.state['view_day2_pct'])
             morning_peak = payload.get('morning_peak', self.state['morning_peak'])
             opening = payload.get('opening_views_pct', self.state['opening_views_pct'])
+            next_hours = payload.get('next_hours_pct', self.state['next_hours_pct'])
             hours = payload.get('hours', self.state['hours'])
             if mode == 'realistic':
-                validate_view_profile(activity, day2_pct, morning_peak, opening)
+                validate_view_profile(activity, day2_pct, morning_peak, opening, next_hours)
             else:
                 validate_legacy_hours(hours)
             published = parse_timestamp(payload.get('published'))
@@ -2135,7 +2174,7 @@ class Monitor:
                                      content_type='application/json') from None
         if mode == 'realistic':
             curve = view_curve(published, activity, morning_peak=morning_peak)
-            counts = view_counts(total, curve, day2_pct, opening)
+            counts = view_counts(total, curve, day2_pct, opening, next_hours)
         else:
             counts = apportion(total, hours)
         return web.json_response({'counts': counts, 'view_mode': mode, 'published': published.isoformat()},

@@ -91,6 +91,21 @@ export function Profiles({parameters,navigate,settings,query}) {
   const [status,setStatus]=useState(parameters.filter||'all')
   const [tag,setTag]=useState('all')
   const [selected,setSelected]=useState('')
+  const cleanup=useAction()
+  const confirm=useConfirm()
+  const [cleanupResult,setCleanupResult]=useState('')
+  const unauthorized=query.data?.unauthorized||[]
+  function removeUnauthorized(){
+    cleanup.run(async()=>{
+      if(!await confirm({title:`Удалить неавторизованные сессии (${unauthorized.length})?`,
+        text:'Будут удалены локальные файлы аккаунтов со статусом «сессия не авторизована — требуется повторный вход».',
+        danger:true,label:'Удалить'}))return
+      const result=await post('/api/accounts/delete-unauthorized',{confirmed:true,names:unauthorized})
+      setCleanupResult(`Удалено ${result.removed.length} · пропущено ${result.skipped.length}`)
+      if(result.errors.length)cleanup.setError(result.errors.map(item=>item.name+' · '+item.message).join(' · '))
+      await query.reload()
+    })
+  }
   const [inventory,setInventory]=useState(false)
   const [mobile,setMobile]=useState(()=>localStorage.getItem('veltrix-accounts-column')||'username')
   const wide=useWide()
@@ -127,9 +142,13 @@ export function Profiles({parameters,navigate,settings,query}) {
       <MetricCard label="Активные" value={query.data?active.size:null} icon={<UserRoundCheck/>}/>
       <MetricCard label="Замороженные" value={query.data?frozen.size:null} icon={<Shield/>}/>
     </div>
-    <Problem message={query.error}/>
+    <Problem message={query.error||cleanup.error}/>
+    {cleanupResult&&<p className="text-sm" role="status">{cleanupResult}</p>}
     {(query.data?.load_errors||[]).map(item=><Problem key={item.name} message={item.name+' · '+item.error}/>)}
-    <Card title="Список аккаунтов">
+    <Card title="Список аккаунтов" action={unauthorized.length>0&&
+      <Button variant="outline" color="destructive" disabled={cleanup.busy} onClick={removeUnauthorized}>
+        <Trash2/>Удалить неавторизованные ({unauthorized.length})
+      </Button>}>
       <div className="mb-4 flex flex-wrap items-center gap-2">
         <Picker items={statuses} value={status} onValueChange={setStatus} aria-label="Статус"/>
         <Picker items={[[ 'all','Все метки'],...accountFlags]} value={tag} onValueChange={setTag} aria-label="Метка"/>

@@ -301,14 +301,59 @@ class AutopilotTests(unittest.IsolatedAsyncioTestCase):
             response = await mon.test_post(request)
         result = json.loads(response.text)
         self.assertEqual(result['kind'], 'giveaway')
-        self.assertEqual(result['plan']['service'], 'Уч и Саб+Уч')
+        self.assertEqual(result['plan']['service'], 'Саб+Уч и Уч')
         self.assertEqual(result['plan']['accounts'], 3)
-        self.assertEqual(result['plan']['steps'][-1]['subscribe'], ['https://t.me/example', '@sponsor'])
+        self.assertEqual(result['plan']['steps'][0]['subscribe'], ['@sponsor', 'https://t.me/example', 'https://t.me/linked'])
+        self.assertEqual(result['plan']['steps'][-1]['subscribe'], [])
         self.assertEqual(result['plan']['steps'][-1]['skipped_conditions'], ['Запуск бота'])
         self.assertEqual(mon.state['posts'], [])
         self.assertFalse(mon.storage.exists())
         mon.giveaway_order.assert_not_awaited()
         dispatch.assert_not_awaited()
+
+    async def test_linked_preview_keeps_named_invite_and_skips_deep_link(self):
+        mon = self.monitor
+        mon.state['channel'] = 'https://t.me/cs2lab'
+        root = self.message(1106, '🎁 Розыгрыш Tooth Fairy\n'
+                            '1️⃣ Подписаться на @giveaway_CS2 (https://t.me/+AFtsDS7cdEQ3MDQy)\n'
+                            '2️⃣ Поучаствовать тут (https://t.me/giveaway_CS2/1100)\n'
+                            '3️⃣ Нажать кнопку ❤️\nИтоги через 1 день')
+        child = self.message(1100, '🎉 Розыгрыш Breakthrough\n'
+                             '— Подписаться [сюда](https://t.me/+jAatlvrLjEtiMGQy)\n'
+                             '— Зайти [сюда](https://t.me/StabilityGame?start=rf_EGKXKL57) и забрать подарок\n'
+                             '— Переслать пост другу\nИтоги через 2 дня')
+        for message in (root, child):
+            message.reply_markup = types.ReplyInlineMarkup([types.KeyboardInlineButtonRow([
+                types.KeyboardInlineButton('❤️', types.InlineButtonTypeCallback(b'entry')),
+            ])])
+        self.clients = {'reader': SimpleNamespace(get_messages=AsyncMock(side_effect=[root, child]))}
+        with (patch('automatic.utc_now', return_value=self.now),
+              patch('automatic.env_value', return_value=''),
+              patch.object(mon, 'channel_reactions', AsyncMock(return_value={'❤️'}))):
+            result = json.loads((await mon.test_post(_JsonRequest({'link': 'https://t.me/cs2lab/1106'}))).text)
+        first, second = result['plan']['steps']
+        self.assertEqual([first['post'], second['post']], ['https://t.me/giveaway_cs2/1100', 'https://t.me/cs2lab/1106'])
+        self.assertEqual(first['subscribe'], ['https://t.me/+AFtsDS7cdEQ3MDQy', 'https://t.me/+jAatlvrLjEtiMGQy',
+                                              'https://t.me/cs2lab'])
+        self.assertEqual(first['skipped_conditions'], ['Запуск бота'])
+        self.assertEqual(second['subscribe'], [])
+
+    async def test_schedule_preview_and_execution_use_the_first_three_hour_shares(self):
+        mon = self.monitor
+        settings = {'view_mode': 'realistic', 'opening_views_pct': 25,
+                    'next_hours_pct': [10, 5], 'view_day2_pct': 20}
+        response = await mon.configure_schedule(_JsonRequest(settings))
+        self.assertEqual(response.status, 200)
+        preview = await mon.preview_views(_JsonRequest({'published': self.now.isoformat(), 'total': 100}))
+        counts = json.loads(preview.text)['counts']
+        self.assertEqual(counts[:3], [25, 10, 5])
+        self.assertEqual(sum(counts[24:]), 20)
+        slots = automatic.timed_slots(100, [1] * 48, self.now, self.now,
+                                      day2_pct=20, opening_pct=25, next_hours=[10, 5])
+        actual = [sum(hour <= (automatic.parse_timestamp(due) - self.now).total_seconds() / 3600 < hour + 1
+                      for due in slots) for hour in range(3)]
+        self.assertEqual(actual, counts[:3])
+        self.assertEqual(len(slots), 100)
 
     async def test_text_url_entities_follow_telegram_utf16_offsets(self):
         message = self.message(7,'⚡ 🐱 Канал и текст')

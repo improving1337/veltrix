@@ -95,6 +95,24 @@ def with_source_channel(channel, targets):
                        if target["kind"] != "public" or target["key"].lower() != channel.lower()]
 
 
+def giveaway_subscriptions(root_channel, root_channels, dependencies, aliases=None):
+    """Apply explicit invite aliases across the chain before adding public fallbacks."""
+    invite_by_name = {}
+    for entry in dependencies:
+        invite_by_name.update(entry.get("invite_aliases", {}))
+    invite_by_name.update(aliases or {})
+    explicit = list(root_channels)
+    sources = [root_channel]
+    for entry in dependencies:
+        explicit.extend(entry["channels"])
+        sources.append(parse_post_link(entry["link"])[1][0])
+    links = explicit + [f"https://t.me/{channel}" for channel in sources]
+    return subscription_targets([
+        invite_by_name.get(target["key"].lower(), target["link"]) if target["kind"] == "public" else target["link"]
+        for target in subscription_targets(links)
+    ])
+
+
 def reaction_accounts(items, percent):
     total = len(items)
     count = (total * percent + 50) // 100
@@ -115,7 +133,9 @@ class MultiJoiner(ChannelJoiner):
         emoji = extra.get("emoji") or REACTIONS[0]
         if emoji != "random" and emoji not in REACTIONS:
             raise ValueError("Неизвестная реакция")
-        chans = with_source_channel(channel, subscription_targets(extra.get("channels") or []))
+        chans = subscription_targets(extra.get("channels") or [])
+        if not extra.get("giveaway_subscriptions"):
+            chans = with_source_channel(channel, chans)
         try:
             count, dmin, dmax = int(count), int(dmin), int(dmax)
         except (TypeError, ValueError):
@@ -217,12 +237,14 @@ class MultiJoiner(ChannelJoiner):
                 extra["reaction_accounts"] = reaction_accounts(plan["items"], percent)
         return await super().start(plan_id)
 
-    async def start_giveaway(self, order_id, link, channels, deadline, heart, dependencies=(), account_limit=0):
+    async def start_giveaway(self, order_id, link, channels, deadline, heart, dependencies=(), account_limit=0, *, invite_aliases=None):
         if order_id in self.jobs:
             return self.jobs[order_id]
         requirements = [{"link": entry["link"], "key": parse_post_link(entry["link"])[1],
                          "channels": subscription_targets(entry["channels"]), "heart": entry["heart"]}
                         for entry in dependencies]
+        channel = parse_post_link(link)[1][0]
+        subscriptions = giveaway_subscriptions(channel, channels, dependencies, invite_aliases)
         deadline = min([deadline] + [entry["deadline"] for entry in dependencies])
         remaining = deadline - time.time()
         if remaining <= 0:
@@ -231,7 +253,8 @@ class MultiJoiner(ChannelJoiner):
         public_filter = {"field": "flag", "op": "=", "value": "public"}
         size = max(1, len(self._alive()))
         result = await self.make_plan(link, min(size, account_limit) if account_limit else size, 0, 0, {
-            "channels": channels, "reaction_percent": 50, "emoji": "❤️",
+            "channels": [target["link"] for target in subscriptions], "reaction_percent": 50, "emoji": "❤️",
+            "giveaway_subscriptions": True,
             "account_filters": [public_filter], "finish_at": finish,
             "realistic": {"minutes": 60, "boost": 70},
             "giveaway_deadline": deadline, "giveaway_heart": heart,
@@ -241,7 +264,7 @@ class MultiJoiner(ChannelJoiner):
             return self.jobs[order_id]
         plan["id"] = order_id
         plan["extra"].update(giveaway_deadline=deadline, giveaway_heart=heart,
-                             giveaway_dependencies=requirements)
+                             giveaway_dependencies=requirements, giveaway_subscriptions=True)
         self.plans[order_id] = plan
         await self.start(order_id)
         return self.jobs[order_id]
@@ -311,20 +334,25 @@ class MultiJoiner(ChannelJoiner):
             except asyncio.TimeoutError:
                 return False
 
-        for entry in extra.get("giveaway_dependencies", []):
-            if job["stop"].is_set() or await plan_options.wait_before_action(extra):
-                return "skip", "выполнение связанного розыгрыша остановлено"
-            child = {**job, "extra": {**job["extra"], "channels": entry["channels"],
-                                     "giveaway_heart": entry["heart"], "giveaway_dependencies": []}}
-            state, note = await self._steps(child, it, client, entry["key"], joined_targets)
-            log((state, f'{entry["link"]}: {note}'))
-            if state != "ok":
-                return state, " · ".join(notes + ["условие связанного розыгрыша не выполнено"])
+        async def enter_dependencies():
+            for entry in extra.get("giveaway_dependencies", []):
+                if job["stop"].is_set() or await plan_options.wait_before_action(extra):
+                    return "skip", "выполнение связанного розыгрыша остановлено"
+                child = {**job, "extra": {**job["extra"], "channels": [] if extra.get("giveaway_subscriptions") else entry["channels"],
+                                         "giveaway_heart": entry["heart"], "giveaway_dependencies": []}}
+                state, note = await self._steps(child, it, client, entry["key"], joined_targets)
+                log((state, f'{entry["link"]}: {note}'))
+                if state != "ok":
+                    return state, " · ".join(notes + ["условие связанного розыгрыша не выполнено"])
+
+        if not extra.get("giveaway_subscriptions"):
+            if result := await enter_dependencies():
+                return result
 
         # 1. подписка на каналы
         chans = extra.get("channels") or []
         posts = extra.get("posts")
-        if not posts:
+        if not posts and not extra.get("giveaway_subscriptions"):
             # Saved orders from older versions may lack the source channel.
             chans = with_source_channel(key[0], chans)
         joined = 0
@@ -333,7 +361,7 @@ class MultiJoiner(ChannelJoiner):
             if job["stop"].is_set():
                 break
             it["note"] = f"подписывается ({i + 1}/{len(chans)})…"
-            required_source = not posts and i == 0
+            required_source = not posts and not extra.get("giveaway_subscriptions") and i == 0
             join_extra = {**extra, "require_membership": True} if required_source or giveaway_entry else extra
             identity = (ch["kind"], ch["key"].lower() if ch["kind"] == "public" else ch["key"])
             state, note = (("ok", "уже в канале") if identity in joined_targets
@@ -353,6 +381,10 @@ class MultiJoiner(ChannelJoiner):
             log(("ok", f"подписка {joined}/{len(chans)}"))
         if giveaway_entry and joined < len(chans):
             return "err", " · ".join(notes + ["условия подписки не выполнены"])
+
+        if extra.get("giveaway_subscriptions"):
+            if result := await enter_dependencies():
+                return result
 
         # Handle each post in order, completing its actions before the next one.
         chosen = extra.get("reaction_accounts")
