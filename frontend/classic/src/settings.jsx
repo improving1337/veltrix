@@ -26,6 +26,7 @@ function PanelSettings({data,reload}) {
       event.preventDefault()
       action.run(async()=>{
         const {periods,...values}=form
+        delete values.deploy_phone_prefix
         await post('/api/panel-settings',{...values,view_spread:Number(form.view_spread),reaction_spread:Number(form.reaction_spread),search_workers:Number(form.search_workers),
           history_periods_days:periods.trim().split(/[;\s]+/).filter(Boolean).map(value=>Number(value.replace(',','.')))})
         await reload();setSaved(true)

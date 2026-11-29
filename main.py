@@ -11,8 +11,10 @@ import random
 import re
 import secrets
 import shutil
+import signal
 import socket
 import tarfile
+import sys
 import tempfile
 import threading
 import time
@@ -41,6 +43,7 @@ import account_profile_manager
 import account_music_manager
 import account_activity
 import account_deploy
+import account_language
 import account_flags
 import message_photos
 import session_admin
@@ -71,6 +74,7 @@ TEMPLATE_PAGE = 60  # сколько профилей тянем за раз
 # ======================================
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s", force=True)
+logging.getLogger("telethon.client.updates").setLevel(logging.WARNING)
 
 
 class Account:
@@ -344,7 +348,7 @@ def _cached_profile_meta(acc):
     if not isinstance(cached, dict) or cached.get('telegram_id') != getattr(acc.me, 'id', None):
         return None
     return {k: cached.get(k) for k in ('bio', 'birthday', 'avatar_count',
-                                        'last_avatar_change', 'music_count', 'checked_at')}
+                                        'last_avatar_change', 'music_count', 'gift_count', 'checked_at')}
 
 
 def invalidate_account_profile(acc):
@@ -363,11 +367,13 @@ async def _refresh_account_profile(acc):
                 return
             # Separate calls help report partial information if only one API is unavailable.
             meta = {'telegram_id': acc.me.id, 'bio': '', 'birthday': '',
-                    'avatar_count': None, 'last_avatar_change': '', 'music_count': None, 'checked_at': time.time()}
+                    'avatar_count': None, 'last_avatar_change': '', 'music_count': None,
+                    'gift_count': None, 'checked_at': time.time()}
             try:
                 full = await asyncio.wait_for(get_full(acc), timeout=25)
                 meta['bio'] = full['bio']
                 meta['birthday'] = full['birthday']
+                meta['gift_count'] = full['gift_count']
             except Exception as exc:
                 logging.warning('[PROFILE] %s full: %s: %s', acc.name, type(exc).__name__, exc)
                 meta['bio'] = None
@@ -1377,7 +1383,8 @@ async def get_full(acc):
     full = (await acc.client(GetFullUserRequest("me"))).full_user
     b = getattr(full, "birthday", None)
     birthday = f"{b.day:02d}.{b.month:02d}" + (f".{b.year}" if getattr(b, "year", None) else "") if b else ""
-    return {"bio": getattr(full, "about", "") or "", "birthday": birthday}
+    return {"bio": getattr(full, "about", "") or "", "birthday": birthday,
+            "gift_count": getattr(full, "stargifts_count", None) or 0}
 
 
 async def is_public(acc, key_cls):
@@ -1423,7 +1430,7 @@ async def set_last_seen_hidden(acc, hidden):
 
 async def full_info(acc):
     info = await get_full(acc)
-    info["session_language"] = getattr(getattr(acc.client, "_init_request", None), "lang_code", "en")
+    info["session_language"] = account_language.session_language(acc) or "en"
     try:
         info["last_seen_hidden"] = await is_last_seen_hidden(acc)
     except Exception:
@@ -1442,7 +1449,7 @@ async def api_full(request):
     value = await full_info(acc)
     meta = ACCOUNT_PROFILE_CACHE.get(acc.name)
     if isinstance(meta, dict) and meta.get('telegram_id') == acc.me.id:
-        meta.update({'bio': value['bio'], 'birthday': value['birthday']})
+        meta.update({'bio': value['bio'], 'birthday': value['birthday'], 'gift_count': value['gift_count']})
     return web.json_response(value)
 
 
@@ -2570,6 +2577,8 @@ async def api_events(request):
         while True:
             try:
                 ev = await asyncio.wait_for(q.get(), timeout=15)
+                if ev is None:
+                    break
                 await resp.write(f"data: {json.dumps(ev, ensure_ascii=False)}\n\n".encode())
             except asyncio.TimeoutError:
                 await resp.write(b": ping\n\n")
@@ -3053,14 +3062,14 @@ async def api_account_activity(request):
 async def api_account_language(request):
     acc = get_acc(request)
     data = await request.json()
-    code = data.get("language") if isinstance(data, dict) else None
-    if not isinstance(code, str) or not re.fullmatch(r"[a-z]{2,3}(?:-[a-z0-9]{2,8})?", code):
-        fail("Укажите код языка, например ru")
-    path = ACCOUNT_DIR / f"{acc.name}.json"
-    config = json.loads(path.read_text(encoding="utf-8-sig"))
-    config["lang_code"] = code
-    account_security.private_json(path, config)
-    acc.client._init_request.lang_code = code
+    try:
+        code = account_language.normalize_language(data.get("language") if isinstance(data, dict) else None)
+        async with SECURITY.lock:
+            if ACCOUNTS.get(acc.name) is not acc:
+                fail("Аккаунт не найден", web.HTTPNotFound)
+            account_language.save_language(ACCOUNT_DIR, acc, code)
+    except ValueError as exc:
+        fail(str(exc))
     return web.json_response({"session_language": code})
 
 
@@ -3167,9 +3176,41 @@ async def api_account_leave_stop(request):
     return web.json_response(leave_job_view(acc))
 
 
+def read_stop_command(stream, request_stop):
+    try:
+        for command in stream:
+            if command.strip().casefold() in {"stop", "exit", "^c"}:
+                request_stop()
+                return
+    except (OSError, ValueError):
+        # A detached console may have no readable stdin.
+        return
+
+
+async def stop_http_background(app):
+    for queue in tuple(SUBSCRIBERS):
+        if queue.full():
+            queue.get_nowait()
+        queue.put_nowait(None)
+    tasks = list(ACCOUNT_PROFILE_TASKS.values())
+    for task in tasks:
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+
+
 async def main():
     global PANEL_PASSWORD, SESSION_ADMIN, ACCOUNT_FLAGS, PANEL_PREFERENCES, ACCOUNT_ACTIVITY
     print("[START] Скрипт запущен.", flush=True)
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for event in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(event, stop.set)
+        except NotImplementedError:
+            signal.signal(event, lambda *_: loop.call_soon_threadsafe(stop.set))
+    console = threading.Thread(target=read_stop_command, args=(sys.stdin, lambda: loop.call_soon_threadsafe(stop.set)),
+                               daemon=True, name="panel-console")
+    console.start()
     TEMPLATE_AVATARS.mkdir(exist_ok=True)
     preferences = PANEL_PREFERENCES = panel_settings.PanelSettings(BASE_DIR)
     ACCOUNT_FLAGS = account_flags.AccountFlags(BASE_DIR)
@@ -3364,7 +3405,8 @@ async def main():
     presence.keeper.configure(general_clients, BASE_DIR / "presence.json")
     presence.register(app)
     presence.keeper.start()
-    runner = web.AppRunner(app)
+    app.on_shutdown.append(stop_http_background)
+    runner = web.AppRunner(app, shutdown_timeout=3)
     await runner.setup()
     await web.TCPSite(runner, HOST, PORT).start()
     print(f"\n[2] Веб-панель слушает {HOST}:{PORT}", flush=True)
@@ -3385,18 +3427,26 @@ async def main():
         print("[TELEGRAM] Подключения запущены в фоне (не более 4 одновременно).", flush=True)
     print("[TELEGRAM] Автоповтор временных сетевых ошибок включён; ошибки сессий показываются без повторов.", flush=True)
     try:
-        await asyncio.Event().wait()
+        await stop.wait()
     finally:
+        print("[STOP] Останавливаю панель.", flush=True)
         retry_task.cancel()
         await asyncio.gather(retry_task, return_exceptions=True)
         if connect_task:
             connect_task.cancel()
             await asyncio.gather(connect_task, return_exceptions=True)
-        await runner.cleanup()
-        await presence.keeper.stop()   # все, кто сейчас в сети по расписанию, выходят из сети
-        await asyncio.gather(*(a.client.disconnect() for a in ACCOUNTS.values()), return_exceptions=True)
-        ACCOUNT_ACTIVITY.flush()
-        ACCOUNT_ACTIVITY.db.close()
+        try:
+            await runner.cleanup()
+        finally:
+            try:
+                await asyncio.wait_for(presence.keeper.stop(), timeout=5)
+            except TimeoutError:
+                logging.warning("Не удалось дождаться остановки расписания присутствия")
+            await asyncio.gather(*(asyncio.wait_for(a.client.disconnect(), timeout=5)
+                                   for a in ACCOUNTS.values()), return_exceptions=True)
+            ACCOUNT_ACTIVITY.flush()
+            ACCOUNT_ACTIVITY.db.close()
+        print("[STOP] Панель остановлена.", flush=True)
 
 
 if __name__ == "__main__":

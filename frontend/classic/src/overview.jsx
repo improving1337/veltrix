@@ -1,7 +1,7 @@
 // Layout sourced from the Classic Overview in apps/demo/app/(dashboard)/page.tsx.
-import {lazy,Suspense,useState} from 'react'
+import {lazy,Suspense,useId,useState} from 'react'
 import {CircleCheck, ShieldAlert, UserRoundCheck, Users} from 'lucide-react'
-import {AreaChart} from '@dashral/ui/components/area-chart'
+import {areaPath,ChartAxes,ChartReading,linePath,useCartesianChart} from '@dashral/ui/lib/chart'
 import {BarChart} from '@dashral/ui/components/bar-chart'
 import {Button} from '@dashral/ui/components/button'
 import {Card} from '@dashral/ui/components/card'
@@ -27,8 +27,42 @@ const postColumns = [
   {id:'next',header:'Следующий шаг',accessorFn:post=>post.next ? Date.parse(post.next) : undefined,
     cell:({row})=>moscow(row.original.next),sortUndefined:'last'},
 ]
-const accountSeries=[{key:'active',label:'Активных сверх минимума',color:'var(--primary)'}]
+const accountSeries=[{key:'active',label:'Активные аккаунты',color:'var(--primary)'}]
 const balanceSeries=[{key:'balance',label:'Общий баланс',color:'var(--primary)'},{key:'largest',label:'Наибольший баланс',color:'var(--success)'}]
+
+function AccountHistoryChart({data}) {
+  const gradient=useId()
+  const chart=useCartesianChart({data,index:'label',series:accountSeries,height:288,locale:'ru-RU',
+    zero:false,'aria-label':'История активных аккаунтов'})
+  const counts=data.map(point=>point.active)
+  const minimum=counts.reduce((lowest,value)=>Math.min(lowest,value),counts[0])
+  const maximum=counts.reduce((highest,value)=>Math.max(highest,value),minimum)
+  const step=Math.max(1,Math.ceil((maximum-minimum)/4))
+  const divisions=Math.max(1,Math.ceil((maximum-minimum)/step))
+  const ticks=Array.from({length:divisions+1},(_,index)=>minimum+step*index)
+  const y=value=>chart.bottom-(value-minimum)/(step*divisions)*chart.plotH
+  const axes={...chart,ticks,tickLabels:ticks.map(num),y,yFor:(_,value)=>y(value)}
+  const points=counts.map((value,index)=>({x:chart.x(index),y:y(value)}))
+  const baseline=points.map(point=>({x:point.x,y:chart.bottom}))
+  return <div {...chart.root} className="rounded-md outline-none focus-visible:ring-2 focus-visible:ring-ring/50">
+    <div ref={chart.box} {...chart.plot} className="relative w-full touch-none select-none" style={{height:chart.height}}>
+      {chart.width!==null&&<>
+        <ChartAxes chart={axes} band={false}/>
+        <svg aria-hidden="true" width={chart.width} height={chart.height} className="pointer-events-none absolute inset-0 overflow-visible">
+          <defs><linearGradient id={gradient} x1="0" x2="0" y1="0" y2="1">
+            <stop offset="0%" stopColor="var(--primary)" stopOpacity=".28"/>
+            <stop offset="100%" stopColor="var(--primary)" stopOpacity=".12"/>
+          </linearGradient></defs>
+          {points.length>1&&<path d={areaPath(points,baseline,'linear')} fill={`url(#${gradient})`}/>}
+          <path d={linePath(points,'linear')} fill="none" stroke="var(--primary)" strokeWidth={2}/>
+          {points.length===1&&<circle cx={points[0].x} cy={points[0].y} r={3} fill="var(--primary)"/>}
+        </svg>
+        <ChartReading chart={axes} series={accountSeries} band={false}/>
+      </>}
+    </div>
+    <p className="sr-only" aria-live="polite">{chart.announce}</p>
+  </div>
+}
 
 export function History({data, type = 'active'}) {
   const [range,setRange]=useState('7')
@@ -38,21 +72,18 @@ export function History({data, type = 'active'}) {
   const isBalance=type==='balance'
   const series=isBalance?balanceSeries:accountSeries
   const points=(data?.series||[]).filter(point=>point.at>=cutoff && series.some(item=>point[item.key]!=null))
-  const activeCounts=isBalance?[]:points.map(point=>point.active)
-  const minimum=activeCounts.length?Math.min(...activeCounts):0
-  const maximum=activeCounts.length?Math.max(...activeCounts):0
   const changes=isBalance?[]:points.slice(1).map((point,index)=>({...point,previous:points[index].active}))
     .filter(point=>point.active!==point.previous).slice(-5).reverse()
   const step=isBalance?Math.max(1,Math.ceil(points.length/100)):1
   const chart=points.filter((_,index)=>index%step===0||index===points.length-1)
-    .map(point=>isBalance?point:{...point,active:point.active-minimum})
     .map(point=>({...point,label:moscow(point.at,{day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'})}))
-  const Chart=isBalance?LineChart:AreaChart
   return <Card title={isBalance?'История баланса':'Активные аккаунты'}
-    description={!isBalance&&chart.length?`Минимум ${num(minimum)} · максимум ${num(maximum)} · последняя точка ${num(activeCounts.at(-1))}. Ноль на шкале соответствует минимуму.`:'Данные Veltrix по московскому времени'}
+    description={!isBalance&&data?.active!=null?`Сейчас активно ${num(data.active)}`:'Данные Veltrix по московскому времени'}
     className="min-w-0 xl:col-span-2"
     action={<Picker items={periods.map(days=>[days,days<=1?num(days*24)+' ч':num(days)+' дн.'])} aria-label="Период" size="sm" value={selected} onValueChange={setRange}/>}>
-    {chart.length ? <Chart data={chart} index="label" series={series} height={288} locale="ru-RU" showLegend={isBalance} aria-label="История по времени"/> :
+    {chart.length ? (isBalance
+      ? <LineChart data={chart} index="label" series={series} height={288} locale="ru-RU" showLegend aria-label="История по времени"/>
+      : <AccountHistoryChart data={chart}/>) :
       <Empty>{data?.history_ready===false?'Ждём завершения первой проверки аккаунтов.':'График появится после первого замера.'}</Empty>}
     {changes.length>0&&<ul className="mt-3 grid gap-1 border-t border-divider pt-3 text-sm" aria-label="Последние изменения числа аккаунтов">
       {changes.map(point=><li key={point.at} className="flex justify-between gap-4">

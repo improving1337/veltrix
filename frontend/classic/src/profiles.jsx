@@ -8,7 +8,7 @@ import SortableTable from './tables'
 import {Dialog} from '@dashral/ui/components/dialog'
 import {Input} from '@dashral/ui/components/input'
 import {MetricCard} from '@dashral/ui/components/metric-card'
-import {accountPath,api,del,flags,fullName,moscow,post,timestamp,upload,useAction,useData,url} from './api'
+import {accountPath,api,del,flags,fullName,moscow,num,post,timestamp,upload,useAction,useData,url} from './api'
 import {AccountAvatar,AccountState,Check,DownloadButton,Empty,FormActions,Loading,Picker,Problem,useConfirm} from './ui'
 import {PageHeader} from './page-header'
 
@@ -20,6 +20,7 @@ const columns = [
   ['birthday','День рождения',a=>a.profile_meta?.birthday||'—'],
   ['avatar_count','Аватарки',a=>a.profile_meta?.avatar_count??null],
   ['music_count','Музыка',a=>a.profile_meta?.music_count??null],
+  ['gift_count','Число подарков',a=>a.profile_meta?.gift_count??null],
   ['session_count','Сессии',a=>a.security?.session_count??null],
   ['spam_status','Спамбан',a=>a.spam_status?.label||'Не проверен'],
   ['last_avatar','Смена аватарки',a=>moscow(a.profile_meta?.last_avatar_change,{dateStyle:'short'})],
@@ -506,8 +507,99 @@ function Security({account,reload}) {
   </Card>
 }
 
+const languagePresets=[['ru','ru · Русский'],['en','en · English'],['uk','uk · Українська'],['kk','kk · Қазақша'],
+  ['de','de · Deutsch'],['es','es · Español'],['custom','Свой код']]
+
+function LanguageJob({open,close,reloadInventory}) {
+  const path='/api/2fa/languages'
+  const status=useData(path,2000)
+  const [mode,setMode]=useState('single')
+  const [preset,setPreset]=useState('ru')
+  const [custom,setCustom]=useState('')
+  const [rows,setRows]=useState([{id:0,language:'ru',percent:'100'}])
+  const [low,setLow]=useState('3')
+  const [high,setHigh]=useState('6')
+  const [preview,setPreview]=useState(null)
+  const action=useAction()
+  const confirm=useConfirm()
+  const job=status.data?.job
+  const running=job?.running
+  const payload={languages:mode==='single'?[{language:preset==='custom'?custom:preset,percent:100}]:rows.map(({language,percent})=>({language,percent})),
+    delay_min:Number(low),delay_max:Number(high)}
+  useEffect(()=>{
+    if(job&&!running)reloadInventory()
+  },[running,job?.done,reloadInventory])
+  function refreshPlan(event){
+    event.preventDefault()
+    action.run(async()=>setPreview(await post(path+'/preview',payload)))
+  }
+  function start(){
+    action.run(async()=>{
+      if(!await confirm({title:'Сменить язык сессий?',text:`Будет изменено ${preview.change_count} из ${preview.total}. Настройки применятся при следующем подключении.`,label:'Сменить'}))return
+      await post(path,{...payload,confirmed:true})
+      setPreview(null)
+      await status.reload()
+    })
+  }
+  function edit(fn){setPreview(null);fn()}
+  function editRow(id,key,value){
+    edit(()=>setRows(previous=>previous.map(row=>row.id===id?{...row,[key]:value}:row)))
+  }
+  const summary=preview??job
+  return <>
+    {job&&<p className="text-sm text-muted-foreground" role="status">
+      {running?'Смена языка выполняется':'Последняя смена языка'} · изменено {job.done} из {job.change_count}
+      {job.current&&' · '+job.current}{job.skipped>0&&' · пропущено '+job.skipped}{job.errors.length>0&&' · ошибок '+job.errors.length}
+    </p>}
+    <Dialog open={open} onOpenChange={value=>{if(!value&&!action.busy)close()}} title="Сменить язык на"
+      description="Язык сессий Veltrix применится при следующем подключении." size="lg" form={{onSubmit:refreshPlan}}
+      footer={<>
+        <Button type="submit" variant="outline" disabled={action.busy||running}>Предпросмотр</Button>
+        <Button type="button" disabled={action.busy||running||!preview?.change_count} onClick={start}>Сменить язык</Button>
+      </>}>
+      <div className="grid gap-3">
+        <Picker label="Режим" items={[[ 'single','Один язык'],['percent','Распределение по процентам']]} value={mode}
+          onValueChange={value=>edit(()=>setMode(value))} disabled={running}/>
+        {mode==='single'?<div className="grid gap-3 sm:grid-cols-2">
+          <Picker label="Язык" items={languagePresets} value={preset} onValueChange={value=>edit(()=>setPreset(value))} disabled={running}/>
+          {preset==='custom'&&<Input label="Код языка" value={custom} placeholder="fr" required maxLength={32}
+            onChange={event=>edit(()=>setCustom(event.target.value))} disabled={running}/>}
+        </div>:<>
+          {rows.map((row,index)=><div key={row.id} className="grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] items-end gap-2">
+            <Input label={'Язык '+(index+1)} value={row.language} placeholder="ru" required maxLength={32}
+              onChange={event=>editRow(row.id,'language',event.target.value)} disabled={running}/>
+            <Input label={'Доля '+(index+1)+', %'} value={row.percent} inputMode="decimal" required
+              onChange={event=>editRow(row.id,'percent',event.target.value)} disabled={running}/>
+            <Button type="button" variant="ghost" size="icon-sm" aria-label={'Удалить язык '+(index+1)} disabled={running||rows.length===1}
+              onClick={()=>edit(()=>setRows(previous=>previous.filter(item=>item.id!==row.id)))}><Trash2/></Button>
+          </div>)}
+          <div><Button type="button" variant="outline" size="sm" disabled={running||rows.length>=30}
+            onClick={()=>edit(()=>setRows(previous=>[...previous,{id:previous.at(-1).id+1,language:'',percent:''}]))}><Plus/>Новый язык</Button></div>
+        </>}
+        <div className="grid grid-cols-2 gap-3">
+          <Input label="Задержка от, с" type="number" min={0} max={300} step={1} value={low} required disabled={running}
+            onChange={event=>edit(()=>setLow(event.target.value))}/>
+          <Input label="Задержка до, с" type="number" min={0} max={300} step={1} value={high} required disabled={running}
+            onChange={event=>edit(()=>setHigh(event.target.value))}/>
+        </div>
+        {summary&&<div className="grid gap-2 rounded-md border border-divider p-3 text-sm">
+          <p>Сохранят язык {num(summary.kept)} из {num(summary.total)} · в плане {num(summary.change_count)} изменений</p>
+          {summary.unavailable>0&&<p>Язык недоступен для {num(summary.unavailable)} сессий.</p>}
+          <table className="text-left">
+            <thead><tr><th scope="col">Язык</th><th scope="col">До запуска</th><th scope="col">Цель</th></tr></thead>
+            <tbody>{summary.targets.map(target=><tr key={target.language}><td>{target.language}</td><td>{target.current}</td><td>{target.count}</td></tr>)}</tbody>
+          </table>
+        </div>}
+        {job?.errors.length>0&&<ul className="text-sm text-destructive-text">{job.errors.map(item=><li key={item.account}>{item.account} · {item.message}</li>)}</ul>}
+        <Problem message={action.error||status.error}/>
+      </div>
+    </Dialog>
+  </>
+}
+
 function SessionsInventory({close}) {
   const data=useData('/api/2fa',12000)
+  const [languages,setLanguages]=useState(false)
   const [pending,setPending]=useState(null)
   const [password,setPassword]=useState('')
   const action=useAction()
@@ -522,6 +614,7 @@ function SessionsInventory({close}) {
   const columns=[
     {accessorKey:'name',header:'Аккаунт'},
     {accessorKey:'phone',header:'Телефон'},
+    {accessorKey:'language',header:'Язык'},
     {id:'owned',header:'Происхождение',accessorFn:row=>row.owned?'Своя':'Внешняя'},
     {id:'password',header:'Пароль 2FA',cell:({row})=>row.original.password?<Input type="password" value={row.original.password} readOnly aria-label="Пароль 2FA"/>:'—'},
     {id:'received',header:'Получена (МСК)',accessorFn:row=>row.received_at,cell:({getValue})=>moscow(getValue())},
@@ -532,7 +625,8 @@ function SessionsInventory({close}) {
       <Button size="sm" variant="outline" disabled={row.original.owned||!row.original.working||action.busy||data.data?.job?.running} onClick={()=>reissue(row.original.name)}>Перевыпустить</Button>},
   ]
   return <>
-    <PageHeader title="Безопасность и 2FA"><Button variant="outline" onClick={close}><ArrowLeft/>Профили</Button><Button disabled={action.busy} onClick={()=>reissue()}>Перевыпустить внешние</Button></PageHeader>
+    <PageHeader title="Безопасность и 2FA"><Button variant="outline" onClick={close}><ArrowLeft/>Профили</Button><Button variant="outline" onClick={()=>setLanguages(true)}>Сменить язык на</Button><Button disabled={action.busy} onClick={()=>reissue()}>Перевыпустить внешние</Button></PageHeader>
+    <LanguageJob open={languages} close={()=>setLanguages(false)} reloadInventory={data.reload}/>
     <Problem message={data.error||action.error}/>
     <Card title="Сессии" description={data.data?.job?.running?'Перевыпуск выполняется':undefined}>{data.data?<SortableTable columns={columns} data={data.data.items||[]} getRowId={row=>row.name}/>:!data.error&&<Loading/>}</Card>
     <Dialog open={!!pending} onOpenChange={open=>{if(!open&&!action.busy){setPending(null);setPassword('')}}}

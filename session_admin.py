@@ -10,6 +10,7 @@ from pathlib import Path
 from datetime import datetime, timezone
 from aiohttp import web
 from telethon import TelegramClient, functions, errors
+from account_language import SessionLanguages, session_language
 from account_security import private_json, read_json
 from account_deploy import publish_session
 
@@ -30,6 +31,7 @@ class SessionAdmin:
         self.pending = {}
         self.date_tasks = {}
         self.date_semaphore = asyncio.Semaphore(4)
+        self.languages = SessionLanguages(self.root / "Account", accounts, security.lock)
         self.lock = asyncio.Lock()
 
     def save(self):
@@ -69,7 +71,7 @@ class SessionAdmin:
             identity = str(me.id) if me else record.get('telegram_id')
             saved = self.security.passwords.get(identity, {})
             rows.append({'name': account.name, 'phone': getattr(me, 'phone', '') or record.get('phone', ''),
-                         'owned': self.owned(account), 'working': working,
+                         'owned': self.owned(account), 'working': working, 'language': session_language(account),
                          'password': saved.get('password'), 'session_date': record.get('session_date'),
                          'received_at': record['received_at'],
                          'status': record.get('status', ''), 'needs_password': account.name in self.pending})
@@ -215,7 +217,10 @@ class SessionAdmin:
         client.session.close()
         name = 'own_'+str(me.id)+'_'+uuid.uuid4().hex[:8]
         config = self.root/'Account'/(name+'.json')
-        private_json(config, {'app_id': 2040, 'app_hash': 'b18441a1ff607e10a989891a5462e627'}, exclusive=True)
+        settings = {'app_id': 2040, 'app_hash': 'b18441a1ff607e10a989891a5462e627'}
+        if language := session_language(source):
+            settings['lang_code'] = language
+        private_json(config, settings, exclusive=True)
         try:
             publish_session(item['directory']/'new.session', self.root/'Session'/(name+'.session'))
         except Exception:
@@ -321,6 +326,7 @@ class SessionAdmin:
                     await self.cleanup_client(item)
 
     async def close(self):
+        await self.languages.close()
         for task in self.date_tasks.values():
             task.cancel()
         await asyncio.gather(*list(self.date_tasks.values()), return_exceptions=True)
@@ -333,6 +339,7 @@ class SessionAdmin:
 
     def register(self, app):
         app.router.add_get('/api/2fa', self.inventory)
+        self.languages.register(app)
         app.router.add_post('/api/2fa/check', self.inspect)
         app.router.add_post('/api/2fa/reset-others', self.reset_other_sessions)
         app.router.add_post('/api/2fa/reissue', self.start)

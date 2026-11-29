@@ -1,5 +1,5 @@
 // Monitoring follows the Classic template's KPI row and log panels.
-import {useEffect,useState} from 'react'
+import {useEffect,useRef,useState} from 'react'
 import {Activity, Bot, CirclePlay, CircleStop, Plus, Settings2, Users} from 'lucide-react'
 import {Badge} from '@dashral/ui/components/badge'
 import {BarChart} from '@dashral/ui/components/bar-chart'
@@ -119,6 +119,84 @@ export function Autopilot() {
   </>
 }
 
+function editLegacyShare(values, index, value) {
+  const chosen=Math.round(value*100)
+  const others=values.map((value,i)=>i===index?0:Number(value))
+  if(!others.some(Boolean))others.fill(1).fill(0,index,index+1)
+  const sum=others.reduce((total,value)=>total+value,0)
+  const exact=others.map(value=>value*(10000-chosen)/sum)
+  const units=exact.map(Math.floor)
+  const remainder=10000-chosen-units.reduce((total,value)=>total+value,0)
+  const order=others.map((_,i)=>i).filter(i=>i!==index).sort((a,b)=>(exact[b]-units[b])-(exact[a]-units[a]))
+  for(const i of order.slice(0,remainder))units[i]++
+  units[index]=chosen
+  return units.map(value=>value/100)
+}
+
+function ScheduleBars({values,realistic,onChange}) {
+  const [selected,setSelected]=useState(0)
+  const drag=useRef(null)
+  const plot=useRef(null)
+  const [activeScale,setActiveScale]=useState(null)
+  const scale=activeScale??(realistic?100:Math.min(100,Math.max(20,Math.ceil(Math.max(...values)*1.25/10)*10)))
+  const label=i=>realistic?String(i).padStart(2,'0')+':00 МСК':'Час '+(i+1)
+  const measure=realistic?'Активность':'Доля'
+  function change(index,value,base=values){
+    value=Math.min(100,Math.max(0,Math.round(value*10)/10))
+    if(realistic)onChange(base.map((current,i)=>i===index?value:current))
+    else onChange(editLegacyShare(base,index,value))
+  }
+  function release(event){
+    if(drag.current?.id!==event.pointerId)return
+    drag.current=null
+    setActiveScale(null)
+  }
+  return <div className="min-w-0">
+    <div className="mb-2 flex flex-wrap items-baseline justify-between gap-2">
+      <h3 className="text-sm font-medium">{realistic?'Прайм-тайм по МСК':'Доли по часам после публикации'}</h3>
+      <p className="text-sm tabular-nums text-muted-foreground">{label(selected)} · {num(values[selected])}%</p>
+    </div>
+    <div className="overflow-x-auto pb-2">
+      <div className="grid min-w-[38rem] grid-cols-[2.5rem_minmax(0,1fr)]">
+        <div aria-hidden="true" className="flex h-52 flex-col justify-between pe-2 text-end text-xs text-muted-foreground">
+          {[scale,scale/2,0].map(value=><span key={value}>{value}%</span>)}
+        </div>
+        <div>
+          <div ref={plot} className="relative grid h-52 grid-cols-[repeat(24,minmax(0,1fr))] rounded-md border border-divider">
+            <span aria-hidden="true" className="pointer-events-none absolute inset-x-0 top-1/2 border-t border-dashed border-divider"/>
+            {values.map((value,i)=><button key={i} type="button" role="slider" aria-label={measure+' · '+label(i)}
+              aria-orientation="vertical" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Number(value)} aria-valuetext={num(value)+'%'}
+              className="relative flex cursor-ns-resize touch-pan-x items-end justify-center rounded-sm hover:bg-muted/50 focus-visible:z-10 focus-visible:ring-2 focus-visible:ring-ring"
+              onFocus={()=>setSelected(i)} onPointerEnter={()=>{if(!drag.current)setSelected(i)}} onPointerDown={event=>{
+                if(event.button!==0||drag.current)return
+                setSelected(i)
+                event.currentTarget.setPointerCapture(event.pointerId)
+                setActiveScale(scale)
+                drag.current={id:event.pointerId,y:event.clientY,start:Number(value),values,scale,height:plot.current.clientHeight}
+              }} onPointerMove={event=>{
+                const motion=drag.current
+                if(motion?.id!==event.pointerId||motion.y===event.clientY&&Number(value)===motion.start)return
+                change(i,motion.start+(motion.y-event.clientY)*motion.scale/motion.height,motion.values)
+              }} onLostPointerCapture={release} onKeyDown={event=>{
+                const offsets={ArrowUp:1,ArrowRight:1,ArrowDown:-1,ArrowLeft:-1,PageUp:10,PageDown:-10}
+                if(!(event.key in offsets)&&event.key!=='Home'&&event.key!=='End')return
+                event.preventDefault()
+                change(i,event.key==='Home'?0:event.key==='End'?100:Number(value)+offsets[event.key])
+              }}>
+              <span aria-hidden="true" className={`pointer-events-none w-3/4 rounded-t-sm ${selected===i?'bg-primary':'bg-primary/60'}`}
+                style={{height:`max(3px, ${Math.min(100,value/scale*100)}%)`}}/>
+            </button>)}
+          </div>
+          <div aria-hidden="true" className="mt-1 grid grid-cols-[repeat(24,minmax(0,1fr))] text-center text-xs text-muted-foreground">
+            {values.map((_,i)=><span key={i}>{i%3===0?(realistic?String(i).padStart(2,'0'):i+1):''}</span>)}
+          </div>
+        </div>
+      </div>
+    </div>
+    <p className="text-xs text-muted-foreground">Перетащите столбец вверх или вниз. {realistic?'Часы указаны по МСК.':'Остальные доли перераспределяются до суммы 100%.'}</p>
+  </div>
+}
+
 function ChannelSchedule({channel,path,refresh}) {
   const [form,setForm]=useState(()=>{
     const minutes=Math.round((channel.morning_peak??8.5)*60)%1440
@@ -139,9 +217,6 @@ function ChannelSchedule({channel,path,refresh}) {
     next_hours_pct:form.opening.slice(1).map(value=>value===''?null:Number(value)),
     morning_peak:form.morning_peak.split(':').reduce((total,value,index)=>total+Number(value)/60**index,0),
     hours:form.hours.map(Number),view_activity:form.view_activity.map(Number)})
-  const chartRows=form[hourField].map((value,hour)=>({
-    hour:realistic?String(hour).padStart(2,'0')+':00':String(hour+1), value:Number(value),
-  }))
   return <form className="mt-4 grid gap-4 border-t border-divider pt-4" onSubmit={event=>{
     event.preventDefault()
     action.run(async()=>{await post(path+'/schedule',payload());await refresh();setSaved(true)})
@@ -163,24 +238,8 @@ function ChannelSchedule({channel,path,refresh}) {
           value={value} placeholder="Авто" onChange={event=>update('opening',form.opening.map((item,i)=>i===hour?event.target.value:item))}/></td>
       </tr>)}</tbody>
     </table>}
-    <div className="grid min-w-0 gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(14rem,.55fr)]">
-      <div className="min-w-0">
-        <h3 className="mb-2 text-sm font-medium">{realistic?'Прайм-тайм по МСК':'Доли по часам после публикации'}</h3>
-        <BarChart data={chartRows} index="hour" series={[{key:'value',label:realistic?'Активность':'Доля, %',color:'var(--primary)'}]} height={220} locale="ru-RU"/>
-      </div>
-      <div className="max-h-64 overflow-auto rounded-md border border-divider px-3">
-        <table className="w-full text-left text-sm">
-          <thead className="sticky top-0 bg-card"><tr><th scope="col" className="py-2">{realistic?'Час (МСК)':'Час'}</th>
-            <th scope="col">{realistic?'Активность':'Доля, %'}</th></tr></thead>
-          <tbody>{chartRows.map(({hour},i)=><tr key={i} className="border-t border-divider">
-            <th scope="row" className="py-1 font-normal">{hour}</th>
-            <td className="w-28 py-1"><Input aria-label={(realistic?'Активность в ':'Доля за час ')+hour} type="number" min={0} max={100} step="any"
-              value={form[hourField][i]} onChange={event=>update(hourField,form[hourField].map((item,j)=>j===i?event.target.value:item))}/></td>
-          </tr>)}</tbody>
-        </table>
-      </div>
-    </div>
-    {!realistic&&<p className="text-sm">Сумма долей <b>{num(Math.round(form.hours.reduce((sum,value)=>sum+Number(value),0)*100)/100)}%</b> из 100%</p>}
+    <ScheduleBars key={hourField} values={form[hourField]} realistic={realistic}
+      onChange={values=>update(hourField,values)}/>
     <FormActions>
       <Button type="submit" disabled={action.busy}>Сохранить расписание</Button>
       <Input type="datetime-local" label="Время тестовой публикации (МСК)" value={testAt} onChange={event=>{setTestAt(event.target.value);setPreview(null)}}/>

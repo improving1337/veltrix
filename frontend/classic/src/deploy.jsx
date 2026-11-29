@@ -1,5 +1,5 @@
 import {useEffect,useEffectEvent,useState} from 'react'
-import {FileUp, Phone, Shield} from 'lucide-react'
+import {FileUp, Phone, Plus, Shield} from 'lucide-react'
 import {Button} from '@dashral/ui/components/button'
 import {Card} from '@dashral/ui/components/card'
 import {Input} from '@dashral/ui/components/input'
@@ -45,13 +45,15 @@ export function Deploy({settings,reloadSettings,reloadAccounts}) {
     if(target instanceof HTMLElement&&target.closest('input, textarea, select, [contenteditable]')&&
       !(target instanceof HTMLInputElement&&target.name===step))return
     const text=event.clipboardData?.getData('text/plain').trim()||''
-    const value=step==='phone'?text.replace(/[\s()]/g,''):text
+    const normalized=step==='phone'?text.replace(/[\s()]/g,''):text
+    const prefix=step==='phone'&&/^[0-9]+$/.test(normalized)?settings?.deploy_phone_prefix:''
+    const value=(prefix||'')+normalized
     const valid=step==='phone'?/^\+?[1-9][0-9]{6,14}$/.test(value):/^[0-9]{5}$/.test(value)
-    if(!valid)return
+    if(!valid&&!prefix)return
     event.preventDefault()
     if(step==='phone')setPhone(value)
     else setCode(value)
-    submitLogin(value)
+    if(valid)submitLogin(value)
   })
   useEffect(()=>{
     const onPaste=event=>handlePaste(event)
@@ -88,8 +90,32 @@ export function Deploy({settings,reloadSettings,reloadAccounts}) {
         </div>
       </Card>
     </div>
+    {settings&&<DeployPhonePrefix key={settings.deploy_phone_prefix} current={settings.deploy_phone_prefix||''} reload={reloadSettings}/>}
     <DeployImport reloadAccounts={reloadAccounts}/>
   </>
+}
+
+function DeployPhonePrefix({current,reload}) {
+  const [prefix,setPrefix]=useState(current)
+  const action=useAction()
+  return <Card title={<span className="flex items-center gap-2"><Plus className="size-4"/>Префикс номера</span>}
+    description="Добавляется при вставке номера через Ctrl+V. Номера с «+» вставляются как есть.">
+    <form className="grid gap-3" onSubmit={event=>{
+      event.preventDefault()
+      action.run(async()=>{
+        const result=await post('/api/panel-settings',{deploy_phone_prefix:prefix.trim()})
+        setPrefix(result.deploy_phone_prefix)
+        await reload()
+      })
+    }}>
+      <div className="flex flex-wrap items-end gap-3">
+        <Input label="Добавления в начало" name="phone-prefix" type="tel" autoComplete="off"
+          pattern="[+]?[0-9]{0,14}" maxLength={15} value={prefix} placeholder="+7" onChange={event=>setPrefix(event.target.value)}/>
+        <Button type="submit" disabled={action.busy||prefix===current}>Сохранить префикс</Button>
+      </div>
+      <Problem message={action.error}/>
+    </form>
+  </Card>
 }
 
 function DeployImport({reloadAccounts}) {

@@ -1,4 +1,5 @@
 """Persist shared panel preferences."""
+import re
 from pathlib import Path
 
 from aiohttp import web
@@ -7,7 +8,7 @@ from template_library import atomic_json_save, json_load
 
 TABS = {'accounts', 'examples', 'upload', 'twofa', 'messages', 'orders', 'miniapp', 'cs3bet', 'automatic', 'vpn', 'scenarios'}
 DEFAULTS = {'hidden_tabs': [], 'view_spread': 10, 'reaction_spread': 20, 'search_workers': 5,
-            'history_periods_days': [1, 7, 14],
+            'history_periods_days': [1, 7, 14], 'deploy_phone_prefix': '',
             'profile_group': 'https://t.me/minecraft_beseda764',
             'autopilot_for_new_accounts': False, 'inbox_russian_only': False, 'cs3bet_enabled': True}
 
@@ -54,6 +55,10 @@ class PanelSettings:
             if type(value) is not bool:
                 return web.json_response({'error': 'Некорректное значение переключателя'}, status=400)
             values[key] = value
+        prefix = payload.get('deploy_phone_prefix', values['deploy_phone_prefix'])
+        if not isinstance(prefix, str) or not re.fullmatch(r'\+?[0-9]{0,14}', prefix.strip()):
+            return web.json_response({'error': 'Введите префикс из цифр, можно с плюсом в начале'}, status=400)
+        values['deploy_phone_prefix'] = prefix.strip()
         tabs = payload.get('hidden_tabs', values['hidden_tabs'])
         group = payload.get('profile_group', values['profile_group'])
         if not isinstance(tabs, list) or any(not isinstance(tab, str) or tab not in TABS for tab in tabs):
