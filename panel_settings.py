@@ -9,7 +9,7 @@ TABS = {'accounts', 'examples', 'upload', 'twofa', 'messages', 'orders', 'miniap
 DEFAULTS = {'hidden_tabs': [], 'view_spread': 10, 'reaction_spread': 20, 'search_workers': 5,
             'history_periods_days': [1, 7, 14],
             'profile_group': 'https://t.me/minecraft_beseda764',
-            'autopilot_for_new_accounts': False}
+            'autopilot_for_new_accounts': False, 'inbox_russian_only': False, 'cs3bet_enabled': True}
 
 
 class PanelSettings:
@@ -17,6 +17,9 @@ class PanelSettings:
         self.path = Path(directory) / 'panel_settings.json'
         saved = json_load(self.path)
         self.values = {key: saved.get(key, default) for key, default in DEFAULTS.items()}
+        self.on_change = None
+        if 'cs3bet_enabled' not in saved:
+            self.values['cs3bet_enabled'] = 'cs3bet' not in saved.get('hidden_tabs', [])
         self.values['hidden_tabs'] = [tab for tab in self.values['hidden_tabs']
                                       if isinstance(tab, str) and tab in TABS]
 
@@ -46,10 +49,11 @@ class PanelSettings:
             return web.json_response({'error': 'Число аккаунтов для поиска должно быть целым и не меньше 1'},
                                      status=400)
         values['search_workers'] = workers
-        autopilot = payload.get('autopilot_for_new_accounts', values['autopilot_for_new_accounts'])
-        if type(autopilot) is not bool:
-            return web.json_response({'error': 'Некорректная метка для новых аккаунтов'}, status=400)
-        values['autopilot_for_new_accounts'] = autopilot
+        for key in ('autopilot_for_new_accounts', 'inbox_russian_only', 'cs3bet_enabled'):
+            value = payload.get(key, values[key])
+            if type(value) is not bool:
+                return web.json_response({'error': 'Некорректное значение переключателя'}, status=400)
+            values[key] = value
         tabs = payload.get('hidden_tabs', values['hidden_tabs'])
         group = payload.get('profile_group', values['profile_group'])
         if not isinstance(tabs, list) or any(not isinstance(tab, str) or tab not in TABS for tab in tabs):
@@ -58,5 +62,8 @@ class PanelSettings:
             return web.json_response({'error': 'Некорректная ссылка группы'}, status=400)
         values.update(hidden_tabs=sorted(set(tabs)), profile_group=group.strip() or DEFAULTS['profile_group'])
         atomic_json_save(self.path, values)
+        previous = self.values
         self.values = values
+        if self.on_change:
+            await self.on_change(previous, values)
         return web.json_response(self.get())

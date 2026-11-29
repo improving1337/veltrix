@@ -22,7 +22,7 @@ from datetime import datetime
 from pathlib import Path
 
 from aiohttp import web
-from telethon import TelegramClient, events, functions, types, utils
+from telethon import events, functions, types, utils
 from telethon.errors import (BotResponseTimeoutError, ChannelPrivateError, FloodWaitError,
                              FrozenMethodInvalidError, FrozenParticipantMissingError, RPCError,
                              UserNotParticipantError)
@@ -39,6 +39,7 @@ import unsub
 import template_library
 import account_profile_manager
 import account_music_manager
+import account_activity
 import account_deploy
 import account_flags
 import message_photos
@@ -93,6 +94,9 @@ class Account:
 ACCOUNTS: dict[str, Account] = {}
 ACCOUNT_FLAGS = None
 PANEL_PREFERENCES = None
+ACCOUNT_ACTIVITY = None
+ACCOUNT_LEAVE_JOBS = {}
+INBOX_GENERATION = 0
 ACCOUNT_LOAD_ERRORS: dict[str, str] = {}  # malformed JSON, absent/corrupted session files
 INDEX: dict[str, Account] = {}      # имя / user id / телефон -> Account
 INBOX: dict[str, dict] = {}         # "аккаунт:чат" -> плашка входящих
@@ -723,7 +727,12 @@ def load_accounts():
             if cfg.get(jk):
                 extra[tk] = str(cfg[jk])
         try:
-            acc = Account(name, TelegramClient(str(SESSION_DIR / name), app_id, app_hash, flood_sleep_threshold=0, **extra))
+            client = account_activity.TrackedTelegramClient(str(SESSION_DIR / name), app_id, app_hash,
+                                                            flood_sleep_threshold=0, **extra)
+            client.activity = ACCOUNT_ACTIVITY
+            client.account_name = name
+            client.issue_handler = record_runtime_account_issue
+            acc = Account(name, client)
         except Exception as exc:
             ACCOUNT_LOAD_ERRORS[name] = f"ошибка открытия сессии [{type(exc).__name__}]: {exc}"[:240]
             print(f"[LOAD] {name}: {ACCOUNT_LOAD_ERRORS[name]}", flush=True)
@@ -782,6 +791,8 @@ def explain_connect_error(exc):
 
 
 def _failed_connect(acc, text, kind, retry_after=None):
+    if ACCOUNT_ACTIVITY and kind in ("session", "frozen"):
+        ACCOUNT_ACTIVITY.issue(acc.name, kind)
     acc.me = None
     acc.last_error = text
     acc.error_kind = kind
@@ -795,6 +806,18 @@ def _failed_connect(acc, text, kind, retry_after=None):
     else:
         acc.next_retry_at = None
         logging.error("[TELEGRAM] %s: %s (автоповтор отключён)", acc.name, text)
+
+
+def record_runtime_account_issue(name, error):
+    acc = ACCOUNTS.get(name)
+    if not acc or not acc.me:
+        return
+    if error in account_activity.FREEZE_ERRORS:
+        acc.freeze = {"frozen": True}
+        acc.status = "Заморожен"
+        ACCOUNT_ACTIVITY.issue(name, "frozen")
+    else:
+        _failed_connect(acc, DEAD_REASONS.get(error, "Требуется повторный вход"), "session")
 
 
 FROZEN_ERRORS = (FrozenMethodInvalidError, FrozenParticipantMissingError)
@@ -852,6 +875,12 @@ async def connect_account(acc):
             return False
         if ACCOUNT_FLAGS:
             ACCOUNT_FLAGS.bind(acc.name, me.id)
+        if ACCOUNT_ACTIVITY:
+            ACCOUNT_ACTIVITY.resolve(acc.name, ["session"])
+            if is_frozen(acc):
+                ACCOUNT_ACTIVITY.issue(acc.name, "frozen")
+            elif acc.freeze is not None:
+                ACCOUNT_ACTIVITY.resolve(acc.name, ["frozen"])
         acc.me = me
         acc.status = "Заморожен" if is_frozen(acc) else "онлайн"
         acc.error_kind = None
@@ -959,7 +988,7 @@ def register_handler(acc):
             if not event.is_private:
                 return
             chat = await event.get_chat()
-            if getattr(chat, "bot", False):
+            if chat_id != 777000 and getattr(chat, "bot", False):
                 # сообщения от ботов не попадают во «Входящие»: без карточки, счётчика, уведомления и звука.
                 # Событие шлём только для того, чтобы ответы бота появлялись в уже открытом чате (+ Написать)
                 publish({"type": "message", "account": acc.name, "chat_id": chat_id, "out": bool(m.out),
@@ -976,7 +1005,8 @@ def register_handler(acc):
                       f'"{f"{text} {media}".strip()}"', flush=True)
                 card = INBOX.setdefault(f"{acc.name}:{chat_id}", {"account": acc.name, "chat_id": chat_id, "unread": 0})
                 card.update(title=title, kind=kind, last_text=text or media or "Сообщение",
-                            last_sender=display_name(sender), date=m.date.timestamp(), message_id=m.id)
+                            last_sender=display_name(sender), russian=contains_russian(text),
+                            date=m.date.timestamp(), message_id=m.id)
                 card["unread"] += 1
                 payload["card"] = dict(card)
             payload["message"] = ser_message(m)
@@ -1139,7 +1169,12 @@ async def api_accounts(request):
     for acc in ACCOUNTS.values():
         if acc.me is not None:
             schedule_account_profile_refresh(acc)
+    if ACCOUNT_ACTIVITY:
+        for name, error in ACCOUNT_LOAD_ERRORS.items():
+            if error.startswith(("отсутствует файл Session/", "ошибка открытия сессии")):
+                ACCOUNT_ACTIVITY.issue(name, "session")
     return web.json_response({"items": [ser_account(a) for a in ACCOUNTS.values()],
+                              "notices": ACCOUNT_ACTIVITY.notices() if ACCOUNT_ACTIVITY else [],
                               "load_errors": [{"name": name, "error": error}
                                               for name, error in sorted(ACCOUNT_LOAD_ERRORS.items())]})
 
@@ -1168,6 +1203,8 @@ async def _api_delete_account(request):
     acc = ACCOUNTS.get(name)
     if acc is None:
         fail("Аккаунт не найден", web.HTTPNotFound)
+    await cancel_account_leave(name)
+    ACCOUNT_LEAVE_JOBS.pop(name, None)
     try:
         await asyncio.wait_for(acc.client.disconnect(), timeout=10)
     except Exception as exc:
@@ -1358,6 +1395,7 @@ async def set_last_seen_hidden(acc, hidden):
 
 async def full_info(acc):
     info = await get_full(acc)
+    info["session_language"] = getattr(getattr(acc.client, "_init_request", None), "lang_code", "en")
     try:
         info["last_seen_hidden"] = await is_last_seen_hidden(acc)
     except Exception:
@@ -2394,13 +2432,30 @@ async def api_resolve(request):
                               "kind": kind, "username": getattr(ent, "username", None) or ""})
 
 
+def contains_russian(text):
+    return re.search(r"[А-Яа-яЁё]", text) is not None
+
+
+def visible_inbox_card(card):
+    return (not PANEL_PREFERENCES or not PANEL_PREFERENCES.values["inbox_russian_only"]
+            or card["chat_id"] == 777000 or card.get("russian", False))
+
+
 async def api_inbox(request):
-    items = sorted(INBOX.values(), key=lambda c: c["date"], reverse=True)
+    items = sorted(filter(visible_inbox_card, INBOX.values()), key=lambda c: c["date"], reverse=True)
     return web.json_response({"items": items, "unread": sum(c["unread"] for c in items)})
 
 
+async def api_inbox_clear(request):
+    global INBOX_GENERATION
+    INBOX_GENERATION += 1
+    INBOX.clear()
+    publish({"type": "read"})
+    return web.json_response({"ok": True})
+
+
 async def api_inbox_read_all(request):
-    unread = [(key, card.copy()) for key, card in INBOX.items() if card['unread']]
+    unread = [(key, card.copy()) for key, card in INBOX.items() if card['unread'] and visible_inbox_card(card)]
     sem = asyncio.Semaphore(4)
 
     async def acknowledge(key, card):
@@ -2424,20 +2479,21 @@ async def api_inbox_read_all(request):
     return web.json_response({'read': count, 'errors': len(unread) - count})
 
 
-async def load_recent_dialogs(acc, want):
+async def load_recent_dialogs(acc, want, generation):
     """Берёт последние диалоги аккаунта (личные, не боты) и добавляет/обновляет их карточки во «Входящих»."""
     added = 0
     async for d in acc.client.iter_dialogs(limit=max(want * 3, want + 20)):
-        if added >= want:
+        if added >= want or generation != INBOX_GENERATION:
             break
         ent = d.entity
-        if not isinstance(ent, types.User) or ent.bot or ent.is_self or getattr(ent, "deleted", False):
+        if not isinstance(ent, types.User) or (ent.bot and ent.id != 777000) or ent.is_self or getattr(ent, "deleted", False):
             continue
         cid = utils.get_peer_id(ent)
         msg = d.message
         text = ((msg.message if msg else "") or (media_type(msg) if msg else "")) or "Нет сообщений"
         card = INBOX.setdefault(f"{acc.name}:{cid}", {"account": acc.name, "chat_id": cid, "unread": 0})
         card.update(title=display_name(ent) or str(cid), kind="user", last_text=text,
+                    russian=contains_russian((msg.message or "") if msg else ""),
                     last_sender="" if not msg or msg.out else (display_name(ent) or ""),
                     date=msg.date.timestamp() if msg and msg.date else time.time(), message_id=msg.id if msg else None)
         if msg and not msg.out:
@@ -2459,9 +2515,12 @@ async def api_inbox_load(request):
     if not accs:
         fail("Выбери хотя бы один подключённый аккаунт")
     total, errors = 0, []
+    generation = INBOX_GENERATION
     for acc in accs:
+        if generation != INBOX_GENERATION:
+            break
         try:
-            total += await load_recent_dialogs(acc, count)
+            total += await load_recent_dialogs(acc, count, generation)
         except FloodWaitError as exc:
             errors.append(f"{acc.name}: FloodWait {exc.seconds} сек.")
         except Exception as exc:
@@ -2894,12 +2953,200 @@ def load_password():
     return p
 
 
+SCENARIO_SERVICE = web.AppKey("scenarios", scenarios.Scenarios)
+PROFILE_COPIES = web.AppKey("profile_copies", profile_copy.ProfileCopies)
+
+
+async def api_ack_account_notices(request):
+    data = await request.json()
+    ids = data.get("ids") if isinstance(data, dict) else None
+    if not isinstance(ids, list) or any(type(ident) is not int for ident in ids):
+        fail("Некорректный список уведомлений")
+    ACCOUNT_ACTIVITY.acknowledge(ids)
+    return web.json_response({"ok": True})
+
+
+def account_tasks(app, acc):
+    tasks = []
+    for service in app.get(dashboard.ORDER_SERVICES, {}).values():
+        for job in service.jobs.values():
+            if job["status"] == "running" and any(
+                item["account"] == acc.name and item["state"] in ("queue", "wait", "active")
+                for item in job["items"]
+            ):
+                tasks.append({"section": "orders", "label": job["title"] or job["link"]})
+    hub = app.get("automatic_hub")
+    if hub:
+        for monitor in hub.monitors.values():
+            if not monitor.state["active"]:
+                continue
+            for post in monitor.state["posts"]:
+                plans = (post.get("execution") or {}).values()
+                if not post.get("missing") and any(
+                    action["account"] == acc.name and action["status"] in ("pending", "running")
+                    for plan in plans for action in plan["actions"]
+                ):
+                    tasks.append({"section": "automatic",
+                                  "label": monitor.state["channel"] + "/" + str(post["post_id"])})
+    scenario = app[SCENARIO_SERVICE].state.get("run")
+    if acc.me and scenario and scenario["status"] in scenarios.STATUSES:
+        steps = scenario["steps"][scenario["index"]:]
+        if any(step.get("account") == acc.me.id for step in steps):
+            tasks.append({"section": "scenarios", "label": scenario.get("name") or "Текущий сценарий"})
+    copied = app[PROFILE_COPIES].status(acc) if acc.me else None
+    if copied and copied["state"] in ("waiting", "running"):
+        tasks.append({"label": "Запланированная смена аватарки"})
+    if acc.me and not is_frozen(acc) and general_account(acc.name) and presence.keeper.info(acc.name)["next"]:
+        tasks.append({"label": "Выход в онлайн по расписанию"})
+    job = ACCOUNT_LEAVE_JOBS.get(acc.name)
+    if job and job["running"]:
+        tasks.append({"label": "Массовая отписка"})
+    if PANEL_PREFERENCES.values["cs3bet_enabled"]:
+        bulk = app.get("cs3bet_bulk")
+        if bulk and bulk.job and bulk.job["running"] and any(
+            item["account"] == acc.name and item["state"] in ("queue", "checking", "sending")
+            for item in bulk.job["items"]
+        ):
+            tasks.append({"section": "cs3bet", "label": "Массовая ставка"})
+    return tasks
+
+
+async def api_account_activity(request):
+    acc = ACCOUNTS.get(request.match_info["acc"])
+    if not acc:
+        fail("Аккаунт не найден", web.HTTPNotFound)
+    days = request.query.get("days", "30")
+    if days not in ("7", "14", "30", "90"):
+        fail("Выберите период 7, 14, 30 или 90 дней")
+    return web.json_response({**ACCOUNT_ACTIVITY.report(acc.name, int(days)),
+                              "tasks": account_tasks(request.app, acc)})
+
+
+async def api_account_language(request):
+    acc = get_acc(request)
+    data = await request.json()
+    code = data.get("language") if isinstance(data, dict) else None
+    if not isinstance(code, str) or not re.fullmatch(r"[a-z]{2,3}(?:-[a-z0-9]{2,8})?", code):
+        fail("Укажите код языка, например ru")
+    path = ACCOUNT_DIR / f"{acc.name}.json"
+    config = json.loads(path.read_text(encoding="utf-8-sig"))
+    config["lang_code"] = code
+    account_security.private_json(path, config)
+    acc.client._init_request.lang_code = code
+    return web.json_response({"session_language": code})
+
+
+async def run_account_leave(acc, job, scopes, delay):
+    client = acc.client
+    try:
+        targets = []
+        if scopes & {"groups", "channels"}:
+            async for dialog in client.iter_dialogs():
+                entity = dialog.entity
+                if (getattr(entity, "left", False) or getattr(entity, "deactivated", False)
+                        or getattr(entity, "migrated_to", None)):
+                    continue
+                if isinstance(entity, types.Chat) and "groups" in scopes:
+                    targets.append((dialog.name, functions.messages.DeleteChatUserRequest(entity.id, types.InputUserSelf())))
+                elif isinstance(entity, types.Channel):
+                    scope = "channels" if entity.broadcast else "groups"
+                    if scope in scopes:
+                        targets.append((dialog.name, functions.channels.LeaveChannelRequest(dialog.input_entity)))
+        if "folders" in scopes:
+            folders = await client(functions.messages.GetDialogFiltersRequest())
+            for folder in folders.filters:
+                if isinstance(folder, types.DialogFilterChatlist):
+                    request = functions.chatlists.LeaveChatlistRequest(types.InputChatlistDialogFilter(folder.id), [])
+                elif isinstance(folder, types.DialogFilter):
+                    request = functions.messages.UpdateDialogFilterRequest(folder.id)
+                else:
+                    continue
+                targets.append((folder.title.text, request))
+        job["total"] = len(targets)
+        for index, (label, request) in enumerate(targets):
+            if index:
+                await asyncio.sleep(random.uniform(*delay))
+            job["current"] = label
+            try:
+                await client(request)
+            except (FloodWaitError, *FROZEN_ERRORS) as exc:
+                job["errors"].append(f"{label}: {err_text(exc)}")
+                break
+            except (RPCError, OSError, ValueError) as exc:
+                job["errors"].append(f"{label}: {err_text(exc)}")
+                if acc.me is None:
+                    break
+            else:
+                job["done"] += 1
+            finally:
+                job["processed"] += 1
+    except asyncio.CancelledError:
+        job["stopped"] = True
+        raise
+    except Exception as exc:
+        job["errors"].append(err_text(exc))
+    finally:
+        job.update(running=False, current=None)
+
+
+def leave_job_view(acc):
+    job = ACCOUNT_LEAVE_JOBS.get(acc.name)
+    return {"job": {key: value for key, value in job.items() if key != "task"} if job else None}
+
+
+async def api_account_leave_status(request):
+    acc = ACCOUNTS.get(request.match_info["acc"])
+    if not acc:
+        fail("Аккаунт не найден", web.HTTPNotFound)
+    return web.json_response(leave_job_view(acc))
+
+
+async def api_account_leave_start(request):
+    acc = get_acc(request)
+    if is_frozen(acc):
+        fail("Аккаунт заморожен")
+    data = await request.json()
+    job = ACCOUNT_LEAVE_JOBS.get(acc.name)
+    if job and job["running"]:
+        fail("Отписка уже выполняется", web.HTTPConflict)
+    if not isinstance(data, dict) or data.get("confirmed") is not True:
+        fail("Подтвердите массовую отписку")
+    scopes = data.get("scopes")
+    if not isinstance(scopes, list) or not scopes or any(scope not in ("groups", "channels", "folders") for scope in scopes):
+        fail("Выберите группы, каналы или папки")
+    low, high = data.get("delay_min"), data.get("delay_max")
+    if type(low) is not int or type(high) is not int or not 0 <= low <= high <= 300:
+        fail("Укажите диапазон целых секунд от 0 до 300")
+    job = {"running": True, "total": None, "done": 0, "processed": 0, "current": None, "errors": []}
+    ACCOUNT_LEAVE_JOBS[acc.name] = job
+    job["task"] = asyncio.create_task(run_account_leave(acc, job, set(scopes), (low, high)))
+    return web.json_response(leave_job_view(acc))
+
+
+async def cancel_account_leave(name):
+    job = ACCOUNT_LEAVE_JOBS.get(name)
+    if job and job["running"]:
+        job["task"].cancel()
+        await asyncio.gather(job["task"], return_exceptions=True)
+        job.update(running=False, stopped=True, current=None)
+
+
+async def api_account_leave_stop(request):
+    acc = ACCOUNTS.get(request.match_info["acc"])
+    if not acc:
+        fail("Аккаунт не найден", web.HTTPNotFound)
+    await cancel_account_leave(acc.name)
+    return web.json_response(leave_job_view(acc))
+
+
 async def main():
-    global PANEL_PASSWORD, SESSION_ADMIN, ACCOUNT_FLAGS, PANEL_PREFERENCES
+    global PANEL_PASSWORD, SESSION_ADMIN, ACCOUNT_FLAGS, PANEL_PREFERENCES, ACCOUNT_ACTIVITY
     print("[START] Скрипт запущен.", flush=True)
     TEMPLATE_AVATARS.mkdir(exist_ok=True)
     preferences = PANEL_PREFERENCES = panel_settings.PanelSettings(BASE_DIR)
     ACCOUNT_FLAGS = account_flags.AccountFlags(BASE_DIR)
+    ACCOUNT_ACTIVITY = account_activity.AccountActivity(BASE_DIR)
+    ACCOUNT_ACTIVITY.prune()
     sort_incoming()
     load_accounts()
     if not ACCOUNTS:
@@ -2912,7 +3159,7 @@ async def main():
     app = web.Application(middlewares=[auth_mw, error_mw], client_max_size=15 * 1024 * 1024)
     app[dashboard.ORDER_SERVICES] = {}
     history_ready = asyncio.Event()
-    overview = dashboard.Dashboard(BASE_DIR, lambda: ACCOUNTS, lambda: cs3bet.STATE,
+    overview = dashboard.Dashboard(BASE_DIR, lambda: ACCOUNTS, lambda: cs3bet.STATE if preferences.values["cs3bet_enabled"] else {},
                                    history_ready.is_set, lambda: preferences.get()['history_periods_days'])
     app[dashboard.OVERVIEW] = overview
     overview.register(app)
@@ -2930,6 +3177,8 @@ async def main():
         # Called only after the independent replacement is saved and connected.
         destination = BASE_DIR/'security'/'retired'/source.name
         destination.mkdir(parents=True, mode=0o700, exist_ok=True)
+        await cancel_account_leave(source.name)
+        ACCOUNT_LEAVE_JOBS.pop(source.name, None)
         await asyncio.wait_for(source.client.disconnect(), 10)
         source.client.session.close()
         for folder, suffix in ((ACCOUNT_DIR, '.json'), (SESSION_DIR, '.session'), (SESSION_DIR, '.session-journal')):
@@ -2949,19 +3198,23 @@ async def main():
     copies = profile_copy.ProfileCopies(BASE_DIR / 'profile_copies', lambda: ACCOUNTS, prepare_avatar,
                                         lambda acc, data: upload_avatar(acc, data, prepared=True),
                                         copy_profile_fields, clear_photos=clear_old_avatars)
+    app[PROFILE_COPIES] = copies
     copies.register(app, get_acc)
     app.router.add_get('/api/panel-settings', preferences.read)
     app.router.add_post('/api/panel-settings', preferences.update)
     vpn.VpnSubscriptions(BASE_DIR, lambda: ACCOUNTS,
                          eligible=lambda acc: not is_frozen(acc), account_flag=lambda acc: flag_for(acc.name)).register(app)
-    scenarios.Scenarios(BASE_DIR, lambda: {name: acc for name, acc in ACCOUNTS.items() if not is_frozen(acc)},
-                        account_flag=flag_for).register(app)
+    scenario_service = scenarios.Scenarios(BASE_DIR, lambda: {name: acc for name, acc in ACCOUNTS.items() if not is_frozen(acc)},
+                                          account_flag=flag_for)
+    app[SCENARIO_SERVICE] = scenario_service
+    scenario_service.register(app)
 
     async def background(app):
         async def expire_logins():
             while True:
                 await deploy.cleanup()
                 await sessions.cleanup()
+                ACCOUNT_ACTIVITY.flush()
                 await asyncio.sleep(30)
         tasks = [asyncio.create_task(overview.run(app), name="overview-history"),
                  asyncio.create_task(SECURITY.run(), name="account-security"),
@@ -2971,6 +3224,11 @@ async def main():
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        leave_tasks = [job["task"] for job in ACCOUNT_LEAVE_JOBS.values()]
+        for task in leave_tasks:
+            task.cancel()
+        await asyncio.gather(*leave_tasks, return_exceptions=True)
+        ACCOUNT_ACTIVITY.flush()
         await sessions.close()
         await deploy.shutdown()
 
@@ -2980,6 +3238,12 @@ async def main():
         web.post("/api/accounts/{acc}/apply-template", api_apply_template),
         web.get("/", index),
         web.get("/api/accounts", api_accounts),
+        web.post("/api/account-notices/ack", api_ack_account_notices),
+        web.get("/api/accounts/{acc}/activity", api_account_activity),
+        web.post("/api/accounts/{acc}/language", api_account_language),
+        web.get("/api/accounts/{acc}/leave", api_account_leave_status),
+        web.post("/api/accounts/{acc}/leave", api_account_leave_start),
+        web.post("/api/accounts/{acc}/leave/stop", api_account_leave_stop),
         web.delete("/api/accounts/{acc}", api_delete_account),
         web.post("/api/accounts/{acc}/flag", api_account_flag),
         web.get("/api/accounts/{acc}/avatar", api_my_avatar),
@@ -3015,6 +3279,7 @@ async def main():
         web.get("/sound.mp3", sound),
         web.post("/api/accounts/{acc}/miniapp", api_miniapp),
         web.get("/api/inbox", api_inbox),
+        web.post("/api/inbox/clear", api_inbox_clear),
         web.post("/api/inbox/read-all", api_inbox_read_all),
         web.post("/api/inbox/load-dialogs", api_inbox_load),
         web.get("/api/events", api_events),
@@ -3058,8 +3323,15 @@ async def main():
     channels.register(app, general_clients)
     multi.register_all(app, general_clients)
     unsub.register_all(app, general_clients)
-    cs3bet.register_all(app, general_clients, account_ids=lambda: {n: a.me.id for n, a in ACCOUNTS.items() if a.me is not None},
-                        account_names=lambda: ACCOUNTS)
+    sync_cs3bet = cs3bet.register_all(app, general_clients, account_ids=lambda: {n: a.me.id for n, a in ACCOUNTS.items() if a.me is not None},
+                        account_names=lambda: ACCOUNTS, enabled=lambda: preferences.values["cs3bet_enabled"])
+
+    async def apply_preferences(previous, current):
+        if previous["cs3bet_enabled"] != current["cs3bet_enabled"]:
+            await sync_cs3bet()
+        publish({"type": "settings"})
+
+    preferences.on_change = apply_preferences
     presence.keeper.configure(general_clients, BASE_DIR / "presence.json")
     presence.register(app)
     presence.keeper.start()
@@ -3094,6 +3366,8 @@ async def main():
         await runner.cleanup()
         await presence.keeper.stop()   # все, кто сейчас в сети по расписанию, выходят из сети
         await asyncio.gather(*(a.client.disconnect() for a in ACCOUNTS.values()), return_exceptions=True)
+        ACCOUNT_ACTIVITY.flush()
+        ACCOUNT_ACTIVITY.db.close()
 
 
 if __name__ == "__main__":

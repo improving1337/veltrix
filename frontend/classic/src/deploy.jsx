@@ -18,7 +18,7 @@ export function Deploy({settings,reloadSettings,reloadAccounts}) {
   const action=useAction()
   const security=useData('/api/security',15000)
   const confirm=useConfirm()
-  function reset() {setStep('phone');setToken('');setCode('');setPassword('')}
+  function reset() {setPhone('');setStep('phone');setToken('');setCode('');setPassword('')}
   function submitLogin(pasted) {
     action.run(async()=>{
       setMessage('')

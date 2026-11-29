@@ -141,7 +141,7 @@ def reaction_system_prompt(allowed, max_reactions, guidance, needs_vote_analysis
         'который скорее выберет молодая русскоязычная аудитория Telegram. Не дели варианты поровну. '
         'Если ❤️ — вариант голосования, сохрани его приоритет. '
         'Для результатов матчей используй 😭 только при поражении Team Spirit, Team Falcons или BC.Game. '
-        'Подбирай остальные реакции по смыслу новости. Огоньки — редкое дополнение.'
+        'Подбирай реакции по смыслу новости. Используй 👍 как редкое дополнение к одобрению, максимум 20% вне голосований. Огоньки — редкое дополнение.'
     )
     if needs_vote_analysis:
         prompt += (
@@ -387,14 +387,19 @@ def validated_reaction_plan(data, configured_max, allowed=None):
 def news_reactions(target, weights, allowed, sentiment):
     if not allowed:
         return {}
-    preferred = [emoji for emoji in ('😭', '❤️', '👍') if emoji in allowed] if sentiment == 'sad' else [emoji for emoji in ('❤️', '👍', '😭') if emoji in allowed]
-    dominant = preferred[0] if preferred else max(allowed, key=lambda e: weights.get(e, 0))
-    if sentiment != 'sad' and preferred:
-        dominant = max(preferred, key=lambda e: weights.get(e, 0))
-    secondary = sorted((e for e in allowed if e != dominant), key=lambda e: (e in ('❤️','👍','😭'), weights.get(e, 0)), reverse=True)[:2]
+    choices = [emoji for emoji in allowed if emoji != '👍'] or ['👍']
+    preferred = ('😭', '❤️') if sentiment == 'sad' else ('❤️',)
+    dominant = next((emoji for emoji in preferred if emoji in choices),
+                    max(choices, key=lambda emoji: weights.get(emoji, 0)))
+    secondary = sorted((emoji for emoji in allowed if emoji != dominant),
+                       key=lambda emoji: (weights.get(emoji, 0), emoji != '👍'), reverse=True)[:2]
     main_count = target if not secondary else math.ceil(target * random.uniform(.65, .82))
     rest = apportion(target-main_count, [weights.get(e, 1) for e in secondary])
     allocation = {dominant: main_count, **dict(zip(secondary, rest))}
+    if '👍' in allocation and dominant != '👍':
+        excess = max(0, allocation['👍'] - target//5)
+        allocation['👍'] -= excess
+        allocation[dominant] += excess
     if '🔥' in allocation and dominant != '🔥':
         excess = max(0, allocation['🔥'] - target//10)
         allocation['🔥'] -= excess

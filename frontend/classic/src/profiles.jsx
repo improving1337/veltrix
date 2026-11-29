@@ -164,7 +164,7 @@ function Profile({account,settings,reload,back,deleted}) {
       setFeedback(label)
     })
   }
-  const tabs=[['profile','Профиль'],['media','Аватарки и музыка'],['copy','Скопировать профиль'],['security','Сессии и 2FA']]
+  const tabs=[['profile','Профиль'],['actions','Действия'],['activity','Активность'],['media','Аватарки и музыка'],['copy','Скопировать профиль'],['security','Сессии и 2FA']]
   return <>
     <PageHeader title={fullName(account)} description={`Телефон: ${account.phone||'—'} · ID: ${account.id||'—'}`}>
       <Button variant="outline" onClick={back}><ArrowLeft/>Профили</Button>
@@ -177,8 +177,8 @@ function Profile({account,settings,reload,back,deleted}) {
         <Picker items={accountFlags} label="Метка" value={account.flag||'general'} onValueChange={flag=>apply(base+'/flag',{flag},'Метка сохранена')}/>
       </div>
     </Card>
-    <FormActions>{tabs.map(([id,label])=><Button key={id} size="sm" variant={view===id?'solid':'outline'} onClick={()=>setView(id)} disabled={!account.connected&&id!=='profile'}>{label}</Button>)}</FormActions>
-    <Problem message={action.error||details.error}/>
+    <FormActions>{tabs.map(([id,label])=><Button key={id} size="sm" variant={view===id?'solid':'outline'} onClick={()=>setView(id)} disabled={!account.connected&&!['profile','activity','actions'].includes(id)}>{label}</Button>)}</FormActions>
+    <Problem message={action.error||(view==='profile'&&details.error)}/>
     {feedback&&<p className="text-sm text-success-text" role="status">{feedback}</p>}
     {view==='profile'&&<>
       {account.connected&&<section className="grid gap-4 xl:grid-cols-2">
@@ -191,6 +191,9 @@ function Profile({account,settings,reload,back,deleted}) {
               onChange={event=>update(key,event.target.value)} maxLength={key==='bio'?70:undefined} placeholder={key==='birthday'?'ДД.ММ.ГГГГ':undefined}/>)}
             <div className="sm:col-span-2"><Button type="submit" disabled={action.busy||!Object.keys(edited).length}>Сохранить</Button></div>
           </form>
+        </Card>
+        <Card title="Язык сессии Telegram" description="Применяется при следующем подключении сессии Veltrix.">
+          <SessionLanguage base={base} language={profile?.session_language} reload={details.reload}/>
         </Card>
         <Card title="Приватность">
           <div className="grid gap-4 text-sm">
@@ -206,10 +209,108 @@ function Profile({account,settings,reload,back,deleted}) {
           if(await confirm({title:'Удалить этот аккаунт?',text:fullName(account),danger:true,label:'Удалить'})){await del(base);deleted()}
         })}><Trash2/>Удалить</Button>}/>
     </>}
+    {view==='actions'&&<ProfileActions base={base} disabled={!account.connected||account.frozen}/>}
+    {view==='activity'&&<ProfileActivity base={base}/>}
     {view==='media'&&<ProfileMedia base={base} reload={reload}/>}
     {view==='copy'&&<ProfileCopy base={base} settings={settings} reload={reload}/>}
     {view==='security'&&<Security account={account} reload={reload}/>}
   </>
+}
+
+function SessionLanguage({base,language,reload}) {
+  const [value,setValue]=useState(null)
+  const action=useAction()
+  const [saved,setSaved]=useState(false)
+  const code=value??language??''
+  let current=language||'—'
+  if(language){
+    try {current=new Intl.DisplayNames(['ru'],{type:'language'}).of(language.replaceAll('_','-'))||language}
+    catch {}
+  }
+  function save(language) {
+    action.run(async()=>{
+      await post(base+'/language',{language})
+      setValue(null);setSaved(true);await reload()
+    })
+  }
+  return <form className="grid gap-3" onSubmit={event=>{event.preventDefault();save(code)}}>
+    <p className="text-sm">Текущий язык в настройках — {current}</p>
+    <Input label="Код языка" value={code} onChange={event=>{setSaved(false);setValue(event.target.value.toLowerCase())}} placeholder="ru" required pattern="[a-z]{2,3}(-[a-z0-9]{2,8})?"/>
+    <FormActions>
+      <Button type="submit" disabled={!language||code===language||action.busy}>Сохранить</Button>
+      <Button type="button" variant="outline" disabled={!language||language==='ru'||action.busy} onClick={()=>save('ru')}>Русский</Button>
+    </FormActions>
+    {saved&&<p className="text-sm text-success-text" role="status">Язык сохранён.</p>}
+    <Problem message={action.error}/>
+  </form>
+}
+
+const leaveOptions=[['groups','Выйти из всех групп'],['channels','Выйти из всех каналов'],['folders','Удалить все папки']]
+function ProfileActions({base,disabled}) {
+  const [scopes,setScopes]=useState([])
+  const [minimum,setMinimum]=useState('3')
+  const [maximum,setMaximum]=useState('6')
+  const action=useAction()
+  const confirm=useConfirm()
+  const path=base+'/leave'
+  const status=useData(path,2000)
+  const job=status.data?.job
+  function start(event) {
+    event.preventDefault()
+    action.run(async()=>{
+      if(Number(minimum)>Number(maximum))throw new Error('Минимальная задержка должна быть меньше или равна максимальной')
+      const choices=leaveOptions.filter(([id])=>scopes.includes(id)).map(([,label])=>label)
+      if(!await confirm({title:'Запустить массовую отписку?',text:choices.join(' · '),danger:true,label:'Запустить'}))return
+      await post(path,{confirmed:true,scopes,delay_min:Number(minimum),delay_max:Number(maximum)})
+      await status.reload()
+    })
+  }
+  return <Card title="Массовая отписка" description="Удаление папок сохраняет чаты. Выход из групп и каналов задаётся отдельно.">
+    <form className="grid gap-3" onSubmit={start}>
+      {leaveOptions.map(([id,label])=><Check key={id} checked={scopes.includes(id)} disabled={job?.running}
+        onChange={checked=>setScopes(previous=>checked?[...previous,id]:previous.filter(value=>value!==id))}>{label}</Check>)}
+      <div className="grid gap-3 sm:grid-cols-2">
+        <Input label="Задержка от, с" type="number" min={0} max={300} required value={minimum} onChange={event=>setMinimum(event.target.value)} disabled={job?.running}/>
+        <Input label="Задержка до, с" type="number" min={0} max={300} required value={maximum} onChange={event=>setMaximum(event.target.value)} disabled={job?.running}/>
+      </div>
+      <FormActions>
+        <Button type="submit" color="destructive" disabled={disabled||job?.running||action.busy||!scopes.length}>Запустить</Button>
+        {job?.running&&<Button type="button" variant="outline" disabled={action.busy} onClick={()=>action.run(async()=>{
+          await post(path+'/stop');await status.reload()
+        })}>Остановить</Button>}
+      </FormActions>
+      {job&&<p className="text-sm" role="status">{job.running?(job.total===null?'Получаем список…':'Выполняется'):job.stopped?'Остановлено':'Завершено'}
+        {job.total!==null&&` · Выполнено ${job.done} из ${job.total}`}{job.current&&` · ${job.current}`}</p>}
+      <Problem message={action.error||status.error}/>
+      {!!job?.errors.length&&<ul className="max-h-40 overflow-auto text-sm text-destructive-text">{job.errors.map((error,i)=><li key={i}>{error}</li>)}</ul>}
+    </form>
+  </Card>
+}
+
+const activityMetrics=[['actions','Действий'],['requests','Запросов к Telegram'],['errors','Ошибок RPC'],['restrictions','Ограничений']]
+function ProfileActivity({base}) {
+  const [days,setDays]=useState(30)
+  const metrics=useData(base+'/activity?days='+days,5000)
+  const data=metrics.data
+  const formatDay=value=>new Date(value+'T00:00:00Z').toLocaleDateString('ru-RU',{timeZone:'Europe/Moscow',dateStyle:'medium'})
+  return <section className="grid gap-4">
+    <FormActions>
+      {[7,14,30,90].map(value=><Button key={value} size="sm" variant={days===value?'solid':'outline'} aria-pressed={days===value} onClick={()=>setDays(value)}>{value} дней</Button>)}
+      {data&&<span className="text-sm text-muted-foreground">{formatDay(data.start)} — {formatDay(data.end)}</span>}
+    </FormActions>
+    <Problem message={metrics.error}/>
+    {!data&&!metrics.error&&<Loading/>}
+    {data&&<>
+      <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+        {activityMetrics.map(([key,label])=><Card key={key} title={label}><p className="text-2xl font-semibold">{(data.counts[key]||0).toLocaleString('ru-RU')}</p></Card>)}
+      </div>
+      <Card title="Предстоящие задачи">
+        {data.tasks.length?<ul className="grid gap-2 text-sm">{data.tasks.map((task,i)=><li key={i}>
+          {task.section?<a href={'#'+task.section} className="underline">{task.label}</a>:task.label}
+        </li>)}</ul>:<Empty>У аккаунта нет запланированных задач.</Empty>}
+      </Card>
+    </>}
+  </section>
 }
 
 function ProfileMedia({base,reload}) {

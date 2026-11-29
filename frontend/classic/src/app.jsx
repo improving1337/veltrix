@@ -9,8 +9,10 @@ import './classic.css'
 import {lazy,Suspense,useEffect,useState} from 'react'
 import {createRoot} from 'react-dom/client'
 import {LocaleProvider} from '@dashral/ui/lib/locale'
-import {useData} from './api'
-import {ConfirmProvider,Loading} from './ui'
+import {post,useAction,useData} from './api'
+import {Button} from '@dashral/ui/components/button'
+import {Dialog} from '@dashral/ui/components/dialog'
+import {ConfirmProvider,Loading,Problem} from './ui'
 import {labels,Shell} from './shell'
 import {Login} from './login'
 import {Overview} from './overview'
@@ -44,6 +46,7 @@ function App() {
   const accounts=useData('/api/accounts',30000)
   const inbox=useData('/api/inbox',45000)
   const reloadInbox=inbox.reload
+  const reloadPreferences=preferences.reload
   const settings=preferences.data
   useEffect(()=>{
     const listener=()=>setRoute(route())
@@ -59,11 +62,12 @@ function App() {
       try{data=JSON.parse(event.data)}catch{return}
       if(!data||typeof data!=='object')return
       window.dispatchEvent(new CustomEvent('veltrix:event',{detail:data}))
-      if(data.card||data.type==='read'){clearTimeout(timer);timer=setTimeout(reloadInbox,350)}
+      if(data.type==='settings')reloadPreferences()
+      if(data.card||data.type==='read'||data.type==='settings'){clearTimeout(timer);timer=setTimeout(reloadInbox,350)}
     }
     stream.onopen=reloadInbox
     return ()=>{clearTimeout(timer);stream.close()}
-  },[reloadInbox])
+  },[reloadInbox,reloadPreferences])
   function navigate(id,params={}) {
     if(!Object.hasOwn(labels,id))return
     const query=new URLSearchParams(Object.entries(params).filter(([,value])=>value!=null)).toString()
@@ -73,6 +77,9 @@ function App() {
     window.scrollTo({top:0,behavior:'instant'})
   }
   useEffect(()=>{document.title=labels[page]+' — Veltrix'},[page])
+  useEffect(()=>{
+    if(page==='cs3bet'&&settings?.cs3bet_enabled===false)navigate('overview')
+  },[page,settings?.cs3bet_enabled])
   const items=accounts.data?.items||[]
   const screens={
     overview:<Overview navigate={navigate}/>,
@@ -81,12 +88,32 @@ function App() {
     messages:<Inbox accounts={items} inbox={inbox}/>,
     orders:<Orders/>,
     automatic:<Autopilot/>,
-    cs3bet:<Cs3bet accounts={items}/>,
+    cs3bet:settings?.cs3bet_enabled===true?<Cs3bet accounts={items}/>:<Overview navigate={navigate}/>,
     scenarios:<Scenarios key={JSON.stringify(parameters)} parameters={parameters}/>,
     vpn:<Tools accounts={items}/>,
     settings:<Settings settings={settings} reload={preferences.reload}/>,
   }
-  return <Shell page={page} navigate={navigate} unread={inbox.data?.unread||0} settings={settings}><Suspense fallback={<Loading/>}>{screens[page]}</Suspense></Shell>
+  return <Shell page={page} navigate={navigate} unread={inbox.data?.unread||0} settings={settings}><Suspense fallback={<Loading/>}>{screens[page]}</Suspense><AccountNotices query={accounts}/></Shell>
+}
+
+function AccountNotices({query}) {
+  const notices=query.data?.notices||[]
+  const [dismissed,setDismissed]=useState([])
+  const action=useAction()
+  const pending=notices.filter(item=>!dismissed.includes(item.id))
+  const sessions=[...new Set(pending.filter(item=>item.kind==='session').map(item=>item.account))]
+  const frozen=[...new Set(pending.filter(item=>item.kind==='frozen').map(item=>item.account))]
+  return <Dialog open={!!pending.length} showCloseButton={false} onOpenChange={()=>{}} title="Изменения в аккаунтах"
+    footer={<Button disabled={action.busy} onClick={()=>action.run(async()=>{
+      const ids=pending.map(item=>item.id)
+      await post('/api/account-notices/ack',{ids})
+      setDismissed(previous=>[...previous,...ids])
+      await query.reload()
+    })}>Понятно</Button>}>
+    {sessions.length>0&&<div><p className="font-medium">Пропали сессии аккаунтов — {sessions.length}</p><p className="break-words text-sm text-muted-foreground">{sessions.join(', ')}</p></div>}
+    {frozen.length>0&&<div className="mt-2"><p className="font-medium">Заморозились аккаунты — {frozen.length}</p><p className="break-words text-sm text-muted-foreground">{frozen.join(', ')}</p></div>}
+    <Problem message={action.error}/>
+  </Dialog>
 }
 
 createRoot(document.getElementById('root')).render(

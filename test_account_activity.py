@@ -1,0 +1,135 @@
+import asyncio
+import json
+import tempfile
+import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from aiohttp import web
+from aiohttp.test_utils import TestClient, TestServer
+from telethon import types
+from telethon.tl.functions import channels, messages, chatlists
+
+import automatic
+import cs3bet
+import main
+from account_activity import AccountActivity
+from panel_settings import PanelSettings
+
+
+class AccountActivityTests(unittest.TestCase):
+    def test_counts_and_acknowledgments_survive_restart(self):
+        with tempfile.TemporaryDirectory() as directory:
+            activity = AccountActivity(directory)
+            activity.count("one", requests=3, actions=1)
+            activity.count("other", errors=1)
+            activity.issue("one", "session")
+            activity.issue("one", "session")
+            first, = activity.notices()
+            activity.acknowledge([first["id"]])
+            activity.flush()
+            activity.db.close()
+
+            activity = AccountActivity(directory)
+            self.assertEqual(activity.report("one", 7)["counts"], {"requests": 3, "actions": 1})
+            activity.issue("one", "session")
+            self.assertEqual(activity.notices(), [])
+            activity.resolve("one", ["session"])
+            activity.issue("one", "session")
+            second, = activity.notices()
+            self.assertNotEqual(first["id"], second["id"])
+            activity.db.close()
+
+    def test_thumb_budget_for_news_even_when_model_only_suggests_thumb(self):
+        result = automatic.validated_reaction_plan(
+            {"reactions": [{"emoji": "👍", "count": 50}]}, 30, ["❤️", "👍", "🔥"],
+        )
+        counts = {item["emoji"]: item["count"] for item in result["reactions"]}
+        self.assertEqual(sum(counts.values()), 30)
+        self.assertLessEqual(counts.get("👍", 0), 6)
+        self.assertGreater(counts["❤️"], counts.get("👍", 0))
+
+
+class PanelActivityIntegrationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_cs3bet_toggle_starts_and_cancels_poller_and_requests(self):
+        with tempfile.TemporaryDirectory() as directory:
+            preferences = PanelSettings(directory)
+            preferences.values["cs3bet_enabled"] = False
+            app = web.Application()
+            polling, stopped, requested, cancelled = (asyncio.Event() for _ in range(4))
+
+            async def poller(clients):
+                polling.set()
+                try:
+                    await asyncio.Future()
+                finally:
+                    stopped.set()
+
+            async def held_request(request):
+                requested.set()
+                try:
+                    await asyncio.Future()
+                finally:
+                    cancelled.set()
+
+            with patch.object(cs3bet, "poller_loop", poller), patch.object(cs3bet, "state_load"):
+                synchronize = cs3bet.register_all(app, lambda: {}, enabled=lambda: preferences.values["cs3bet_enabled"])
+
+                async def on_change(previous, current):
+                    await synchronize()
+
+                preferences.on_change = on_change
+                app.router.add_post("/settings", preferences.update)
+                app.router.add_get("/api/cs3bet/held", held_request)
+                async with TestClient(TestServer(app)) as client:
+                    self.assertEqual((await client.get("/api/cs3bet/state")).status, 404)
+                    self.assertFalse(polling.is_set())
+                    self.assertEqual((await client.post("/settings", json={"cs3bet_enabled": True})).status, 200)
+                    await asyncio.wait_for(polling.wait(), 1)
+                    request = asyncio.create_task(client.get("/api/cs3bet/held"))
+                    await asyncio.wait_for(requested.wait(), 1)
+                    self.assertEqual((await client.post("/settings", json={"cs3bet_enabled": False})).status, 200)
+                    self.assertTrue(stopped.is_set())
+                    self.assertTrue(cancelled.is_set())
+                    self.assertEqual((await request).status, 503)
+
+    async def test_russian_inbox_and_local_clear(self):
+        with tempfile.TemporaryDirectory() as directory:
+            preferences = PanelSettings(directory)
+            preferences.values["inbox_russian_only"] = True
+            cards = {
+                "1": {"chat_id": 1, "russian": main.contains_russian("hello"), "date": 1, "unread": 1},
+                "2": {"chat_id": 2, "russian": main.contains_russian("Привет"), "date": 2, "unread": 1},
+                "3": {"chat_id": 777000, "russian": False, "date": 3, "unread": 1},
+            }
+            with patch.object(main, "PANEL_PREFERENCES", preferences), patch.object(main, "INBOX", cards):
+                view = json.loads((await main.api_inbox(None)).text)
+                self.assertEqual([card["chat_id"] for card in view["items"]], [777000, 2])
+                await main.api_inbox_clear(None)
+                self.assertEqual(json.loads((await main.api_inbox(None)).text), {"items": [], "unread": 0})
+
+    async def test_leave_distinguishes_groups_channels_and_folders(self):
+        class Client:
+            def __init__(self):
+                self.calls = []
+
+            async def iter_dialogs(self):
+                for entity in [types.Chat(1, "Group", None, 0, None, 1),
+                               types.Channel(2, "Channel", None, None, broadcast=True)]:
+                    yield SimpleNamespace(entity=entity, name=entity.title, input_entity=types.InputChannel(entity.id, 1))
+
+            async def __call__(self, request):
+                self.calls.append(request)
+                if isinstance(request, messages.GetDialogFiltersRequest):
+                    title = types.TextWithEntities("Folder", [])
+                    return SimpleNamespace(filters=[types.DialogFilter(2, title, [], [], []),
+                                                    types.DialogFilterChatlist(3, title, [], [])])
+
+        client = Client()
+        job = {"errors": [], "done": 0, "processed": 0}
+        await main.run_account_leave(SimpleNamespace(client=client, me=True), job, {"groups", "folders"}, (0, 0))
+        self.assertEqual(job["errors"], [])
+        self.assertEqual(job["done"], 3)
+        self.assertFalse(any(isinstance(request, channels.LeaveChannelRequest) for request in client.calls))
+        shared = next(request for request in client.calls if isinstance(request, chatlists.LeaveChatlistRequest))
+        self.assertEqual(shared.peers, [])

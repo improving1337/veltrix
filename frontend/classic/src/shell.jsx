@@ -79,7 +79,8 @@ export function Shell({page,navigate,unread,settings,children}) {
   const [query,setQuery] = useState('')
   const [error,setError] = useState('')
   const confirm=useConfirm()
-  const hiddenTabs=(settings?.hidden_tabs||[]).filter(id=>id!=='overview'&&id!=='settings')
+  const hiddenTabs=(settings?.hidden_tabs||[]).filter(id=>!['overview','settings','cs3bet'].includes(id))
+  if(settings?.cs3bet_enabled!==true)hiddenTabs.push('cs3bet')
   const matches=Object.entries(labels).filter(([id,label])=>!hiddenTabs.includes(id)&&label.toLowerCase().includes(query.trim().toLowerCase()))
   function go(id, parameters) {
     setMobile(false);setSearch(false);setQuery('');navigate(id,parameters)

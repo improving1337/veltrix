@@ -964,23 +964,60 @@ def make_handlers(get_clients, app=None, account_ids=None, account_names=None):
             rewards_collect, state_get)
 
 
-def register_all(app, get_clients, account_ids=None, account_names=None):
+def register_all(app, get_clients, account_ids=None, account_names=None, enabled=lambda: True):
     state_load()
     (balance, express_stats, matches, bet, template_get, template_set, promo, rewards_state,
      rewards_collect, state_get) = make_handlers(get_clients, app, account_ids, account_names)
+    requests = set()
+    poller = None
+    lifecycle = asyncio.Lock()
+
+    @web.middleware
+    async def gate(request, handler):
+        if not request.path.startswith('/api/cs3bet/'):
+            return await handler(request)
+        if not enabled():
+            fail("CS3BET отключён в настройках панели", web.HTTPNotFound)
+        task = asyncio.create_task(handler(request))
+        requests.add(task)
+        try:
+            return await task
+        except asyncio.CancelledError:
+            if not enabled():
+                fail("CS3BET отключён в настройках панели", web.HTTPServiceUnavailable)
+            raise
+        finally:
+            requests.discard(task)
+
+    app.middlewares.append(gate)
+
+    async def synchronize(*, shutdown=False):
+        nonlocal poller
+        async with lifecycle:
+            if enabled() and not shutdown:
+                if poller is None or poller.done():
+                    poller = asyncio.create_task(poller_loop(get_clients), name="cs3bet-poller")
+                return
+            tasks = list(requests) + ([poller] if poller else [])
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            poller = None
+            _cycle.update(running=False, current=None)
+            bulk = app.get('cs3bet_bulk')
+            if bulk:
+                await bulk.close()
+            if _session is not None and not _session.closed:
+                await _session.close()
 
     async def start_poller(app):
-        app["cs3bet_poller"] = asyncio.create_task(poller_loop(get_clients))
+        await synchronize()
 
     async def stop_poller(app):
-        task = app.get("cs3bet_poller")
-        if task:
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
+        await synchronize(shutdown=True)
 
     app.on_startup.append(start_poller)
     app.on_cleanup.append(stop_poller)
-    state_load()
     app.add_routes([
         web.get("/api/cs3bet/state", state_get),
         web.get("/api/cs3bet/balance/{acc}", balance),
@@ -993,3 +1030,4 @@ def register_all(app, get_clients, account_ids=None, account_names=None):
         web.get("/api/cs3bet/rewards/{acc}", rewards_state),
         web.post("/api/cs3bet/rewards/{acc}/collect", rewards_collect),
     ])
+    return synchronize

@@ -1,5 +1,5 @@
 import {useEffect,useRef,useState} from 'react'
-import {ArrowLeft, CheckCheck, Download, Ellipsis, ImagePlus, MessageSquare, Search, Send, SquarePen, X} from 'lucide-react'
+import {ArrowLeft, CheckCheck, Download, Ellipsis, EyeOff, ImagePlus, MessageSquare, Search, Send, SquarePen, X} from 'lucide-react'
 import {Avatar} from '@dashral/ui/components/avatar'
 import {Badge} from '@dashral/ui/components/badge'
 import {Button} from '@dashral/ui/components/button'
@@ -66,6 +66,11 @@ export function Inbox({inbox,accounts}) {
           <div><h2 className="text-lg font-semibold tracking-tight">Чаты</h2><p className="text-sm text-muted-foreground">{inbox.data?.unread||0} непрочитанных</p></div>
           <div className="flex flex-wrap gap-1">
             <Button size="icon-sm" variant="outline" onClick={()=>setDialog('load')} aria-label="Загрузить диалоги" title="Загрузить диалоги"><Download/></Button>
+            <Button size="icon-sm" variant="outline" disabled={action.busy} onClick={()=>action.run(async()=>{
+              await post('/api/inbox/clear')
+              setActive(null);setQuery('');setNotice('')
+              await inbox.reload()
+            })} aria-label="Скрыть все чаты" title="Скрыть все чаты"><EyeOff/></Button>
             <Button size="icon-sm" variant="outline" onClick={()=>setDialog('new')} aria-label="Написать" title="Написать"><SquarePen/></Button>
           </div>
         </div>
