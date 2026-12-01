@@ -3423,7 +3423,7 @@ async def main():
     channels.register(app, general_clients)
     multi.register_all(app, general_clients)
     unsub.register_all(app, general_clients)
-    sync_cs3bet = cs3bet.register_all(app, general_clients, account_ids=lambda: {n: a.me.id for n, a in ACCOUNTS.items() if a.me is not None},
+    sync_cs3bet = cs3bet.register_all(app, service_clients, account_ids=lambda: {n: a.me.id for n, a in ACCOUNTS.items() if a.me is not None},
                         account_names=lambda: ACCOUNTS, enabled=lambda: preferences.values["cs3bet_enabled"])
 
     async def apply_preferences(previous, current):

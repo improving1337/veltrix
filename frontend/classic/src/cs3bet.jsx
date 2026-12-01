@@ -24,7 +24,7 @@ export function Cs3bet({accounts}) {
   const overview=useData('/api/overview',30000)
   const state=useData(root+'/state',5000)
   const template=useData(root+'/template')
-  const users=connected(accounts).filter(account=>account.flag!=='autopilot')
+  const users=connected(accounts)
   const action=useAction()
   const user=users.find(account=>account.name===target)
   function open(view,name=users[0]?.name||'') {setTarget(name);setView(view)}
@@ -52,7 +52,7 @@ export function Cs3bet({accounts}) {
     }},
     {id:'username',header:'Username',accessorFn:account=>account.username?'@'+account.username:'—'},
     {id:'balance',header:'Баланс',accessorFn:account=>account.game.balance==null?undefined:Number(account.game.balance),sortUndefined:'last',cell:({getValue})=>num(getValue())},
-    {id:'access',header:'Статус',accessorFn:account=>account.frozen?'Заморожен':!account.connected?'Отключён':account.flag==='autopilot'?'Только Автопилот':'Доступен'},
+    {id:'access',header:'Статус',accessorFn:account=>account.frozen?'Заморожен':!account.connected?'Отключён':'Доступен'},
     {id:'checked',header:'Проверено (МСК)',accessorFn:account=>account.game.ts,cell:({getValue})=>moscow(getValue())},
     {id:'actions',header:'Действия',cell:({row})=>eligible.has(row.original.name)?<FormActions><Button variant="outline" size="sm" onClick={()=>open('bet',row.original.name)}>Ставка</Button>
       <Button variant="outline" size="sm" disabled={action.busy} title="Открыть Mini App" onClick={()=>miniApp(row.original)}><ExternalLink/>Mini App</Button></FormActions>:null},
