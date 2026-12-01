@@ -4,7 +4,7 @@ import {Button} from '@dashral/ui/components/button'
 import {Card} from '@dashral/ui/components/card'
 import {Input} from '@dashral/ui/components/input'
 import {post,useAction,useData} from './api'
-import {Check,Loading,Picker,Problem} from './ui'
+import {Check,FormActions,Loading,Picker,Problem,useConfirm} from './ui'
 import {PageHeader} from './page-header'
 import {labels} from './shell'
 
@@ -12,8 +12,48 @@ export function Settings({settings,reload}) {
   return <>
     <PageHeader title="Настройки" description="Навигация, параметры Автопилота и отправка почты."/>
     {settings?<PanelSettings data={settings} reload={reload}/>:<Loading/>}
+    <UpdateSettings/>
     <GmailSettings/>
   </>
+}
+
+function UpdateSettings() {
+  const update=useData('/api/update',2500)
+  const [repository,setRepository]=useState(null)
+  const [token,setToken]=useState('')
+  const [candidate,setCandidate]=useState(null)
+  const [expected,setExpected]=useState(null)
+  const action=useAction()
+  const confirm=useConfirm()
+  const data=update.data
+  const source=repository??(data?.repository?'https://github.com/'+data.repository:'')
+  const short=sha=>sha?.slice(0,7)||'неизвестна'
+  const restarting=data?.phase==='restart'||(expected&&data?.target!==expected)
+  const verified=data?.phase==='success'&&data?.current===data?.target
+  return <Card title="Обновление Veltrix" description={data?`Текущая версия ${short(data.current)} · ${data.git?'Git-клон':'Установка из ZIP'}`:undefined}>
+    <form className="grid gap-3" onSubmit={event=>{
+      event.preventDefault()
+      action.run(async()=>setCandidate(await post('/api/update/check',{repository:source,token})))
+    }}>
+      <Input label="Репозиторий GitHub" type="url" required value={source} onChange={event=>{setRepository(event.target.value);setCandidate(null)}}/>
+      <Input label="Токен GitHub" type="password" autoComplete="off" value={token} onChange={event=>{setToken(event.target.value);setCandidate(null)}}
+        description="Для приватного репозитория можно задать GITHUB_UPDATE_TOKEN в окружении. Токен из поля используется только для этой операции."/>
+      {candidate&&<p className="text-sm">Ветка main · {short(candidate.target)}{!candidate.available&&' · уже установлена'}</p>}
+      {restarting&&<p role="status" className="text-sm">Панель перезапускается и проверяет версию…</p>}
+      {verified&&<p role="status" className="text-sm text-success-text">Запущен и проверен коммит {short(data.current)}.</p>}
+      {data?.phase==='error'&&<Problem message={data.message}/>}
+      <Problem message={action.error||(!restarting&&update.error)}/>
+      <FormActions>
+        <Button type="submit" variant="outline" disabled={!data||action.busy||restarting}>Проверить main</Button>
+        <Button type="button" disabled={!candidate?.available||action.busy||restarting} onClick={()=>action.run(async()=>{
+          if(!await confirm({title:'Установить обновление?',text:`Панель проверит коммит ${short(candidate.target)} и перезапустится.`,label:'Установить'}))return
+          const result=await post('/api/update/install',{repository:source,token,commit:candidate.target})
+          if(result.restarting){setExpected(result.target);setToken('');setCandidate(null)}
+          await update.reload()
+        })}>Установить обновление</Button>
+      </FormActions>
+    </form>
+  </Card>
 }
 
 function PanelSettings({data,reload}) {
@@ -43,7 +83,7 @@ function PanelSettings({data,reload}) {
           <Input key={key} label={label} type={min==null?'text':'number'} min={min} max={max} value={form[key]} onChange={event=>set(key,event.target.value)} required={min!=null}/>)}
         <Input label="Периоды статистики в днях" description="Через точку с запятой. Например, 0,5; 1; 7; 30." value={form.periods} onChange={event=>set('periods',event.target.value)} required/>
       </div>
-      <Check checked={form.inbox_russian_only} onChange={value=>set('inbox_russian_only',value)}>Показывать диалоги с русским текстом последнего сообщения и сообщения Telegram (777000)</Check>
+      <Check checked={form.inbox_russian_only} onChange={value=>set('inbox_russian_only',value)}>Показывать диалоги с русскими словами в последнем сообщении и сообщения Telegram (777000)</Check>
       <Check checked={form.autopilot_for_new_accounts} onChange={value=>set('autopilot_for_new_accounts',value)}>Назначать «Автопилот» новым аккаунтам</Check>
       <Problem message={action.error}/>
       {saved&&<p className="text-sm text-success-text" role="status">Настройки сохранены.</p>}

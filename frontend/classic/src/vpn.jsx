@@ -6,7 +6,7 @@ import {Card} from '@dashral/ui/components/card'
 import SortableTable from './tables'
 import {Dialog} from '@dashral/ui/components/dialog'
 import {Input} from '@dashral/ui/components/input'
-import {accountPath,connected,del,moscow,patch,post,useAction,useData,url} from './api'
+import {accountPath,connected,del,flags,moscow,patch,post,useAction,useData,url} from './api'
 import {AccountPicker,Empty,FormActions,Loading,Picker,Problem,useConfirm} from './ui'
 import {PageHeader} from './page-header'
 
@@ -29,17 +29,44 @@ async function copy(value) {
   field.remove()
   if(!copied)throw new Error('Выделите ссылку и скопируйте вручную.')
 }
-export function Tools({accounts}) {
+export function Tools({accounts,reloadAccounts}) {
   const [mode,setMode]=useState('vpn')
   return <>
     <PageHeader title="VPN и Mini App" description="Ссылки подписок и запуск мини-приложений Telegram."/>
     <FormActions>
       <Button size="sm" variant={mode==='vpn'?'solid':'outline'} onClick={()=>setMode('vpn')}><Shield/>VPN</Button>
       <Button size="sm" variant={mode==='miniapp'?'solid':'outline'} onClick={()=>setMode('miniapp')}><ExternalLink/>Mini App</Button>
+      <Button size="sm" variant={mode==='transfer'?'solid':'outline'} onClick={()=>setMode('transfer')}>Передача</Button>
     </FormActions>
-    {mode==='vpn'?<Vpn/>:<MiniApp accounts={accounts}/>}
+    {mode==='vpn'?<Vpn/>:mode==='miniapp'?<MiniApp accounts={accounts}/>:<Transfer accounts={accounts} reloadAccounts={reloadAccounts}/>}
   </>
 }
+function Transfer({accounts,reloadAccounts}) {
+  const [flag,setFlag]=useState('general')
+  const [selected,setSelected]=useState('')
+  const [done,setDone]=useState(false)
+  const action=useAction()
+  const confirm=useConfirm()
+  const choices=accounts.filter(account=>account.flag===flag&&account.phone)
+  const account=choices.find(account=>account.name===selected)
+  return <Card title="Передача" description="Войдите по номеру в официальном приложении Telegram. После подтверждения входа можно убрать сессию из Veltrix.">
+    <div className="grid gap-3">
+      <Picker label="Метка аккаунта" items={Object.entries(flags)} value={flag} onValueChange={value=>{setFlag(value);setSelected('');setDone(false)}}/>
+      <AccountPicker items={choices} value={selected} onChange={value=>{setSelected(value);setDone(false)}}/>
+      {account&&<FormActions>
+        <span className="font-medium tabular-nums">{account.phone}</span>
+        <Button type="button" variant="outline" onClick={()=>action.run(()=>copy(account.phone))}><Copy/>Скопировать номер</Button>
+        <Button type="button" color="destructive" disabled={action.busy} onClick={()=>action.run(async()=>{
+          if(!await confirm({title:'Отключиться от аккаунта?',text:'Подтвердите, что вход в официальном Telegram уже завершён. Veltrix удалит локальную сессию.',danger:true,label:'Отключить'}))return
+          await del(accountPath(account.name));setSelected('');setDone(true);await reloadAccounts()
+        })}>Отключиться от аккаунта</Button>
+      </FormActions>}
+      {done&&<p role="status" className="text-sm text-success-text">Сессия удалена из Veltrix.</p>}
+      <Problem message={action.error}/>
+    </div>
+  </Card>
+}
+
 function MiniApp({accounts}) {
   const [selected,setSelected]=useState('')
   const [link,setLink]=useState('')

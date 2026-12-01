@@ -14,7 +14,7 @@ const time=value=>moscow(value,{hour:'2-digit',minute:'2-digit'})
 const chatPath=chat=>accountPath(chat.account)+'/chats/'+chat.chat_id
 const safeLink=link=>typeof link==='string'&&/^(https?:|tg:)/i.test(link)
 
-export function Inbox({inbox,accounts}) {
+export function Inbox({inbox,accounts,russianOnly}) {
   const [query,setQuery]=useState('')
   const [active,setActive]=useState(null)
   const [dialog,setDialog]=useState('')
@@ -25,10 +25,13 @@ export function Inbox({inbox,accounts}) {
   const action=useAction()
   const confirm=useConfirm()
   const items=inbox.data?.items||[]
+  useEffect(()=>{
+    if(russianOnly&&inbox.data)setActive(chat=>chat?.fromList&&!items.some(item=>key(item)===key(chat))?null:chat)
+  },[russianOnly,inbox.data])
   const eligible=connected(accounts)
   const visible=items.filter(chat=>[chat.title,chat.last_text,chat.account].some(value=>String(value||'').toLocaleLowerCase('ru').includes(query.trim().toLocaleLowerCase('ru'))))
-  function open(chat) {
-    setActive(chat)
+  function open(chat,fromList=false) {
+    setActive({...chat,fromList})
     if(chat.unread)post(chatPath(chat)+'/read').then(inbox.reload).catch(error=>action.setError(error.message))
   }
   function submitDialog(event) {
@@ -80,7 +83,7 @@ export function Inbox({inbox,accounts}) {
         </div>
         <div className="thin-scrollbar min-h-0 space-y-1 overflow-y-auto px-3 pb-3">
           {!inbox.data&&!inbox.error?<Loading/>:!visible.length?<Empty>{query?'Диалоги не найдены':'Входящих диалогов пока нет.'}</Empty>:
-            visible.map(chat=><button key={key(chat)} type="button" onClick={()=>open(chat)}
+            visible.map(chat=><button key={key(chat)} type="button" onClick={()=>open(chat,true)}
               className={`flex w-full cursor-pointer items-center gap-3 rounded-lg p-2.5 text-start transition-colors hover:bg-muted/70 ${active&&key(active)===key(chat)?'bg-muted':''}`}>
               <Avatar src={chatPath(chat)+'/avatar'} name={chat.title} size="lg"/>
               <span className="grid min-w-0 flex-1 gap-0.5">

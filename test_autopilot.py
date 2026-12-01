@@ -311,6 +311,20 @@ class AutopilotTests(unittest.IsolatedAsyncioTestCase):
         mon.giveaway_order.assert_not_awaited()
         dispatch.assert_not_awaited()
 
+    async def test_album_creates_one_post_and_uses_its_caption(self):
+        first = self.message(10, '')
+        caption = self.message(11, 'Текст альбома')
+        third = self.message(12, '')
+        for item in (first, caption, third):
+            item.grouped_id = 123456
+        ordinary = self.message(13, 'Следующий пост')
+        client = SimpleNamespace(get_messages=AsyncMock(return_value=[first, caption, third]))
+        publications = await self.monitor.discover_publications(client, 'channel', [first, caption, third, ordinary])
+        self.assertEqual(sorted(msg.id for msg in publications), [11, 13])
+        self.assertEqual((await self.monitor.resolve_album(client, 'channel', third)).id, 11)
+        post = self.monitor.add_post(caption, self.now.isoformat())
+        self.assertEqual((post['post_text'], post['grouped_id']), ('Текст альбома', 123456))
+
     async def test_linked_preview_keeps_named_invite_and_skips_deep_link(self):
         mon = self.monitor
         mon.state['channel'] = 'https://t.me/cs2lab'

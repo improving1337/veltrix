@@ -93,6 +93,33 @@ class PanelActivityIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     self.assertTrue(cancelled.is_set())
                     self.assertEqual((await request).status, 503)
 
+    def test_inbox_media_cache_has_a_byte_limit(self):
+        cache = {}
+        with (patch.object(main, "CACHE", cache), patch.object(main, "MEDIA_CACHE_LIMIT", 4),
+              patch.object(main, "MEDIA_CACHE_ENTRY", 3)):
+            main.store_media_cache("first", (1, b"abc"))
+            main.store_media_cache("second", (2, b"de"))
+            main.store_media_cache("large", (3, b"1234"))
+            self.assertEqual(list(cache), ["second"])
+
+    def test_inbox_requires_russian_words_outside_links_or_usernames(self):
+        for text in ("Desi jXj\nНOT BАBМ 🍑\nhttps://share.google/test",
+                     "Desi jXj\nНОТ ВАВМ 🍑", "hello https://example.org/привет @привет"):
+            self.assertFalse(main.contains_russian(text), text)
+        for text in ("Привет! https://example.org", "Да", "СТАТУС", "Готово, login ok"):
+            self.assertTrue(main.contains_russian(text), text)
+
+    def test_inbox_reclassifies_latest_preview_and_keeps_newer_messages(self):
+        card = {}
+        message = SimpleNamespace(id=2, message="Привет", date=None)
+        self.assertTrue(main.update_inbox_preview(card, message))
+        self.assertTrue(card["russian"])
+        message.message = "Hello"
+        main.update_inbox_preview(card, message)
+        self.assertFalse(card["russian"])
+        self.assertFalse(main.update_inbox_preview(card, SimpleNamespace(id=1, message="Привет", date=None)))
+        self.assertEqual(card["last_text"], "Hello")
+
     async def test_russian_inbox_and_local_clear(self):
         with tempfile.TemporaryDirectory() as directory:
             preferences = PanelSettings(directory)

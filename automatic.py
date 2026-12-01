@@ -11,7 +11,7 @@ import math
 import os
 import random
 import re
-from copy import deepcopy
+from copy import copy, deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -1195,6 +1195,50 @@ class Monitor:
         messages = await client.get_messages(entity, min_id=cursor, limit=NEW_POST_BATCH)
         return sorted((m for m in messages if m and m.id > cursor), key=lambda m: m.id)
 
+    @staticmethod
+    def album_message(messages):
+        def rank(message):
+            caption = bool(getattr(message, 'message', None))
+            buttons = bool(getattr(message, 'reply_markup', None))
+            return buttons, caption, -message.id
+        selected = max(messages, key=rank)
+        if not getattr(selected, 'message', None):
+            caption = next((message for message in messages if getattr(message, 'message', None)), None)
+            if caption is not None:
+                selected = copy(selected)
+                selected.message = caption.message
+                selected.entities = getattr(caption, 'entities', None)
+        return selected
+
+    async def resolve_album(self, client, entity, message):
+        group = getattr(message, 'grouped_id', None)
+        if group is None:
+            return message
+        ids = list(range(max(1, message.id - 9), message.id + 10))
+        siblings = await client.get_messages(entity, ids=ids)
+        return self.album_message([message, *(item for item in siblings or []
+                                              if item and getattr(item, 'grouped_id', None) == group)])
+
+    async def discover_publications(self, client, entity, messages):
+        if not messages:
+            return []
+        grouped = {}
+        for message in messages:
+            if group := getattr(message, 'grouped_id', None):
+                grouped.setdefault(group, []).append(message)
+        tail = messages[-1]
+        if len(messages) >= NEW_POST_BATCH and (group := getattr(tail, 'grouped_id', None)):
+            following = await client.get_messages(entity, ids=list(range(tail.id + 1, tail.id + 10)))
+            for item in following or []:
+                if not item or isinstance(item, types.MessageEmpty):
+                    continue
+                if getattr(item, 'grouped_id', None) != group:
+                    break
+                grouped[group].append(item)
+                messages.append(item)
+        representatives = {group: self.album_message(parts) for group, parts in grouped.items()}
+        return [message for message in messages if not getattr(message, 'grouped_id', None)] + list(representatives.values())
+
     async def sample_existing(self, client, entity, posts, now):
         """Batch-read stats of every post still inside its monitoring window."""
         for start in range(0, len(posts), NEW_POST_BATCH):
@@ -1267,7 +1311,7 @@ class Monitor:
         buttons = inline_buttons(message, article_buttons)
         button_kind = button_post_kind(buttons)
         post = {
-            'post_id': int(message.id),
+            'post_id': int(message.id), 'grouped_id': getattr(message, 'grouped_id', None),
             'post_text': article_text or text_with_links(raw_text, getattr(message, 'entities', None)),
             'reaction_context': post_reaction_context(text),
             'post_date': message.date.isoformat() if getattr(message, 'date', None) else now,
@@ -1364,6 +1408,16 @@ class Monitor:
                 raise ValueError(f'Связанный пост недоступен · {link}') from exc
             if not message or isinstance(message, types.MessageEmpty) or not getattr(message, 'date', None):
                 raise ValueError(f'Связанный пост недоступен · {link}')
+            message = await self.resolve_album(reader, channel, message)
+            canonical = (channel, message.id)
+            if canonical != identity:
+                if canonical in visiting:
+                    raise ValueError(f'Цикл связанных розыгрышей · {link}')
+                if canonical in resolved:
+                    visiting.remove(identity)
+                    return
+                visiting.add(canonical)
+            link = f"https://t.me/{channel}/{message.id}"
             article_text, article_buttons = rich_content(message)
             text = article_text or text_with_links(getattr(message, 'message', '') or '', getattr(message, 'entities', None))
             buttons = inline_buttons(message, article_buttons)
@@ -1382,8 +1436,8 @@ class Monitor:
                                  'deadline': deadline.timestamp(), 'heart': related_entry['heart'],
                                  'skipped_conditions': related_entry.get('skipped_conditions', []),
                                  **({'invite_aliases': related_entry['invite_aliases']} if related_entry.get('invite_aliases') else {})})
-            visiting.remove(identity)
-            resolved.add(identity)
+            visiting.difference_update((identity, canonical))
+            resolved.update((identity, canonical))
 
         for link in entry['related']:
             await visit(link, parse_timestamp(entry['deadline']))
@@ -1438,18 +1492,21 @@ class Monitor:
                 if cursor is None:
                     raise RuntimeError('Нет ID исходного поста. Нажми «Начать» ещё раз.')
                 newly_discovered = await self.new_messages(client, entity, cursor)
+                publications = await self.discover_publications(client, entity, newly_discovered)
                 known = {p['post_id'] for p in self.state['posts']}
+                known_groups = {p.get('grouped_id') for p in self.state['posts'] if p.get('grouped_id')}
                 ids_of_new_posts = []
-                for message in newly_discovered:
-                    if getattr(message, 'action', None) or message.id in known:
-                        self.state['last_post_id'] = message.id
+                for message in sorted(publications, key=lambda message: message.id):
+                    if (getattr(message, 'action', None) or message.id in known
+                            or getattr(message, 'grouped_id', None) in known_groups):
                         continue
                     post = self.add_post(message, now)
-                    self.state['last_post_id'] = message.id
                     known.add(message.id)
                     # A newly discovered historical message is archived, not tracked.
                     if post_age_seconds(post, now_dt) < MONITOR_HOURS * 3600 and (post['post_text'] or post.get('poll')):
                         ids_of_new_posts.append(post['post_id'])
+                if newly_discovered:
+                    self.state['last_post_id'] = max(message.id for message in newly_discovered)
                 # An independent window for every post. Newly seen posts
                 # have already had their initial sample; do not duplicate it.
                 eligible = [p for p in self.state['posts']
@@ -2095,6 +2152,8 @@ class Monitor:
                 message = await reader.get_messages(name, ids=mid)
                 if not message or isinstance(message, types.MessageEmpty):
                     raise ValueError('Пост недоступен')
+                message = await self.resolve_album(reader, name, message)
+                link = f'{channel}/{message.id}'
             elif text and simulate in ('none', 'link', 'action'):
                 channel = self.state['channel']
                 message = SimpleNamespace(id=0, message=text, date=now)

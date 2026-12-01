@@ -85,12 +85,12 @@ function App() {
     overview:<Overview navigate={navigate}/>,
     accounts:<Profiles key={JSON.stringify(parameters)} navigate={navigate} parameters={parameters} settings={settings} query={accounts}/>,
     upload:<Deploy settings={settings} reloadSettings={preferences.reload} reloadAccounts={accounts.reload}/>,
-    messages:<Inbox accounts={items} inbox={inbox}/>,
+    messages:<Inbox accounts={items} inbox={inbox} russianOnly={!!settings?.inbox_russian_only}/>,
     orders:<Orders/>,
     automatic:<Autopilot/>,
     cs3bet:settings?.cs3bet_enabled===true?<Cs3bet accounts={items}/>:<Overview navigate={navigate}/>,
     scenarios:<Scenarios key={JSON.stringify(parameters)} parameters={parameters}/>,
-    vpn:<Tools accounts={items}/>,
+    vpn:<Tools accounts={items} reloadAccounts={accounts.reload}/>,
     settings:<Settings settings={settings} reload={preferences.reload}/>,
   }
   return <Shell page={page} navigate={navigate} unread={inbox.data?.unread||0} settings={settings}><Suspense fallback={<Loading/>}>{screens[page]}</Suspense><AccountNotices query={accounts}/></Shell>

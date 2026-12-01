@@ -50,6 +50,7 @@ import session_admin
 import account_security
 import profile_copy
 import panel_settings
+import panel_update
 import vpn
 import scenarios
 
@@ -734,7 +735,7 @@ def load_accounts():
                 extra[tk] = str(cfg[jk])
         try:
             client = account_activity.TrackedTelegramClient(str(SESSION_DIR / name), app_id, app_hash,
-                                                            flood_sleep_threshold=0, **extra)
+                                                            flood_sleep_threshold=0, entity_cache_limit=1000, **extra)
             client.activity = ACCOUNT_ACTIVITY
             client.account_name = name
             client.issue_handler = record_runtime_account_issue
@@ -1003,20 +1004,20 @@ def register_handler(acc):
                 publish({"type": "message", "account": acc.name, "chat_id": chat_id, "out": bool(m.out),
                          "bot": True, "message": ser_message(m)})
                 return
-            title = display_name(chat) or "Неизвестный чат"
-            kind = "user"
             payload = {"type": "message", "account": acc.name, "chat_id": chat_id, "out": bool(m.out)}
+            key = f"{acc.name}:{chat_id}"
+            card = INBOX.get(key)
             if not m.out:
                 sender = await event.get_sender()
                 text, media = m.message or "", media_type(m)
                 stamp = datetime.now().astimezone().strftime("%H:%M:%S")
                 print(f'\n[{stamp}] На аккаунт {acc.label} пришло сообщение от [{event.sender_id or "?"}]: '
                       f'"{f"{text} {media}".strip()}"', flush=True)
-                card = INBOX.setdefault(f"{acc.name}:{chat_id}", {"account": acc.name, "chat_id": chat_id, "unread": 0})
-                card.update(title=title, kind=kind, last_text=text or media or "Сообщение",
-                            last_sender=display_name(sender), russian=contains_russian(text),
-                            date=m.date.timestamp(), message_id=m.id)
+                card = INBOX.setdefault(key, {"account": acc.name, "chat_id": chat_id, "unread": 0})
+                card.update(title=display_name(chat) or "Неизвестный чат", kind="user")
                 card["unread"] += 1
+            if card is not None:
+                update_inbox_preview(card, m, "" if m.out else display_name(sender))
                 payload["card"] = dict(card)
             payload["message"] = ser_message(m)
             publish(payload)
@@ -1027,8 +1028,13 @@ def register_handler(acc):
     async def on_edit(event):
         try:
             if event.is_private:
-                publish({"type": "edit", "account": acc.name, "chat_id": event.chat_id,
-                         "message": ser_message(event.message)})
+                message = event.message
+                payload = {"type": "edit", "account": acc.name, "chat_id": event.chat_id, "message": ser_message(message)}
+                card = INBOX.get(f"{acc.name}:{event.chat_id}")
+                if card and card.get("message_id") == message.id:
+                    update_inbox_preview(card, message, card["last_sender"])
+                    payload["card"] = dict(card)
+                publish(payload)
         except Exception as exc:
             print(f"[{acc.label}] [EDIT ERROR] {type(exc).__name__}: {exc}", flush=True)
 
@@ -1151,6 +1157,24 @@ async def resolve(acc, chat_id):
         return await acc.client.get_input_entity(chat_id)
 
 
+MEDIA_CACHE_LIMIT = 32 * 1024 * 1024
+MEDIA_CACHE_ENTRY = 2 * 1024 * 1024
+MEDIA_DOWNLOADS = asyncio.Semaphore(3)
+
+
+def store_media_cache(key, value):
+    data = value[1]
+    CACHE.pop(key, None)
+    if data is not None and len(data) > MEDIA_CACHE_ENTRY:
+        return value
+    size = len(data or b"") + sum(len(item[1] or b"") for item in CACHE.values())
+    while CACHE and (len(CACHE) >= 300 or size > MEDIA_CACHE_LIMIT):
+        expired = CACHE.pop(next(iter(CACHE)))
+        size -= len(expired[1] or b"")
+    CACHE[key] = value
+    return value
+
+
 async def cached_image(key, loader):
     hit = CACHE.get(key)
     if not hit or time.time() - hit[0] > 600:
@@ -1159,9 +1183,7 @@ async def cached_image(key, loader):
         except Exception as exc:
             print(f"[IMAGE] {key}: {type(exc).__name__}: {exc}", flush=True)
             data = None
-        if len(CACHE) > 300:
-            CACHE.clear()
-        hit = CACHE[key] = (time.time(), data)
+        hit = store_media_cache(key, (time.time(), data))
     if not hit[1]:
         raise web.HTTPNotFound()
     return web.Response(body=hit[1], content_type="image/jpeg", headers={"Cache-Control": "private, max-age=300"})
@@ -1295,9 +1317,15 @@ async def api_chat_media(request):
     """Inline legacy preview or explicit attachment download from Telegram."""
     acc, cid = get_acc(request), int(request.match_info["chat_id"])
     mid = int(request.match_info["msg_id"])
-    if request.query.get("download") == "1":
-        # Download to a temporary file and stream in chunks; large videos must
-        # never be fully buffered in memory. Session authentication is required.
+    download = request.query.get("download") == "1"
+    key = ("media", acc.name, cid, mid)
+    hit = CACHE.get(key) if not download else None
+    if hit and time.time() - hit[0] <= 3600:
+        return web.Response(body=hit[1], content_type=hit[2],
+                            headers={"Cache-Control": "private, max-age=3600"})
+
+    # Keep whole attachments on disk, including inline previews above the cache limit.
+    async with MEDIA_DOWNLOADS:
         msg = await acc.client.get_messages(await resolve(acc, cid), ids=mid)
         meta = media_file_info(msg) if msg else None
         if not meta:
@@ -1309,43 +1337,30 @@ async def api_chat_media(request):
             path = Path(saved) if saved else target
             if not path.is_file() or not path.resolve().is_relative_to(Path(directory).resolve()):
                 raise web.HTTPNotFound(text="Не удалось скачать вложение из Telegram")
-            header = "attachment; filename*=UTF-8''" + quote(meta["file_name"], safe="")
-            resp = web.StreamResponse(headers={
-                "Content-Type": "application/octet-stream",
-                "Content-Disposition": header,
-                "Cache-Control": "private, no-store",
-                "X-Content-Type-Options": "nosniff",
-            })
-            resp.content_length = path.stat().st_size
+            size = path.stat().st_size
+            kind = media_kind(msg)
+            ctype = media_mime(msg) or MEDIA_MIME_FALLBACK.get(kind, "application/octet-stream")
+            inline_types = {"image/jpeg", "image/png", "image/webp", "image/gif", "video/mp4", "video/webm",
+                            "audio/ogg", "audio/mpeg", "audio/wav"}
+            if ctype not in inline_types:
+                ctype = "application/octet-stream"
+            headers = {"Content-Type": "application/octet-stream" if download else ctype,
+                       "Cache-Control": "private, no-store" if download else "private, max-age=3600",
+                       "X-Content-Type-Options": "nosniff"}
+            if download:
+                headers["Content-Disposition"] = "attachment; filename*=UTF-8''" + quote(meta["file_name"], safe="")
+            elif size <= MEDIA_CACHE_ENTRY:
+                data = path.read_bytes()
+                store_media_cache(key, (time.time(), data, ctype))
+                return web.Response(body=data, headers=headers)
+            resp = web.StreamResponse(headers=headers)
+            resp.content_length = size
             await resp.prepare(request)
-            try:
-                with path.open("rb") as file:
-                    while chunk := file.read(256 * 1024):
-                        await resp.write(chunk)
-                await resp.write_eof()
-            except (ConnectionError, asyncio.CancelledError):
-                # Browser closed the download; the temporary file is cleaned up.
-                raise
+            with path.open("rb") as file:
+                while chunk := file.read(256 * 1024):
+                    await resp.write(chunk)
+            await resp.write_eof()
             return resp
-    key = ("media", acc.name, cid, mid)
-    hit = CACHE.get(key)
-    if not hit or time.time() - hit[0] > 3600:
-        data, ctype = None, ""
-        try:
-            entity = await resolve(acc, cid)
-            msg = await acc.client.get_messages(entity, ids=mid)
-            kind = media_kind(msg) if msg else ""
-            if kind:
-                data = await acc.client.download_media(msg, file=bytes)
-                ctype = media_mime(msg) or MEDIA_MIME_FALLBACK.get(kind, "application/octet-stream")
-        except Exception as exc:
-            print(f"[MEDIA] {key}: {type(exc).__name__}: {exc}", flush=True)
-        if len(CACHE) > 300:
-            CACHE.clear()
-        hit = CACHE[key] = (time.time(), data, ctype)
-    if not hit[1]:
-        raise web.HTTPNotFound()
-    return web.Response(body=hit[1], content_type=hit[2], headers={"Cache-Control": "private, max-age=3600"})
 
 
 ERR_TEXT = {"UsernameOccupiedError": "username уже занят", "UsernameInvalidError": "недопустимый username",
@@ -2386,17 +2401,17 @@ async def api_send(request):
         pass
     key = f"{acc.name}:{cid}"
     card = INBOX.get(key)
-    if card:
-        card["unread"] = 0
-    else:   # переписка начата из панели — добавляем её в список слева (только личные, группы туда не попадают)
+    if card is None:
         try:
             ent = await acc.client.get_entity(entity)
-            if isinstance(ent, types.User) and not ent.bot:   # чаты с ботами во «Входящие» не добавляем
-                INBOX[key] = {"account": acc.name, "chat_id": cid, "unread": 0, "title": display_name(ent) or str(cid),
-                              "kind": "user", "last_text": text or "Фото",
-                              "last_sender": "", "date": sent.date.timestamp() if sent.date else time.time()}
+            if isinstance(ent, types.User) and (not ent.bot or cid == 777000):
+                card = INBOX.setdefault(key, {"account": acc.name, "chat_id": cid, "unread": 0,
+                                              "title": display_name(ent) or str(cid), "kind": "user"})
         except Exception as exc:
             print(f"[SEND] карточка чата {key}: {type(exc).__name__}: {exc}", flush=True)
+    if card is not None and update_inbox_preview(card, sent):
+        card["unread"] = 0
+        publish({"type": "read"})
     return web.json_response({"message": ser_message(sent)})
 
 
@@ -2468,7 +2483,22 @@ async def api_resolve(request):
 
 
 def contains_russian(text):
-    return re.search(r"[А-Яа-яЁё]", text) is not None
+    text = re.sub(r"(?:https?://|tg://|www\.|t\.me/)[^\s]+|@[\w]+", "", text, flags=re.I)
+    words = re.findall(r"[^\W\d_]+", text)
+    has_latin = any(re.search(r"[A-Za-z]", word) for word in words)
+    lookalikes = set("АВЕКМНОРСТУХ")
+    return any(re.fullmatch(r"[А-Яа-яЁё]{2,}", word)
+               and (not has_latin or not set(word) <= lookalikes) for word in words)
+
+
+def update_inbox_preview(card, message, sender=""):
+    if (card.get("message_id") or 0) > (message.id or 0):
+        return False
+    text = message.message or ""
+    card.update(last_text=text or media_type(message) or "Сообщение", last_sender=sender,
+                russian=contains_russian(text), date=message.date.timestamp() if message.date else time.time(),
+                message_id=message.id)
+    return True
 
 
 def visible_inbox_card(card):
@@ -2525,14 +2555,12 @@ async def load_recent_dialogs(acc, want, generation):
             continue
         cid = utils.get_peer_id(ent)
         msg = d.message
-        text = ((msg.message if msg else "") or (media_type(msg) if msg else "")) or "Нет сообщений"
         card = INBOX.setdefault(f"{acc.name}:{cid}", {"account": acc.name, "chat_id": cid, "unread": 0})
-        card.update(title=display_name(ent) or str(cid), kind="user", last_text=text,
-                    russian=contains_russian((msg.message or "") if msg else ""),
-                    last_sender="" if not msg or msg.out else (display_name(ent) or ""),
-                    date=msg.date.timestamp() if msg and msg.date else time.time(), message_id=msg.id if msg else None)
-        if msg and not msg.out:
-            card["unread"] = d.unread_count or card["unread"]
+        card.update(title=display_name(ent) or str(cid), kind="user")
+        if msg and update_inbox_preview(card, msg, "" if msg.out else display_name(ent) or ""):
+            card["unread"] = d.unread_count
+        elif not msg and "date" not in card:
+            card.update(last_text="Нет сообщений", last_sender="", russian=False, date=time.time(), message_id=None)
         added += 1
     return added
 
@@ -3226,6 +3254,8 @@ async def main():
     PANEL_PASSWORD = load_password()
     PASSWORD_FILE.chmod(0o600)
     app = web.Application(middlewares=[auth_mw, error_mw], client_max_size=15 * 1024 * 1024)
+    updater = panel_update.PanelUpdate(BASE_DIR, stop)
+    updater.register(app)
     app[dashboard.ORDER_SERVICES] = {}
     history_ready = asyncio.Event()
     overview = dashboard.Dashboard(BASE_DIR, lambda: ACCOUNTS, lambda: cs3bet.STATE if preferences.values["cs3bet_enabled"] else {},
@@ -3409,6 +3439,7 @@ async def main():
     runner = web.AppRunner(app, shutdown_timeout=3)
     await runner.setup()
     await web.TCPSite(runner, HOST, PORT).start()
+    panel_update.signal_ready(BASE_DIR)
     print(f"\n[2] Веб-панель слушает {HOST}:{PORT}", flush=True)
     print("    Открывай её по адресу и порту, назначенным в разделе Network/Allocations Pterodactyl.", flush=True)
     print(f"    Логин: {PANEL_USER}. Пароль хранится в {PASSWORD_FILE.name}", flush=True)
@@ -3447,6 +3478,7 @@ async def main():
             ACCOUNT_ACTIVITY.flush()
             ACCOUNT_ACTIVITY.db.close()
         print("[STOP] Панель остановлена.", flush=True)
+    updater.restart()
 
 
 if __name__ == "__main__":
@@ -3456,3 +3488,4 @@ if __name__ == "__main__":
         print("\n[STOP] Программа остановлена.", flush=True)
     except Exception as exc:
         print(f"\n[КРИТИЧЕСКАЯ ОШИБКА] {type(exc).__name__}: {exc}", flush=True)
+        raise SystemExit(1)
