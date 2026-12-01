@@ -1,8 +1,10 @@
+import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import panel_update
 
@@ -26,6 +28,33 @@ class PanelUpdateTests(unittest.TestCase):
     def execute(self, root, work):
         return subprocess.run([sys.executable, str(work / "apply.py"), str(root), str(work)], cwd=root,
                               capture_output=True, timeout=10, check=True)
+
+    def test_staged_import_uses_installed_dependency_paths_without_secrets_or_old_code(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, _, stage, _ = self.make_fixture(directory)
+            external_packages = root / ".local"
+            external_packages.mkdir()
+            (external_packages / "fixture_dependency.py").write_text("value = 1")
+            (root / "previous_only.py").write_text("raise RuntimeError('old code imported')")
+            (stage / "requirements.txt").touch()
+            (stage / "panel_update.py").touch()
+            index = stage / "web/assets/classic/index.html"
+            asset = index.parent / "assets/example.js"
+            asset.parent.mkdir(parents=True)
+            index.write_text('<script src="/assets/classic/assets/example.js"></script>')
+            asset.touch()
+            main = stage / "main.py"
+            main.write_text("import os, importlib.util, fixture_dependency\n"
+                            "assert fixture_dependency.value == 1\n"
+                            "assert importlib.util.find_spec('previous_only') is None\n"
+                            "assert 'GITHUB_UPDATE_TOKEN' not in os.environ\n"
+                            "# panel_update.signal_ready(\n")
+            with (patch.object(sys, "path", [str(root), str(external_packages), *sys.path]),
+                  patch.dict(os.environ, {"GITHUB_UPDATE_TOKEN": "fixture"})):
+                panel_update.validate_stage(stage, root)
+            main.write_text("import veltrix_fixture_missing_dependency\n# panel_update.signal_ready(\n")
+            with self.assertRaisesRegex(ValueError, "veltrix_fixture_missing_dependency"):
+                panel_update.validate_stage(stage, root)
 
     def test_zip_confirms_new_version_and_leaves_runtime_files_intact(self):
         with tempfile.TemporaryDirectory() as directory:

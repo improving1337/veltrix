@@ -136,7 +136,18 @@ def extract_archive(archive, stage, *, prefix):
                 shutil.copyfileobj(incoming, output)
 
 
-def validate_stage(stage):
+def validation_environment(stage, installed_root):
+    env = {key: os.environ[key] for key in ("PATH", "SYSTEMROOT", "LANG") if key in os.environ}
+    # Reuse the running interpreter's dependency search paths. In Pterodactyl
+    # these can come from PYTHONPATH or a user site under the panel directory.
+    roots = {stage.resolve(), installed_root.resolve(), Path.cwd().resolve()}
+    paths = dict.fromkeys(str(path) for entry in sys.path if entry
+                          and (path := Path(entry).resolve()) not in roots and path.exists())
+    env["PYTHONPATH"] = os.pathsep.join(paths)
+    return env
+
+
+def validate_stage(stage, installed_root=None):
     index = stage / "web/assets/classic/index.html"
     if not all((stage / file).is_file() for file in ("main.py", "panel_update.py", "requirements.txt")) or not index.is_file():
         raise ValueError("В main нет совместимой сборки Veltrix для обновления")
@@ -151,9 +162,17 @@ def validate_stage(stage):
     with tempfile.TemporaryFile() as output:
         run = subprocess.run([sys.executable, "-B", "-c", "import main"], cwd=stage, stdout=output,
                              stderr=output, timeout=30, check=False,
-                             env={key: os.environ[key] for key in ("PATH", "SYSTEMROOT", "LANG") if key in os.environ})
-    if run.returncode:
-        raise ValueError("Код не загрузился в текущем окружении. Проверьте зависимости.")
+                             env=validation_environment(stage, installed_root or Path(__file__).parent))
+        if run.returncode:
+            output.seek(max(0, output.tell() - 8192))
+            diagnostic = output.read().decode("utf-8", errors="replace")
+            missing = re.search(r"ModuleNotFoundError: No module named '([a-zA-Z0-9_.]+)'", diagnostic)
+            if missing:
+                raise ValueError(f"В Python-окружении панели отсутствует модуль {missing[1]}.")
+            incompatible = re.search(r"ImportError: cannot import name '([a-zA-Z0-9_.]+)' from '([a-zA-Z0-9_.]+)'", diagnostic)
+            if incompatible:
+                raise ValueError(f"Установленный модуль {incompatible[2]} не содержит {incompatible[1]}. Проверьте его версию.")
+            raise ValueError("Код не загрузился в текущем окружении. Проверьте зависимости.")
 
 
 def prepare(root, work, repo, target, token):
@@ -177,7 +196,7 @@ def prepare(root, work, repo, target, token):
     else:
         archive.write_bytes(github(f"repos/{repo}/zipball/{target}", token))
     extract_archive(archive, stage, prefix=not git_install)
-    validate_stage(stage)
+    validate_stage(stage, root)
     save_json(work / "plan.json", {"git": git_install, "old": previous, "target": target, "repository": repo})
     shutil.copyfile(__file__, work / "apply.py")
 
