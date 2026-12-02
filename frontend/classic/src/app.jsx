@@ -12,8 +12,9 @@ import {LocaleProvider} from '@dashral/ui/lib/locale'
 import {post,useAction,useData} from './api'
 import {Button} from '@dashral/ui/components/button'
 import {Dialog} from '@dashral/ui/components/dialog'
-import {ConfirmProvider,Loading,Problem} from './ui'
+import {ConfirmProvider,Empty,Loading,Problem} from './ui'
 import {labels,Shell} from './shell'
+import {AccessContext} from './access'
 import {Login} from './login'
 import {Overview} from './overview'
 
@@ -25,6 +26,7 @@ const Scenarios=lazy(()=>import('./scenarios').then(module=>({default:module.Sce
 const Deploy=lazy(()=>import('./deploy').then(module=>({default:module.Deploy})))
 const Settings=lazy(()=>import('./settings').then(module=>({default:module.Settings})))
 const Tools=lazy(()=>import('./vpn').then(module=>({default:module.Tools})))
+const UsersPage=lazy(()=>import('./users').then(module=>({default:module.UsersPage})))
 const Cs3bet=lazy(()=>import('./cs3bet').then(module=>({default:module.Cs3bet})))
 
 const translations={
@@ -42,12 +44,19 @@ function route() {
 }
 function App() {
   const [{page,parameters},setRoute]=useState(route)
-  const preferences=useData('/api/panel-settings')
-  const accounts=useData('/api/accounts',30000)
-  const inbox=useData('/api/inbox',45000)
+  const viewer=useData('/api/me',8000)
+  const who=viewer.data
+  const hasTab=id=>!!(who?.owner||who?.tabs?.includes(id))
+  const can=right=>!!(who?.owner||hasTab(right.split('.')[0])&&who?.permissions?.includes(right))
+  const needsAccounts=!!who&&(can('accounts.view')||who.permissions.some(right=>
+    can(right)&&(/^(cs3bet|messages|scenarios)\./.test(right)||['vpn.miniapp','vpn.transfer'].includes(right))))
+  const preferences=useData((can('settings.view')||can('settings.edit'))?'/api/panel-settings':null,15000)
+  const accounts=useData(needsAccounts?'/api/accounts':null,30000)
+  const inbox=useData(can('messages.view')?'/api/inbox':null,45000)
   const reloadInbox=inbox.reload
   const reloadPreferences=preferences.reload
-  const settings=preferences.data
+  const settings=preferences.data||who?.navigation
+  const hasStream=can('messages.view')
   useEffect(()=>{
     const listener=()=>setRoute(route())
     window.addEventListener('hashchange',listener)
@@ -55,6 +64,7 @@ function App() {
     return ()=>{window.removeEventListener('hashchange',listener);window.removeEventListener('popstate',listener)}
   },[])
   useEffect(()=>{
+    if(!hasStream)return
     const stream=new EventSource('/api/events')
     let timer
     stream.onmessage=event=>{
@@ -62,12 +72,12 @@ function App() {
       try{data=JSON.parse(event.data)}catch{return}
       if(!data||typeof data!=='object')return
       window.dispatchEvent(new CustomEvent('veltrix:event',{detail:data}))
-      if(data.type==='settings')reloadPreferences()
+      if(data.type==='settings'){reloadPreferences();viewer.reload()}
       if(data.card||data.type==='read'||data.type==='settings'){clearTimeout(timer);timer=setTimeout(reloadInbox,350)}
     }
     stream.onopen=reloadInbox
     return ()=>{clearTimeout(timer);stream.close()}
-  },[reloadInbox,reloadPreferences])
+  },[hasStream,reloadInbox,reloadPreferences,viewer.reload])
   function navigate(id,params={}) {
     if(!Object.hasOwn(labels,id))return
     const query=new URLSearchParams(Object.entries(params).filter(([,value])=>value!=null)).toString()
@@ -76,10 +86,19 @@ function App() {
     setRoute({page:id,parameters:params})
     window.scrollTo({top:0,behavior:'instant'})
   }
-  useEffect(()=>{document.title=labels[page]+' — Veltrix'},[page])
-  useEffect(()=>{
-    if(page==='cs3bet'&&settings?.cs3bet_enabled===false)navigate('overview')
-  },[page,settings?.cs3bet_enabled])
+  const available=Object.keys(labels).filter(id=>hasTab(id)&&
+    !(id==='users'&&!who?.owner)&&!(id==='cs3bet'&&settings?.cs3bet_enabled!==true)&&
+    (['users','settings','overview','cs3bet'].includes(id)||!settings?.hidden_tabs?.includes(id)))
+  const current=available.includes(page)?page:available[0]
+  useEffect(()=>{document.title=current?labels[current]+' — Veltrix':'Veltrix'},[current])
+  const readable={
+    overview:can('overview.view'),accounts:can('accounts.view')||can('accounts.sessions')||can('accounts.security'),
+    upload:['phone','import','settings'].some(right=>can('upload.'+right)),messages:can('messages.view'),
+    automatic:can('automatic.view')||can('automatic.add'),cs3bet:['view','bet','bulk','promo','miniapp','rewards'].some(right=>can('cs3bet.'+right)),scenarios:can('scenarios.view'),
+    vpn:['issue','history','settings','miniapp','transfer'].some(right=>can('vpn.'+right)),
+    orders:who?.owner||who?.permissions.some(right=>right.startsWith('orders.')&&can(right)),
+    settings:can('settings.view')||can('settings.edit')||can('settings.gmail'),users:who?.owner,
+  }
   const items=accounts.data?.items||[]
   const screens={
     overview:<Overview navigate={navigate}/>,
@@ -91,9 +110,16 @@ function App() {
     cs3bet:settings?.cs3bet_enabled===true?<Cs3bet accounts={items}/>:<Overview navigate={navigate}/>,
     scenarios:<Scenarios key={JSON.stringify(parameters)} parameters={parameters}/>,
     vpn:<Tools accounts={items} reloadAccounts={accounts.reload}/>,
-    settings:<Settings settings={settings} reload={preferences.reload}/>,
+    settings:<Settings settings={preferences.data} reload={preferences.reload}/>,
+    users:<UsersPage/>,
   }
-  return <Shell page={page} navigate={navigate} unread={inbox.data?.unread||0} settings={settings}><Suspense fallback={<Loading/>}>{screens[page]}</Suspense><AccountNotices query={accounts}/></Shell>
+  if(!who)return viewer.error?<Problem message={viewer.error}/>:<Loading/>
+  return <AccessContext.Provider value={who}>
+    <Shell page={current} navigate={navigate} unread={inbox.data?.unread||0} available={available} username={who.username}>
+      <Suspense fallback={<Loading/>}>{current&&readable[current]?screens[current]:<Empty>В этом разделе нет доступных действий.</Empty>}</Suspense>
+      {can('accounts.edit')&&<AccountNotices query={accounts}/>}
+    </Shell>
+  </AccessContext.Provider>
 }
 
 function AccountNotices({query}) {

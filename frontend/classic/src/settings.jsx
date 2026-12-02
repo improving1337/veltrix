@@ -1,3 +1,4 @@
+import {useCan,useViewer} from './access'
 import {useState} from 'react'
 import {Save} from 'lucide-react'
 import {Button} from '@dashral/ui/components/button'
@@ -9,11 +10,12 @@ import {PageHeader} from './page-header'
 import {labels} from './shell'
 
 export function Settings({settings,reload}) {
+  const can=useCan(),viewer=useViewer()
   return <>
     <PageHeader title="Настройки" description="Навигация, параметры Автопилота и отправка почты."/>
-    {settings?<PanelSettings data={settings} reload={reload}/>:<Loading/>}
-    <UpdateSettings/>
-    <GmailSettings/>
+    {(can('settings.view')||can('settings.edit'))&&(settings?<PanelSettings data={settings} reload={reload} editable={can('settings.edit')}/>:<Loading/>)}
+    {viewer.owner&&<UpdateSettings/>}
+    {can('settings.gmail')&&<GmailSettings/>}
   </>
 }
 
@@ -56,7 +58,7 @@ function UpdateSettings() {
   </Card>
 }
 
-function PanelSettings({data,reload}) {
+function PanelSettings({data,reload,editable}) {
   const [form,setForm]=useState({...data,periods:(data.history_periods_days||[1,7,14]).join('; ')})
   const [saved,setSaved]=useState(false)
   const action=useAction()
@@ -72,8 +74,9 @@ function PanelSettings({data,reload}) {
         await reload();setSaved(true)
       })
     }}>
+      <fieldset disabled={!editable} className="grid gap-4">
       <div><p className="mb-2 text-sm font-medium">Видимые вкладки</p>
-        <div className="grid gap-2 sm:grid-cols-2 xl:grid-cols-4">{Object.entries(labels).filter(([key])=>!['overview','settings','cs3bet'].includes(key)).map(([key,label])=>
+        <div className="grid gap-2 sm:grid-cols-2 xl:grid-cols-4">{Object.entries(labels).filter(([key])=>!['overview','settings','users','cs3bet'].includes(key)).map(([key,label])=>
           <Check key={key} checked={!form.hidden_tabs.includes(key)} onChange={checked=>set('hidden_tabs',checked?form.hidden_tabs.filter(item=>item!==key):[...form.hidden_tabs,key])}>{label}</Check>)}
           <Check checked={form.cs3bet_enabled} onChange={value=>set('cs3bet_enabled',value)}>Включить CS3BET</Check>
         </div>
@@ -87,7 +90,8 @@ function PanelSettings({data,reload}) {
       <Check checked={form.autopilot_for_new_accounts} onChange={value=>set('autopilot_for_new_accounts',value)}>Назначать «Автопилот» новым аккаунтам</Check>
       <Problem message={action.error}/>
       {saved&&<p className="text-sm text-success-text" role="status">Настройки сохранены.</p>}
-      <div><Button type="submit" disabled={action.busy}><Save/>Сохранить</Button></div>
+      {editable&&<div><Button type="submit" disabled={action.busy}><Save/>Сохранить</Button></div>}
+      </fieldset>
     </form>
   </Card>
 }

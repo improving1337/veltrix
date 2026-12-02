@@ -1,6 +1,6 @@
 // The layout and navigation styles are adapted from apps/demo's Classic template.
 import {useEffect,useState} from 'react'
-import {Bell, Bot, ChevronRight, Code2, Download, LayoutDashboard, LogOut, Menu, MessageSquare, Moon, PanelLeftClose, PanelLeftOpen, Search, Settings2, Shield, Sun, UserRound, Wrench, ChartNoAxesCombined, X} from 'lucide-react'
+import {Bell, Bot, ChevronRight, Code2, Download, LayoutDashboard, LogOut, Menu, MessageSquare, Moon, PanelLeftClose, PanelLeftOpen, Search, Settings2, Shield, Sun, UserRound, Users, Wrench, ChartNoAxesCombined, X} from 'lucide-react'
 import {Avatar} from '@dashral/ui/components/avatar'
 import {Badge} from '@dashral/ui/components/badge'
 import {Button} from '@dashral/ui/components/button'
@@ -26,7 +26,7 @@ export const sections = [
     ['scenarios','Сценарии',Code2],
     ['vpn','VPN и Mini App',Shield],
   ]],
-  ['Администрирование', [['settings','Настройки',Settings2]]],
+  ['Администрирование', [['settings','Настройки',Settings2],['users','Пользователи',Users]]],
 ]
 export const labels = Object.fromEntries(sections.flatMap(([,items])=>items.map(([id,label])=>[id,label])))
 
@@ -38,7 +38,7 @@ function Sidebar({page, go, unread, hiddenTabs, collapsed, toggle, mobile, close
   const [navRef, highlight] = useIndicator('[data-nav-current]')
   return <div className="flex h-full flex-col">
     <div className="flex h-16 shrink-0 items-center gap-2.5 pe-3 ps-5 collapsed:justify-center collapsed:px-0">
-      <button onClick={() => go('overview')} className="flex min-w-0 cursor-pointer items-center gap-2.5 rounded-md outline-none focus-visible:ring-2 focus-visible:ring-ring/50 collapsed:hidden">
+      <button onClick={() => go(hiddenTabs.includes('overview')?page:'overview')} className="flex min-w-0 cursor-pointer items-center gap-2.5 rounded-md outline-none focus-visible:ring-2 focus-visible:ring-ring/50 collapsed:hidden">
         <Logo/><span className="text-lg font-semibold tracking-tight">Veltrix</span>
       </button>
       {mobile ? <Button className="ms-auto" size="icon-sm" variant="ghost" onClick={close} aria-label="Закрыть меню"><X/></Button> :
@@ -64,14 +64,14 @@ function Sidebar({page, go, unread, hiddenTabs, collapsed, toggle, mobile, close
       })}
     </ScrollShadow>
     <div className="border-t border-divider p-3 collapsed:px-2">
-      <Button onClick={()=>go('scenarios',{wiki:true})} variant="ghost" className="w-full justify-start collapsed:justify-center" aria-label="Вики сценариев">
+      {!hiddenTabs.includes('scenarios')&&<Button onClick={()=>go('scenarios',{wiki:true})} variant="ghost" className="w-full justify-start collapsed:justify-center" aria-label="Вики сценариев">
         <Code2/><span className="collapsed:sr-only">Вики</span>
-      </Button>
+      </Button>}
     </div>
   </div>
 }
 
-export function Shell({page,navigate,unread,settings,children}) {
+export function Shell({page,navigate,unread,available,username,children}) {
   const [collapsed,setCollapsed] = useState(()=>localStorage.getItem('veltrix.sidebar')==='collapsed')
   const [dark,setDark] = useState(()=>localStorage.getItem('veltrix.color')!=='light')
   const [mobile,setMobile] = useState(false)
@@ -79,11 +79,10 @@ export function Shell({page,navigate,unread,settings,children}) {
   const [query,setQuery] = useState('')
   const [error,setError] = useState('')
   const confirm=useConfirm()
-  const hiddenTabs=(settings?.hidden_tabs||[]).filter(id=>!['overview','settings','cs3bet'].includes(id))
-  if(settings?.cs3bet_enabled!==true)hiddenTabs.push('cs3bet')
+  const hiddenTabs=Object.keys(labels).filter(id=>!available.includes(id))
   const matches=Object.entries(labels).filter(([id,label])=>!hiddenTabs.includes(id)&&label.toLowerCase().includes(query.trim().toLowerCase()))
   function go(id, parameters) {
-    setMobile(false);setSearch(false);setQuery('');navigate(id,parameters)
+    setMobile(false);setSearch(false);setQuery('');if(available.includes(id))navigate(id,parameters)
   }
   useEffect(()=> {
     document.documentElement.dataset.sidebar=collapsed?'collapsed':'open'
@@ -124,8 +123,8 @@ export function Shell({page,navigate,unread,settings,children}) {
         </div>
         <div className="ms-auto flex items-center gap-1">
           <Button variant="ghost" size="icon-sm" onClick={()=>setDark(value=>!value)} aria-label={dark?'Светлая тема':'Тёмная тема'}>{dark?<Sun/>:<Moon/>}</Button>
-          <Button variant="ghost" size="icon-sm" onClick={()=>go('messages')} aria-label="Входящие" className="relative"><Bell/>{unread>0&&<i className="absolute end-0 top-0 size-2 rounded-full bg-primary"/>}</Button>
-          <Button variant="ghost" onClick={logout} aria-label="Выйти" className="ms-2"><Avatar name="Veltrix Admin" size="sm"/><LogOut className="hidden sm:block"/></Button>
+          {available.includes('messages')&&<Button variant="ghost" size="icon-sm" onClick={()=>go('messages')} aria-label="Входящие" className="relative"><Bell/>{unread>0&&<i className="absolute end-0 top-0 size-2 rounded-full bg-primary"/>}</Button>}
+          <Button variant="ghost" onClick={logout} aria-label="Выйти" className="ms-2"><Avatar name={username} size="sm"/><LogOut className="hidden sm:block"/></Button>
         </div>
       </header>
       <main className="w-full flex-1 space-y-6 p-4 md:p-6">

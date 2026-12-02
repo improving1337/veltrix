@@ -22,6 +22,7 @@ from weakref import WeakValueDictionary
 import aiohttp
 from aiohttp import web
 
+import panel_users
 from giveaway import read_giveaway
 from telethon import functions, types
 from telethon.helpers import add_surrogate, del_surrogate
@@ -1382,7 +1383,7 @@ class Monitor:
         task.add_done_callback(lambda t, pid=post_id:
             self.analysis_tasks.pop(pid, None) if self.analysis_tasks.get(pid) is t else None)
 
-    async def giveaway_dependencies(self, reader, root_link, entry):
+    async def giveaway_dependencies(self, reader, root_link, entry, allowed_channel=None):
         """Resolve a prerequisite once and place it after its own dependencies."""
         from posts import parse_post_link
 
@@ -1402,6 +1403,9 @@ class Monitor:
                 return
             visiting.add(identity)
             channel, mid = identity
+            if allowed_channel is not None and not allowed_channel(channel):
+                raise ValueError('Доступ к связанному каналу отсутствует')
+
             try:
                 message = await reader.get_messages(channel, ids=mid)
             except (ValueError, ChannelPrivateError, UserNotParticipantError) as exc:
@@ -2145,6 +2149,11 @@ class Monitor:
         link = str(payload.get('link') or '').strip()
         text = str(payload.get('text') or '').strip()
         simulate = payload.get('button', 'none')
+        user = panel_users.access(request)
+        allowed_channel = None
+        if not user.all_channels and not user.owner:
+            from automatic_multi import channel_key
+            allowed_channel = lambda name: user.channel(channel_key(f'https://t.me/{name.lower()}'))
         count = payload.get('count')
         if launch and (not link or type(count) is not int or count < 1):
             return web.json_response({'error': 'Укажите ссылку на пост и число аккаунтов'}, status=400)
@@ -2156,6 +2165,8 @@ class Monitor:
             if link:
                 _, (name, mid) = parse_post_link(link)
                 channel = f'https://t.me/{name.lower()}'
+                if allowed_channel is not None and not allowed_channel(name):
+                    return web.json_response({'error': 'Доступ к этому каналу отсутствует'}, status=403)
                 link = f'{channel}/{mid}'
                 reader = self.client(random_reader=True)
                 message = await reader.get_messages(name, ids=mid)
@@ -2185,7 +2196,7 @@ class Monitor:
                 if deadline <= now:
                     raise ValueError('Срок исходного розыгрыша истёк')
                 linked = (await self.giveaway_dependencies(reader or self.client(random_reader=True),
-                                                          link or f'{channel}/0', entry) if entry['related'] else [])
+                                                          link or f'{channel}/0', entry, allowed_channel) if entry['related'] else [])
             except (ValueError, RuntimeError) as exc:
                 entry.update(status='skipped', note=str(exc))
             else:

@@ -4,6 +4,7 @@ from pathlib import Path
 
 from aiohttp import web
 
+from panel_users import access
 from template_library import atomic_json_save, json_load
 
 TABS = {'accounts', 'examples', 'upload', 'twofa', 'messages', 'orders', 'miniapp', 'cs3bet', 'automatic', 'vpn', 'scenarios'}
@@ -27,13 +28,22 @@ class PanelSettings:
     def get(self):
         return self.values.copy()
 
+    def visible(self, request):
+        if access(request).can_any("settings.view", "settings.edit"):
+            return self.get()
+        return {key: self.values[key] for key in ("autopilot_for_new_accounts", "deploy_phone_prefix")}
+
     async def read(self, request):
-        return web.json_response(self.get())
+        return web.json_response(self.visible(request))
 
     async def update(self, request):
         payload = await request.json()
         if not isinstance(payload, dict):
             return web.json_response({'error': 'Некорректные настройки'}, status=400)
+        if not access(request).can("settings.edit"):
+            permitted = {"autopilot_for_new_accounts", "deploy_phone_prefix"}
+            if not set(payload) <= permitted:
+                return web.json_response({'error': 'Недостаточно прав для изменения настроек панели'}, status=403)
         values = self.get()
         periods = payload.get('history_periods_days', values['history_periods_days'])
         if (not isinstance(periods, list) or not periods
@@ -71,4 +81,4 @@ class PanelSettings:
         self.values = values
         if self.on_change:
             await self.on_change(previous, values)
-        return web.json_response(self.get())
+        return web.json_response(self.visible(request))

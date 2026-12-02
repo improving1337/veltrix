@@ -1,3 +1,4 @@
+import {useCan} from './access'
 import {useEffect,useMemo,useRef,useState} from 'react'
 import {ArrowLeft, CirclePlay, ClipboardList, Clock3, Plus, Trash2} from 'lucide-react'
 import {Badge} from '@dashral/ui/components/badge'
@@ -21,30 +22,34 @@ const statusBadge=status=><Badge variant="soft" color={status==='done'||status==
 const orderKey=job=>job.service+':'+job.id
 const formDefaults={link:'',count:'1',delayFrom:'10',delayTo:'30',emoji:'❤️',reactionPercent:'100',reactionChance:'30',channels:'',postLinks:'',unique:false,freshness:'0',mode:'intervals',minutes:'120',boost:'70',finish:false,deadline:'',quiet:false,from:'',to:'',filters:[],join:'and'}
 
-function useOrders() {
+function useOrders(choices) {
+  const rights=choices.map(([key])=>key).join(",")
   const [state,setState]=useState({data:[],loading:true,error:''})
   const counter=useRef(0)
   async function reload() {
     const id=++counter.current
-    const results=await Promise.allSettled(serviceChoices.map(([key])=>api('/api/'+key+'/job')))
+    const results=await Promise.allSettled(choices.map(([key])=>api('/api/'+key+'/job')))
     if(id!==counter.current)return
-    const jobs=results.flatMap((result,index)=>result.status==='fulfilled'?(result.value?.jobs||[]).map(job=>({...job,service:serviceChoices[index][0]})):[])
-    setState({data:jobs.sort((a,b)=>(b.seq||0)-(a.seq||0)),loading:false,error:results.every(result=>result.status==='rejected')?'Не удалось загрузить заказы.':''})
+    const jobs=results.flatMap((result,index)=>result.status==='fulfilled'?(result.value?.jobs||[]).map(job=>({...job,service:choices[index][0]})):[])
+    setState({data:jobs.sort((a,b)=>(b.seq||0)-(a.seq||0)),loading:false,error:results.length>0&&results.every(result=>result.status==='rejected')?'Не удалось загрузить заказы.':''})
   }
   useEffect(()=>{
     reload()
     const interval=setInterval(()=>{if(!document.hidden)reload()},4000)
     return ()=>{++counter.current;clearInterval(interval)}
-  },[])
+  },[rights])
   return {...state,reload}
 }
 
 export function Orders({initialSelection}) {
-  const orders=useOrders()
+  const can=useCan()
+  const readable=serviceChoices.filter(([key])=>can('orders.'+key+'.view'))
+  const writable=serviceChoices.filter(([key])=>can('orders.'+key+'.create'))
+  const orders=useOrders(readable)
   const [form,setForm]=useState(false)
   const [selection,setSelection]=useState(initialSelection)
-  const detail=orders.data.find(order=>orderKey(order)===selection)
-  if(form)return <OrderForm cancel={()=>setForm(false)} started={(id,service)=>{setForm(false);setSelection(service+':'+id);orders.reload()}}/>
+  const detail=orders.data.find(order=>orderKey(order)===selection&&can('orders.'+order.service+'.view'))
+  if(form&&writable.length)return <OrderForm choices={writable} cancel={()=>setForm(false)} started={(id,service)=>{setForm(false);setSelection(service+':'+id);orders.reload()}}/>
   if(detail)return <JobDetails order={detail} back={()=>setSelection('')} reload={orders.reload}/>
   const columns=[
     {id:'id',header:'Заказ',accessorFn:order=>order.seq??order.id,cell:({row})=><Button size="sm" variant="ghost" className="font-semibold" onClick={()=>setSelection(orderKey(row.original))}>#{row.original.seq||row.original.id.slice(0,7)}</Button>},
@@ -60,7 +65,7 @@ export function Orders({initialSelection}) {
   ]
   return <>
     <PageHeader title="Услуги" description="Запланируйте заказ и отслеживайте выполнение по аккаунтам.">
-      <Button onClick={()=>setForm(true)}><Plus/>Новый заказ</Button>
+      {writable.length>0&&<Button onClick={()=>setForm(true)}><Plus/>Новый заказ</Button>}
     </PageHeader>
     <Problem message={orders.error}/>
     <Card title="Заказы" description={`В работе: ${orders.data.filter(job=>job.status==='running').length}`}>
@@ -70,6 +75,7 @@ export function Orders({initialSelection}) {
 }
 
 function JobDetails({order,back,reload}) {
+  const can=useCan()
   const action=useAction()
   const confirm=useConfirm()
   const total=order.items.length,done=confirmed(order),running=order.status==='running'
@@ -111,7 +117,7 @@ function JobDetails({order,back,reload}) {
     {order.link&&<p className="mb-3 break-all text-sm text-muted-foreground">{order.link}</p>}
     <Card title={`${done} из ${total} успешно`} action={statusBadge(order.status)}>
       <Progress value={100*done/(total||1)} aria-label="Прогресс"/>
-      {running&&<div className="mt-4"><FormActions><Button variant="outline" disabled={action.busy} onClick={()=>command('skip')}>Ускорить текущий шаг</Button><Button variant="outline" color="destructive" disabled={action.busy} onClick={()=>command('stop')}>Остановить</Button></FormActions></div>}
+      {running&&can('orders.'+order.service+'.manage')&&<div className="mt-4"><FormActions><Button variant="outline" disabled={action.busy} onClick={()=>command('skip')}>Ускорить текущий шаг</Button><Button variant="outline" color="destructive" disabled={action.busy} onClick={()=>command('stop')}>Остановить</Button></FormActions></div>}
     </Card>
     <Problem message={action.error}/>
     {timeline.length>0&&<Card title="Выполнение по часам" description={span>168?
@@ -127,8 +133,9 @@ function timeValue(value) {
   const digits=value.replace(/\D/g,'').slice(0,4)
   return digits.length>2?digits.slice(0,2)+':'+digits.slice(2):digits
 }
-function OrderForm({cancel,started}) {
-  const [service,setService]=useState('views')
+function OrderForm({cancel,started,choices}) {
+  const [selectedService,setService]=useState('views')
+  const service=choices.some(([key])=>key===selectedService)?selectedService:choices[0][0]
   const [form,setForm]=useState(formDefaults)
   const [plans,setPlans]=useState(null)
   const [poll,setPoll]=useState(null)
@@ -204,7 +211,7 @@ function OrderForm({cancel,started}) {
     <Card title="Параметры заказа">
       <form className="grid gap-4" onSubmit={preview}>
         <div className="grid gap-3 md:grid-cols-2">
-          <Picker label="Услуга" items={serviceChoices} value={service} onValueChange={next=>{discard();setPoll(null);setVotes({});setService(next)}}/>
+          <Picker label="Услуга" items={choices} value={service} onValueChange={next=>{discard();setPoll(null);setVotes({});setService(next)}}/>
           {!subentry&&valueInput('link','Ссылка Telegram',{placeholder:'https://t.me/channel/123',required:true})}
         </div>
         {subentry&&<div className="grid gap-3 md:grid-cols-2">

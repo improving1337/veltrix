@@ -13,6 +13,7 @@ from telethon import TelegramClient, functions, errors
 from account_language import SessionLanguages, session_language
 from account_security import private_json, read_json
 from account_deploy import publish_session
+from panel_users import access
 
 
 def fingerprint(client):
@@ -72,7 +73,7 @@ class SessionAdmin:
             saved = self.security.passwords.get(identity, {})
             rows.append({'name': account.name, 'phone': getattr(me, 'phone', '') or record.get('phone', ''),
                          'owned': self.owned(account), 'working': working, 'language': session_language(account),
-                         'password': saved.get('password'), 'session_date': record.get('session_date'),
+                         'password': saved.get('password') if access(request).owner else None, 'session_date': record.get('session_date'),
                          'received_at': record['received_at'],
                          'status': record.get('status', ''), 'needs_password': account.name in self.pending})
         self.save()

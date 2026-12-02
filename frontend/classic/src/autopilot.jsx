@@ -1,4 +1,5 @@
 // Monitoring follows the Classic template's KPI row and log panels.
+import {useCan,useViewer} from './access'
 import {useEffect,useRef,useState} from 'react'
 import {Activity, Bot, CirclePlay, CircleStop, Plus, Settings2, Users} from 'lucide-react'
 import {Badge} from '@dashral/ui/components/badge'
@@ -28,7 +29,8 @@ const name=channel=>channel.replace(/^https?:\/\/(?:t\.me|telegram\.me)\//,'@')
 const activeBadge=active=><Badge color={active?'success':'neutral'} variant="soft">{active?'Работает':'Остановлен'}</Badge>
 
 export function Autopilot() {
-  const monitor=useData('/api/automatic',12000)
+  const can=useCan(),viewer=useViewer()
+  const monitor=useData(can('automatic.view')?'/api/automatic':null,12000)
   const [selected,setSelected]=useState('all')
   const [postDetail,setPostDetail]=useState(null)
   const [settings,setSettings]=useState(false)
@@ -63,21 +65,28 @@ export function Autopilot() {
       return <span className="tabular-nums">{num(result.done)} / {num(result.target)}</span>
     }})),
   ]
+  function removeChannel(){
+    action.run(async()=>{
+      if(!await confirm({title:'Удалить канал из Автопилота?',text:name(channel.channel),danger:true,label:'Удалить'}))return
+      await del(channelPath);setSelected('all');setSettings(false);await monitor.reload()
+    })
+  }
   return <>
     <PageHeader title="Автопилот" description="Состояние мониторинга, выполнение плана и журнал публикаций.">
-      {channels.length>0&&<Button variant="outline" onClick={()=>setTesting(true)}>Тест поста</Button>}
-      {channel&&<Button variant="outline" onClick={()=>setSettings(true)}><Settings2/>Настройки</Button>}
-      {channel ? <Button variant="outline" disabled={action.busy} onClick={()=>command(channel.active?'stop':'start')}>{channel.active?<CircleStop/>:<CirclePlay/>}{channel.active?'Остановить':'Запустить'}</Button> :
-        channels.length>0&&<><Button variant="outline" disabled={action.busy} onClick={()=>command('start')}><CirclePlay/>Запустить все</Button>
-          <Button variant="outline" disabled={action.busy} onClick={()=>command('stop')}><CircleStop/>Остановить все</Button></>}
+      {can('automatic.test')&&channels.length>0&&<Button variant="outline" onClick={()=>setTesting(true)}>Тест поста</Button>}
+      {can('automatic.settings')&&channel&&<Button variant="outline" onClick={()=>setSettings(true)}><Settings2/>Настройки</Button>}
+      {can('automatic.remove')&&!can('automatic.settings')&&channel&&<Button variant="outline" color="destructive" onClick={removeChannel}>Удалить канал</Button>}
+      {can('automatic.control')&&(channel ? <Button variant="outline" disabled={action.busy} onClick={()=>command(channel.active?'stop':'start')}>{channel.active?<CircleStop/>:<CirclePlay/>}{channel.active?'Остановить':'Запустить'}</Button> :
+        (viewer.owner||viewer.all_channels)&&channels.length>0&&<><Button variant="outline" disabled={action.busy} onClick={()=>command('start')}><CirclePlay/>Запустить все</Button>
+          <Button variant="outline" disabled={action.busy} onClick={()=>command('stop')}><CircleStop/>Остановить все</Button></>)}
     </PageHeader>
     <FormActions>
       <Button size="sm" variant={selected==='all'?'solid':'outline'} onClick={()=>setSelected('all')}>Все каналы</Button>
       {channels.map(item=><Button key={item.id} size="sm" variant={selected===item.id?'solid':'outline'} onClick={()=>setSelected(item.id)}>{name(item.channel)}</Button>)}
-      <Button size="sm" variant="outline" onClick={()=>setAdded(true)}><Plus/>Новый канал</Button>
+      {can('automatic.add')&&<Button size="sm" variant="outline" onClick={()=>setAdded(true)}><Plus/>Новый канал</Button>}
     </FormActions>
     <Problem message={monitor.error||action.error||channel?.error}/>
-    {!monitor.data&&!monitor.error?<Loading/>:<>
+    {can('automatic.view')&&(!monitor.data&&!monitor.error?<Loading/>:<>
       <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
         <MetricCard label={channel?'Мониторинг':'Активные каналы'} value={channel?Number(channel.active):monitor.data?.active_channels??null}
           formatValue={channel?()=>channel.active?'Работает':'Остановлен':undefined} icon={<Bot/>}/>
@@ -91,13 +100,13 @@ export function Autopilot() {
           {channel.subscribers_only&&<Badge variant="soft" color="info">Только подписчики{channel.subscriber_count!=null?' · '+channel.subscriber_count:''}</Badge>}
           <span className="text-sm text-muted-foreground">Последняя проверка {moscow(channel.last_checked)}</span>
         </div>
-        <ChannelSchedule key={channel.id} channel={channel} path={channelPath} refresh={monitor.reload}/>
+        {can('automatic.settings')&&<ChannelSchedule key={channel.id} channel={channel} path={channelPath} refresh={monitor.reload}/>}
       </Card>}
       <Card title="Журнал публикаций" description="Откройте пост для просмотра графиков и списка действий.">
         <SortableTable columns={columns} data={posts} getRowId={row=>row.channelId+':'+row.post_id} autoResetPage={false} emptyMessage="Публикаций пока нет"/>
       </Card>
-    </>}
-    <Dialog open={added} onOpenChange={setAdded} title="Добавить Telegram-канал"
+    </>)}
+    <Dialog open={added&&can('automatic.add')} onOpenChange={setAdded} title="Добавить Telegram-канал"
       description="Автопилот начнёт отслеживать новые публикации после добавления."
       form={{onSubmit:event=>{
         event.preventDefault()
@@ -109,13 +118,10 @@ export function Autopilot() {
       footer={<Button type="submit" disabled={action.busy}><Plus/>Добавить</Button>}>
       <div className="grid gap-3"><Input label="Ссылка" placeholder="https://t.me/channel" value={link} onChange={event=>setLink(event.target.value)} required/><Problem message={action.error}/></div>
     </Dialog>
-    {settings&&channel&&<ChannelSettings channel={channel} path={channelPath} close={()=>setSettings(false)} refresh={monitor.reload}
-      remove={()=>action.run(async()=>{
-        if(!await confirm({title:'Удалить канал из Автопилота?',text:name(channel.channel),danger:true,label:'Удалить'}))return
-        await del(channelPath);setSelected('all');setSettings(false);await monitor.reload()
-      })}/>}
-    {detail&&<PostDetail post={detail} close={()=>setPostDetail(null)}/>}
-    {testing&&<TestPost channels={channels} initialId={channel?.id} close={()=>setTesting(false)}/>}
+    {can('automatic.settings')&&settings&&channel&&<ChannelSettings channel={channel} path={channelPath} close={()=>setSettings(false)} refresh={monitor.reload}
+      remove={can('automatic.remove')?removeChannel:null}/>}
+    {can('automatic.view')&&detail&&channels.some(item=>item.id===detail.channelId)&&<PostDetail post={detail} close={()=>setPostDetail(null)}/>}
+    {can('automatic.test')&&testing&&channels.length>0&&<TestPost channels={channels} initialId={channel?.id} close={()=>setTesting(false)}/>}
   </>
 }
 
@@ -295,7 +301,7 @@ function ChannelSettings({channel,path,close,refresh,remove}) {
   }
   return <Dialog open title="Настройки канала" description={name(channel.channel)} onOpenChange={open=>{if(!open&&!action.busy)close()}}
     size="xl" form={{onSubmit:event=>{event.preventDefault();action.run(async()=>{await post(path+'/config',payload());await refresh();close()})}}}
-    footer={<><Button type="button" variant="ghost" color="destructive" disabled={action.busy} onClick={remove}>Удалить канал</Button><Button type="submit" disabled={action.busy}>Сохранить</Button></>}>
+    footer={<>{remove&&<Button type="button" variant="ghost" color="destructive" disabled={action.busy} onClick={remove}>Удалить канал</Button>}<Button type="submit" disabled={action.busy}>Сохранить</Button></>}>
     <div className="grid gap-4">
       <div className="grid gap-3 sm:grid-cols-2">
         {[['max_views','Цель просмотров'],['max_reactions','Лимит реакций']].map(([key,label])=><Input key={key} label={label} type="number" min={0}
@@ -367,6 +373,7 @@ function ReactionExplanation({suggestion}) {
 }
 
 function TestPost({channels,initialId,close}) {
+  const can=useCan()
   const [channel,setChannel]=useState(initialId||channels[0].id)
   const [link,setLink]=useState('')
   const [text,setText]=useState('')
@@ -397,7 +404,7 @@ function TestPost({channels,initialId,close}) {
       })
     }}} footer={<>
       <Button type="submit" variant={plan?.launch_link?'outline':'solid'} disabled={action.busy||!(link.trim()||text.trim())}>Проверить пост</Button>
-      {plan?.launch_link&&<Button type="button" disabled={action.busy||!canLaunch||!!job} onClick={launch}>Запустить</Button>}
+      {can('automatic.launch')&&plan?.launch_link&&<Button type="button" disabled={action.busy||!canLaunch||!!job} onClick={launch}>Запустить</Button>}
     </>}>
     <div className="grid gap-4">
       <Picker label="Настройки канала" items={channels.map(item=>[item.id,name(item.channel)])} value={channel} disabled={action.busy} onValueChange={value=>edit(setChannel,value)}/>
@@ -414,9 +421,9 @@ function TestPost({channels,initialId,close}) {
         {result.plan&&<section className="grid gap-2 rounded-lg border border-divider p-3 text-sm">
           <h3 className="font-medium">{result.plan.service} · {num(result.plan.accounts)} аккаунтов «Публичный»</h3>
           <p className="text-muted-foreground">Расписание «Реалистик» до {moscow(result.plan.deadline)} МСК</p>
-          {plan.launch_link&&<Input label="Число аккаунтов" type="number" min={1} max={plan.available} step={1} value={count} disabled={action.busy||!!job||!plan.available}
+          {can('automatic.launch')&&plan.launch_link&&<Input label="Число аккаунтов" type="number" min={1} max={plan.available} step={1} value={count} disabled={action.busy||!!job||!plan.available}
             description={`Доступно с меткой «Публичный» — ${num(plan.available)}`} onChange={event=>setCount(event.target.value)}/>}
-          {job&&<p role="status">Заказ {job.seq?'#'+job.seq:''} · {num(job.accounts)} аккаунтов. <a className="underline" href={'#orders?job='+url('multi:'+job.id)}>Открыть в услугах</a></p>}
+          {job&&<p role="status">Заказ {job.seq?'#'+job.seq:''} · {num(job.accounts)} аккаунтов. {can('orders.multi.view')&&<a className="underline" href={'#orders?job='+url('multi:'+job.id)}>Открыть в услугах</a>}</p>}
           <ol className="grid list-decimal gap-2 ps-5">{result.plan.steps.map((step,index)=><li key={index}>
             <p>{step.service} · {step.post||step.channel}</p>
             {step.subscribe.length>0&&<p>Подписаться на {step.subscribe.join(', ')}.</p>}
@@ -431,6 +438,7 @@ function TestPost({channels,initialId,close}) {
 }
 
 function PostDetail({post,close}) {
+  const can=useCan()
   const [metric,setMetric]=useState('views')
   const [now,setNow]=useState(Date.now)
   useEffect(()=>{
@@ -447,7 +455,7 @@ function PostDetail({post,close}) {
         {post.giveaway.status==='queued'?'Розыгрыш · создан заказ «Уч» · аккаунтов: '+post.giveaway.account_count:
           post.giveaway.status==='pending'?'Розыгрыш · подготавливается заказ «Уч»':'Розыгрыш · '+post.giveaway.note}
         {post.giveaway.deadline&&' · до '+moscow(post.giveaway.deadline)+' МСК'}
-        {post.giveaway.order_id&&<> · <a className="underline" href={'#orders?job='+url('multi:'+post.giveaway.order_id)}>Открыть в услугах</a></>}
+        {can('orders.multi.view')&&post.giveaway.order_id&&<> · <a className="underline" href={'#orders?job='+url('multi:'+post.giveaway.order_id)}>Открыть в услугах</a></>}
         {!!post.giveaway.related_count&&' · связанных розыгрышей: '+post.giveaway.related_count}
         {post.giveaway.schedule_deadline&&' · дедлайн цепочки '+moscow(post.giveaway.schedule_deadline)+' МСК'}
       </p>}

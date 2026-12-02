@@ -50,6 +50,7 @@ import session_admin
 import account_security
 import profile_copy
 import panel_settings
+import panel_users
 import panel_update
 import vpn
 import scenarios
@@ -1062,22 +1063,30 @@ async def login_submit(request):
     count, until = attempts.get(remote, (0, now + 60))
     if count >= 12:
         return web.json_response({"error": "Слишком много попыток входа"}, status=429)
+    if remote not in attempts and len(attempts) >= 1024:
+        attempts.pop(next(iter(attempts)))
+    attempts[remote] = count + 1, until
     user_ok = isinstance(username, str) and secrets.compare_digest(username.encode(), PANEL_USER.encode())
     password_ok = isinstance(password, str) and secrets.compare_digest(password.encode(), PANEL_PASSWORD.encode())
-    if not (user_ok and password_ok):
-        if remote not in attempts and len(attempts) >= 1024:
-            attempts.pop(next(iter(attempts)))
-        attempts[remote] = count + 1, until
+    identity = None
+    users = request.app.get(panel_users.STORE)
+    if user_ok and password_ok:
+        identity = (PANEL_USER, None)
+    elif users is not None and isinstance(username, str) and len(username) <= 32:
+        name = username.lower()
+        if (revision := await users.authenticate(name, password)) is not None:
+            identity = (name, revision)
+    if identity is None:
         return web.json_response({"error": "Неверный логин или пароль"}, status=401)
     attempts.pop(remote, None)
     sessions = request.app[LOGIN_SESSIONS]
-    for token, expiry in list(sessions.items()):
-        if expiry <= now:
+    for token, entry in list(sessions.items()):
+        if (entry[0] if isinstance(entry, tuple) else entry) <= now:
             sessions.pop(token, None)
     if len(sessions) >= 512:
         sessions.pop(next(iter(sessions)))
     token = secrets.token_urlsafe(32)
-    sessions[token] = now + LOGIN_LIFETIME
+    sessions[token] = (now + LOGIN_LIFETIME, *identity)
     response = web.json_response({"ok": True}, headers={"Cache-Control": "no-store"})
     response.set_cookie(LOGIN_COOKIE, token, httponly=True, secure=request.secure,
                         samesite="Strict", max_age=LOGIN_LIFETIME)
@@ -1091,31 +1100,64 @@ async def login_logout(request):
     return response
 
 
+def current_panel_access(request, identity):
+    if identity == (PANEL_USER, None):
+        return panel_users.Access(owner=True)
+    users = request.app.get(panel_users.STORE)
+    if users is not None and identity:
+        record = users.records.get(identity[0])
+        if record and record["revision"] == identity[1]:
+            return panel_users.Access(record)
+    return None
+
+
+async def api_me(request):
+    user = panel_users.access(request)
+    settings = PANEL_PREFERENCES.get() if PANEL_PREFERENCES else {}
+    return web.json_response({"username": request[panel_users.IDENTITY][0], "owner": user.owner,
+                              "tabs": sorted(user.tabs), "permissions": sorted(user.permissions),
+                              "all_channels": user.all_channels,
+                              "navigation": {key: settings[key] for key in ("hidden_tabs", "cs3bet_enabled", "inbox_russian_only",
+                                              "deploy_phone_prefix", "autopilot_for_new_accounts") if key in settings}},
+                             headers={"Cache-Control": "no-store"})
+
+
 @web.middleware
 async def auth_mw(request, handler):
     sessions = request.app.get(LOGIN_SESSIONS)
-    cookie_ok = sessions is not None and sessions.get(request.cookies.get(LOGIN_COOKIE), 0) > time.monotonic()
+    entry = sessions.get(request.cookies.get(LOGIN_COOKIE)) if sessions is not None else None
+    identity = None
+    if isinstance(entry, tuple) and entry[0] > time.monotonic():
+        identity = entry[1:]
+    elif isinstance(entry, (float, int)) and entry > time.monotonic():
+        identity = (PANEL_USER, None)
     if sessions is not None:
         if request.method in ("GET", "HEAD") and (request.path == "/login" or request.path.startswith("/assets/")):
             return await handler(request)
         if request.path == "/api/login" and request.method == "POST" and request.headers.get("X-Panel") == "1":
             return await handler(request)
-    ok = cookie_ok
     h = request.headers.get("Authorization", "")
-    if not ok and h.startswith("Basic "):
+    user = current_panel_access(request, identity)
+    if user is None and h.startswith("Basic "):
         try:
             u, _, p = base64.b64decode(h[6:]).decode().partition(":")
-            ok = (secrets.compare_digest(u.encode(), PANEL_USER.encode())
-                  and secrets.compare_digest(p.encode(), PANEL_PASSWORD.encode()))
+            if (secrets.compare_digest(u.encode(), PANEL_USER.encode())
+                    and secrets.compare_digest(p.encode(), PANEL_PASSWORD.encode())):
+                identity = (PANEL_USER, None)
+                user = current_panel_access(request, identity)
         except Exception:
             pass
-    if not ok:
+    if user is None:
         if sessions is not None:
             if request.path == "/":
                 raise web.HTTPFound("/login")
             if not h:
                 return web.json_response({"error": "Войдите в панель"}, status=401)
         return web.Response(status=401, text="Нужен вход", headers={"WWW-Authenticate": 'Basic realm="Telegram Panel"'})
+    request[panel_users.IDENTITY] = identity
+    request["panel_access"] = user
+    if not user.owner and not panel_users.allowed(request, user):
+        return web.json_response({"error": "Недостаточно прав для этого действия"}, status=403)
     if request.method != "GET" and request.headers.get("X-Panel") != "1":
         print(f"[AUTH] 403 {request.method} {request.path}: нет заголовка X-Panel: 1", flush=True)
         return web.Response(status=403, text="Forbidden")
@@ -1197,6 +1239,13 @@ async def index(request):
 
 
 async def api_accounts(request):
+    user = panel_users.access(request)
+    if not user.can("accounts.view"):
+        fields = {"name", "id", "first_name", "last_name", "username", "connected", "frozen", "flag", "avatar_ver"}
+        if user.can("vpn.transfer"):
+            fields.add("phone")
+        return web.json_response({"items": [{key: value for key, value in ser_account(account).items() if key in fields}
+                                             for account in ACCOUNTS.values()]})
     for acc in ACCOUNTS.values():
         if acc.me is not None:
             schedule_account_profile_refresh(acc)
@@ -1224,6 +1273,14 @@ async def api_account_flag(request):
 
 
 async def api_delete_account(request):
+    async with SECURITY.lock:
+        return web.json_response(await delete_account(request.match_info["acc"]))
+
+
+async def api_transfer_detach(request):
+    data = await request.json()
+    if not isinstance(data, dict) or data.get("confirmed") is not True:
+        fail("Подтвердите удаление сессии после передачи")
     async with SECURITY.lock:
         return web.json_response(await delete_account(request.match_info["acc"]))
 
@@ -2507,7 +2564,9 @@ def visible_inbox_card(card):
 
 
 async def api_inbox(request):
-    items = sorted(filter(visible_inbox_card, INBOX.values()), key=lambda c: c["date"], reverse=True)
+    owner = panel_users.access(request).owner
+    items = sorted((card for card in INBOX.values() if (owner or card["chat_id"] != 777000) and visible_inbox_card(card)),
+                   key=lambda c: c["date"], reverse=True)
     return web.json_response({"items": items, "unread": sum(c["unread"] for c in items)})
 
 
@@ -2520,7 +2579,9 @@ async def api_inbox_clear(request):
 
 
 async def api_inbox_read_all(request):
-    unread = [(key, card.copy()) for key, card in INBOX.items() if card['unread'] and visible_inbox_card(card)]
+    owner = panel_users.access(request).owner
+    unread = [(key, card.copy()) for key, card in INBOX.items()
+              if card['unread'] and (owner or card['chat_id'] != 777000) and visible_inbox_card(card)]
     sem = asyncio.Semaphore(4)
 
     async def acknowledge(key, card):
@@ -2599,16 +2660,34 @@ async def api_events(request):
                                        "X-Accel-Buffering": "no"})
     await resp.prepare(request)
     q = asyncio.Queue(maxsize=200)
+    identity = request.get(panel_users.IDENTITY)
+
+    def stream_access():
+        if identity and identity[0] != PANEL_USER:
+            sessions = request.app[LOGIN_SESSIONS]
+            entry = sessions.get(request.cookies.get(LOGIN_COOKIE))
+            if not entry or entry[0] <= time.monotonic() or entry[1:] != identity:
+                return None
+        return current_panel_access(request, identity) if identity else panel_users.access(request)
+
     SUBSCRIBERS.add(q)
     try:
         await resp.write(b": hello\n\n")
         while True:
             try:
                 ev = await asyncio.wait_for(q.get(), timeout=15)
+                user = stream_access()
+                if user is None or not user.can("messages.view"):
+                    break
                 if ev is None:
                     break
+                if not user.owner and ev.get("chat_id") == 777000:
+                    continue
                 await resp.write(f"data: {json.dumps(ev, ensure_ascii=False)}\n\n".encode())
             except asyncio.TimeoutError:
+                user = stream_access()
+                if user is None or not user.can("messages.view"):
+                    break
                 await resp.write(b": ping\n\n")
     except ConnectionError:
         pass
@@ -3031,19 +3110,21 @@ async def api_ack_account_notices(request):
     return web.json_response({"ok": True})
 
 
-def account_tasks(app, acc):
+def account_tasks(app, acc, user):
     tasks = []
-    for service in app.get(dashboard.ORDER_SERVICES, {}).values():
+    for name, service in app.get(dashboard.ORDER_SERVICES, {}).items():
+        if not user.can(f"orders.{name}.view"):
+            continue
         for job in service.jobs.values():
-            if job["status"] == "running" and any(
+            if user.order(job) and job["status"] == "running" and any(
                 item["account"] == acc.name and item["state"] in ("queue", "wait", "active")
                 for item in job["items"]
             ):
                 tasks.append({"section": "orders", "label": job["title"] or job["link"]})
     hub = app.get("automatic_hub")
-    if hub:
-        for monitor in hub.monitors.values():
-            if not monitor.state["active"]:
+    if hub and user.can("automatic.view"):
+        for ident, monitor in hub.monitors.items():
+            if not user.channel(ident) or not monitor.state["active"]:
                 continue
             for post in monitor.state["posts"]:
                 plans = (post.get("execution") or {}).values()
@@ -3054,7 +3135,7 @@ def account_tasks(app, acc):
                     tasks.append({"section": "automatic",
                                   "label": monitor.state["channel"] + "/" + str(post["post_id"])})
     scenario = app[SCENARIO_SERVICE].state.get("run")
-    if acc.me and scenario and scenario["status"] in scenarios.STATUSES:
+    if user.can("scenarios.view") and acc.me and scenario and scenario["status"] in scenarios.STATUSES:
         steps = scenario["steps"][scenario["index"]:]
         if any(step.get("account") == acc.me.id for step in steps):
             tasks.append({"section": "scenarios", "label": scenario.get("name") or "Текущий сценарий"})
@@ -3064,9 +3145,9 @@ def account_tasks(app, acc):
     if acc.me and not is_frozen(acc) and general_account(acc.name) and presence.keeper.info(acc.name)["next"]:
         tasks.append({"label": "Выход в онлайн по расписанию"})
     job = ACCOUNT_LEAVE_JOBS.get(acc.name)
-    if job and job["running"]:
+    if user.can("accounts.leave") and job and job["running"]:
         tasks.append({"label": "Массовая отписка"})
-    if PANEL_PREFERENCES.values["cs3bet_enabled"]:
+    if user.can("cs3bet.bulk") and PANEL_PREFERENCES.values["cs3bet_enabled"]:
         bulk = app.get("cs3bet_bulk")
         if bulk and bulk.job and bulk.job["running"] and any(
             item["account"] == acc.name and item["state"] in ("queue", "checking", "sending")
@@ -3084,7 +3165,7 @@ async def api_account_activity(request):
     if days not in ("7", "14", "30", "90"):
         fail("Выберите период 7, 14, 30 или 90 дней")
     return web.json_response({**ACCOUNT_ACTIVITY.report(acc.name, int(days)),
-                              "tasks": account_tasks(request.app, acc)})
+                              "tasks": account_tasks(request.app, acc, panel_users.access(request))})
 
 
 async def api_account_language(request):
@@ -3265,6 +3346,8 @@ async def main():
     app[LOGIN_SESSIONS] = {}
     app[LOGIN_ATTEMPTS] = {}
     app.router.add_get('/login', login_page)
+    panel_users.PanelUsers(BASE_DIR).register(app)
+    app.router.add_get("/api/me", api_me)
     app.router.add_post('/api/login', login_submit)
     app.router.add_post('/api/logout', login_logout)
     app.router.add_static('/assets', WEB_DIR / 'assets')
@@ -3344,6 +3427,7 @@ async def main():
         web.post("/api/accounts/{acc}/leave", api_account_leave_start),
         web.post("/api/accounts/{acc}/leave/stop", api_account_leave_stop),
         web.delete("/api/accounts/{acc}", api_delete_account),
+        web.post("/api/transfer/{acc}/detach", api_transfer_detach),
         web.post("/api/accounts/delete-unauthorized", api_delete_unauthorized_accounts),
         web.post("/api/accounts/{acc}/flag", api_account_flag),
         web.get("/api/accounts/{acc}/avatar", api_my_avatar),

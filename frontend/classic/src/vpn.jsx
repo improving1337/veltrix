@@ -1,3 +1,4 @@
+import {useCan} from './access'
 import {useState} from 'react'
 import {ArrowDown, ArrowUp, Copy, ExternalLink, History, Mail, Plus, Shield, SlidersHorizontal, X} from 'lucide-react'
 import {Badge} from '@dashral/ui/components/badge'
@@ -30,13 +31,16 @@ async function copy(value) {
   if(!copied)throw new Error('Выделите ссылку и скопируйте вручную.')
 }
 export function Tools({accounts,reloadAccounts}) {
-  const [mode,setMode]=useState('vpn')
+  const can=useCan()
+  const [selectedMode,setMode]=useState('vpn')
+  const modes=[['vpn',can('vpn.issue')||can('vpn.history')||can('vpn.settings')],['miniapp',can('vpn.miniapp')],['transfer',can('vpn.transfer')]].filter(([,allowed])=>allowed)
+  const mode=modes.some(([id])=>id===selectedMode)?selectedMode:modes[0]?.[0]
   return <>
     <PageHeader title="VPN и Mini App" description="Ссылки подписок и запуск мини-приложений Telegram."/>
     <FormActions>
-      <Button size="sm" variant={mode==='vpn'?'solid':'outline'} onClick={()=>setMode('vpn')}><Shield/>VPN</Button>
-      <Button size="sm" variant={mode==='miniapp'?'solid':'outline'} onClick={()=>setMode('miniapp')}><ExternalLink/>Mini App</Button>
-      <Button size="sm" variant={mode==='transfer'?'solid':'outline'} onClick={()=>setMode('transfer')}>Передача</Button>
+      {modes.some(([id])=>id==='vpn')&&<Button size="sm" variant={mode==='vpn'?'solid':'outline'} onClick={()=>setMode('vpn')}><Shield/>VPN</Button>}
+      {modes.some(([id])=>id==='miniapp')&&<Button size="sm" variant={mode==='miniapp'?'solid':'outline'} onClick={()=>setMode('miniapp')}><ExternalLink/>Mini App</Button>}
+      {modes.some(([id])=>id==='transfer')&&<Button size="sm" variant={mode==='transfer'?'solid':'outline'} onClick={()=>setMode('transfer')}>Передача</Button>}
     </FormActions>
     {mode==='vpn'?<Vpn/>:mode==='miniapp'?<MiniApp accounts={accounts}/>:<Transfer accounts={accounts} reloadAccounts={reloadAccounts}/>}
   </>
@@ -58,7 +62,7 @@ function Transfer({accounts,reloadAccounts}) {
         <Button type="button" variant="outline" onClick={()=>action.run(()=>copy(account.phone))}><Copy/>Скопировать номер</Button>
         <Button type="button" color="destructive" disabled={action.busy} onClick={()=>action.run(async()=>{
           if(!await confirm({title:'Отключиться от аккаунта?',text:'Подтвердите, что вход в официальном Telegram уже завершён. Veltrix удалит локальную сессию.',danger:true,label:'Отключить'}))return
-          await del(accountPath(account.name));setSelected('');setDone(true);await reloadAccounts()
+          await post('/api/transfer/'+url(account.name)+'/detach',{confirmed:true});setSelected('');setDone(true);await reloadAccounts()
         })}>Отключиться от аккаунта</Button>
       </FormActions>}
       {done&&<p role="status" className="text-sm text-success-text">Сессия удалена из Veltrix.</p>}
@@ -94,6 +98,7 @@ function MiniApp({accounts}) {
 }
 
 function Vpn() {
+  const can=useCan()
   const [result,setResult]=useState(null)
   const [mail,setMail]=useState(false)
   const [recipient,setRecipient]=useState('')
@@ -117,15 +122,15 @@ function Vpn() {
       return <Badge variant="soft" color={color}>{label}</Badge>
     }},
     {accessorKey:'remaining',header:'Сколько осталось',cell:({getValue})=>timeLeft(getValue())},
-    {id:'edit',header:'',cell:({row})=>row.original.issued_at!=null&&<Button size="sm" variant="outline" onClick={()=>setRecord(row.original)}>Изменить дату</Button>},
+    {id:'edit',header:'',cell:({row})=>can('vpn.settings')&&row.original.issued_at!=null&&<Button size="sm" variant="outline" onClick={()=>setRecord(row.original)}>Изменить дату</Button>},
   ]
   return <>
     <div className="mx-auto grid w-full max-w-2xl gap-4 pt-4 xl:pt-10">
       <Card title="Подписка VPN">
         {!result?<FormActions>
-          <Button onClick={()=>action.run(async()=>{setNote('');setResult(await post('/api/vpn/issue'));if(history)listing.reload()})} disabled={action.busy}>{action.busy?'Получаю ссылку…':'Получить ссылку'}</Button>
-          <Button variant="outline" onClick={()=>setSettings(value=>!value)}><SlidersHorizontal/>Настройки</Button>
-          <Button variant="ghost" onClick={()=>setHistory(value=>!value)}><History/>Последние ссылки</Button>
+          {can('vpn.issue')&&<Button onClick={()=>action.run(async()=>{setNote('');setResult(await post('/api/vpn/issue'));if(history)listing.reload()})} disabled={action.busy}>{action.busy?'Получаю ссылку…':'Получить ссылку'}</Button>}
+          {can('vpn.settings')&&<Button variant="outline" onClick={()=>setSettings(value=>!value)}><SlidersHorizontal/>Настройки</Button>}
+          {can('vpn.history')&&<Button variant="ghost" onClick={()=>setHistory(value=>!value)}><History/>Последние ссылки</Button>}
         </FormActions>:<div className="grid gap-4">
           <Input label="Ссылка VPN" value={result.url} readOnly onFocus={event=>event.target.select()}/>
           <FormActions>

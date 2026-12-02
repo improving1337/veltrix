@@ -12,6 +12,7 @@ from pathlib import Path
 
 from aiohttp import web
 
+import panel_users
 from automatic import MAX_PARALLEL_ACTIONS, MembershipRequests, Monitor, clean_link, utc_now
 
 LOG = logging.getLogger(__name__)
@@ -115,12 +116,19 @@ class Hub:
         path.write_text(json.dumps({'version': 1, 'channels': records}, ensure_ascii=False, indent=2), encoding='utf-8')
         path.replace(self.registry_path)
 
-    def snapshot(self):
+    def snapshot(self, request=None):
+        user = panel_users.access(request)
         items = []
         for ident in self.order:
+            if not user.can("automatic.view") or not user.channel(ident):
+                continue
             mon = self.monitors[ident]
             item = mon.snapshot()
             item['id'] = ident
+            if not user.can("automatic.settings"):
+                for field in ('reaction_prompt', 'allowed_reactions', 'hours', 'view_activity', 'view_day2_pct',
+                              'morning_peak', 'opening_views_pct', 'next_hours_pct', 'giveaway_limit'):
+                    item.pop(field, None)
             items.append(item)
         return {
             'server_now': utc_now().isoformat(), 'channels': items,
@@ -137,13 +145,16 @@ class Hub:
         return mon
 
     async def get(self, request):
-        return web.json_response(self.snapshot())
+        return web.json_response(self.snapshot(request))
 
     async def add(self, request):
         payload = await request.json()
         link = clean_link(payload.get('channel'))
         async with self.lock:
             ident = channel_key(link)
+            user = panel_users.access(request)
+            if ident in self.monitors and not (user.channel(ident) and user.can("automatic.control")):
+                raise web.HTTPForbidden(text="Недостаточно прав для этого канала")
             if ident not in self.monitors and len(self.order) >= MAX_CHANNELS:
                 raise web.HTTPBadRequest(text=json.dumps({'error': f'Максимум {MAX_CHANNELS} каналов'}, ensure_ascii=False), content_type='application/json')
             # Reusing an existing channel is idempotent and doesn't reset history.
@@ -152,6 +163,15 @@ class Hub:
                 self._add_local(link)
                 self.monitors[ident].state['channel'] = link
                 self.save()
+                if not user.channel(ident):
+                    registry = request.app[panel_users.STORE]
+                    async with registry.lock:
+                        name, revision = request[panel_users.IDENTITY]
+                        record = registry.records.get(name)
+                        if record and record["revision"] == revision and record["channels"] is not None:
+                            selected = sorted(set(record["channels"]) | {ident})
+                            registry.update(name, {**record, "channels": selected})
+                            user.channels = selected
             mon = self.monitors[ident]
             # Start monitoring immediately after a link is committed. Failure
             # leaves channel in list, with a retry available from UI.
@@ -162,7 +182,7 @@ class Hub:
                     mon.state['error'] = str(exc)[:500]
                     mon.state['active'] = False
                     mon.save()
-        return web.json_response(self.snapshot())
+        return web.json_response(self.snapshot(request))
 
     async def remove(self, request):
         ident = request.match_info['id']
@@ -173,16 +193,16 @@ class Hub:
             self.monitors.pop(ident)
             # Keep per-channel history file if user later re-adds this channel.
             self.save()
-        return web.json_response(self.snapshot())
+        return web.json_response(self.snapshot(request))
 
     async def channel_start(self, request):
         mon = self.lookup(request.match_info['id'])
         await mon.start(_JsonRequest({'channel': mon.state['channel']}))
-        return web.json_response(self.snapshot())
+        return web.json_response(self.snapshot(request))
 
     async def channel_stop(self, request):
         await self.lookup(request.match_info['id']).stop(_JsonRequest())
-        return web.json_response(self.snapshot())
+        return web.json_response(self.snapshot(request))
 
     async def channel_config(self, request):
         mon = self.lookup(request.match_info['id'])
@@ -205,16 +225,16 @@ class Hub:
             'allowed_reactions': payload.get('allowed_reactions', mon.state['allowed_reactions']),
             'reaction_prompt': payload.get('reaction_prompt', mon.state['reaction_prompt']),
         }))
-        return web.json_response(self.snapshot())
+        return web.json_response(self.snapshot(request))
 
     async def channel_schedule(self, request):
         response = await self.lookup(request.match_info['id']).configure_schedule(request)
-        return response if response.status != 200 else web.json_response(self.snapshot())
+        return response if response.status != 200 else web.json_response(self.snapshot(request))
 
     async def refresh_subscribers(self, request):
         monitor = self.lookup(request.match_info['id'])
         await monitor.refresh_subscriber_roster(monitor.state['channel'], force=True)
-        return web.json_response(self.snapshot())
+        return web.json_response(self.snapshot(request))
 
     async def preview_reaction_prompt(self, request):
         return await self.lookup(request.match_info['id']).preview_reaction_prompt(request)
@@ -240,14 +260,14 @@ class Hub:
                 failures[ident] = str(exc)[:250]
                 mon.state['error'] = failures[ident]
                 mon.save()
-        data = self.snapshot()
+        data = self.snapshot(request)
         data['start_errors'] = failures
         return web.json_response(data)
 
     async def stop_all(self, request):
         for ident in list(self.order):
             await self.monitors[ident].stop(_JsonRequest())
-        return web.json_response(self.snapshot())
+        return web.json_response(self.snapshot(request))
 
     async def startup(self, app):
         for mon in self.monitors.values():

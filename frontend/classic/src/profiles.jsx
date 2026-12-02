@@ -1,3 +1,4 @@
+import {useCan} from './access'
 import {useEffect,useMemo,useState} from 'react'
 import {ArrowLeft, Camera, Plus, RefreshCw, Shield, Trash2, UserRoundCheck, Users} from 'lucide-react'
 import {Badge} from '@dashral/ui/components/badge'
@@ -49,6 +50,7 @@ function useWide() {
 }
 
 function Bulk({table,reload}) {
+  const can=useCan()
   const rows=table.getSelectedRowModel().flatRows.map(row=>row.original)
   const exportRows=rows.length?rows:table.getSortedRowModel().flatRows.map(row=>row.original)
   const visible=new Set(table.getVisibleLeafColumns().map(column=>column.columnDef.meta?.key||column.id))
@@ -76,11 +78,11 @@ function Bulk({table,reload}) {
         ['Имя',...selectedCols.map(([,label])=>label)],
         ...exportRows.map(a=>[fullName(a),...selectedCols.map(([, ,read])=>read(a))]),
       ]}/>
-      {!!rows.length&&<>
+      {!!rows.length&&(can('accounts.edit')||can('accounts.delete'))&&<>
         <span className="text-sm text-muted-foreground">{rows.length} выбрано</span>
-        <Picker items={accountFlags} value={flag} onValueChange={setFlag} aria-label="Метка для выбранных"/>
-        <Button variant="outline" disabled={action.busy} onClick={()=>apply(false)}>Назначить</Button>
-        <Button variant="outline" color="destructive" disabled={action.busy} onClick={()=>apply(true)}><Trash2/>Удалить</Button>
+        {can('accounts.edit')&&<><Picker items={accountFlags} value={flag} onValueChange={setFlag} aria-label="Метка для выбранных"/>
+        <Button variant="outline" disabled={action.busy} onClick={()=>apply(false)}>Назначить</Button></>}
+        {can('accounts.delete')&&<Button variant="outline" color="destructive" disabled={action.busy} onClick={()=>apply(true)}><Trash2/>Удалить</Button>}
       </>}
     </FormActions>
     <Problem message={action.error}/>
@@ -88,6 +90,8 @@ function Bulk({table,reload}) {
 }
 
 export function Profiles({parameters,navigate,settings,query}) {
+  const can=useCan()
+  const viewProfiles=can('accounts.view')
   const rows=query.data?.items||[]
   const [status,setStatus]=useState(parameters.filter||'all')
   const [tag,setTag]=useState('all')
@@ -131,12 +135,12 @@ export function Profiles({parameters,navigate,settings,query}) {
         <Badge color={row.original.flag==='public'?'info':row.original.flag==='autopilot'?'primary':'neutral'} variant="soft">{getValue()}</Badge>:getValue()??'—',
     }))]
   },[wide,mobile])
-  if(inventory)return <SessionsInventory close={()=>setInventory(false)}/>
+  if(inventory||!viewProfiles)return <SessionsInventory close={viewProfiles?()=>setInventory(false):null}/>
   if(account)return <Profile account={account} settings={settings} reload={query.reload} back={()=>setSelected('')} deleted={()=>{setSelected('');query.reload()}}/>
   return <>
     <PageHeader title="Профили" description="Аккаунты Telegram, метки и настройки профилей.">
-      <Button variant="outline" onClick={()=>setInventory(true)}><Shield/>Безопасность и 2FA</Button>
-      <Button onClick={()=>navigate('upload')}><Plus/>Добавить</Button>
+      {(can('accounts.sessions')||can('accounts.security'))&&<Button variant="outline" onClick={()=>setInventory(true)}><Shield/>Безопасность и 2FA</Button>}
+      {(can('upload.phone')||can('upload.import'))&&<Button onClick={()=>navigate('upload')}><Plus/>Добавить</Button>}
     </PageHeader>
     <div className="grid gap-4 sm:grid-cols-3">
       <MetricCard label="Аккаунты" value={query.data?rows.length:null} icon={<Users/>}/>
@@ -146,7 +150,7 @@ export function Profiles({parameters,navigate,settings,query}) {
     <Problem message={query.error||cleanup.error}/>
     {cleanupResult&&<p className="text-sm" role="status">{cleanupResult}</p>}
     {(query.data?.load_errors||[]).map(item=><Problem key={item.name} message={item.name+' · '+item.error}/>)}
-    <Card title="Список аккаунтов" action={unauthorized.length>0&&
+    <Card title="Список аккаунтов" action={can('accounts.delete')&&unauthorized.length>0&&
       <Button variant="outline" color="destructive" disabled={cleanup.busy} onClick={removeUnauthorized}>
         <Trash2/>Удалить неавторизованные ({unauthorized.length})
       </Button>}>
@@ -162,6 +166,8 @@ export function Profiles({parameters,navigate,settings,query}) {
 }
 
 function Profile({account,settings,reload,back,deleted}) {
+  const can=useCan()
+  const editProfile=can('accounts.edit')
   const base=accountPath(account.name)
   const action=useAction()
   const confirm=useConfirm()
@@ -184,7 +190,7 @@ function Profile({account,settings,reload,back,deleted}) {
       setFeedback(label)
     })
   }
-  const tabs=[['profile','Профиль'],['actions','Действия'],['activity','Активность'],['media','Аватарки и музыка'],['copy','Скопировать профиль'],['security','Сессии и 2FA']]
+  const tabs=[['profile','Профиль'],['actions','Действия'],['activity','Активность'],['media','Аватарки и музыка'],['copy','Скопировать профиль'],['security','Сессии и 2FA']].filter(([id])=>id==='actions'?can('accounts.leave'):id==='copy'?editProfile:id==='security'?can('accounts.security'):true)
   return <>
     <PageHeader title={fullName(account)} description={`Телефон: ${account.phone||'—'} · ID: ${account.id||'—'}`}>
       <Button variant="outline" onClick={back}><ArrowLeft/>Профили</Button>
@@ -194,7 +200,7 @@ function Profile({account,settings,reload,back,deleted}) {
         <AccountAvatar account={account} size="xl"/>
         <div className="grid flex-1 gap-1"><h2 className="font-semibold">{fullName(account)}</h2><p className="text-sm text-muted-foreground">{account.username?'@'+account.username:account.name}</p></div>
         <AccountState account={account}/>
-        <Picker items={accountFlags} label="Метка" value={account.flag||'general'} onValueChange={flag=>apply(base+'/flag',{flag},'Метка сохранена')}/>
+        <Picker disabled={!editProfile} items={accountFlags} label="Метка" value={account.flag||'general'} onValueChange={flag=>apply(base+'/flag',{flag},'Метка сохранена')}/>
       </div>
     </Card>
     <FormActions>{tabs.map(([id,label])=><Button key={id} size="sm" variant={view===id?'solid':'outline'} onClick={()=>setView(id)} disabled={!account.connected&&!['profile','activity','actions'].includes(id)}>{label}</Button>)}</FormActions>
@@ -208,32 +214,32 @@ function Profile({account,settings,reload,back,deleted}) {
             apply(base+'/profile',Object.fromEntries(fields.filter(([key])=>edited[key]).map(([key])=>[key,form[key]])),'Профиль сохранён')
           }}>
             {fields.map(([key,label])=><Input key={key} label={label} value={!edited[key]&&profile?.[key]!=null?profile[key]:form[key]}
-              onChange={event=>update(key,event.target.value)} maxLength={key==='bio'?70:undefined} placeholder={key==='birthday'?'ДД.ММ.ГГГГ':undefined}/>)}
-            <div className="sm:col-span-2"><Button type="submit" disabled={action.busy||!Object.keys(edited).length}>Сохранить</Button></div>
+              readOnly={!editProfile} onChange={event=>update(key,event.target.value)} maxLength={key==='bio'?70:undefined} placeholder={key==='birthday'?'ДД.ММ.ГГГГ':undefined}/>)}
+            {editProfile&&<div className="sm:col-span-2"><Button type="submit" disabled={action.busy||!Object.keys(edited).length}>Сохранить</Button></div>}
           </form>
         </Card>
-        <Card title="Язык сессии Telegram" description="Применяется при следующем подключении сессии Veltrix.">
+        {(editProfile||can('accounts.security'))&&<Card title="Язык сессии Telegram" description="Применяется при следующем подключении сессии Veltrix.">
           <SessionLanguage base={base} language={profile?.session_language} reload={details.reload}/>
-        </Card>
-        <Card title="Приватность">
+        </Card>}
+        {editProfile&&<Card title="Приватность">
           <div className="grid gap-4 text-sm">
             <FormActions><Button variant="outline" disabled={action.busy} onClick={()=>apply(base+'/open',{},'Видимость обновлена')}>Открыть био, день рождения и аватарки всем</Button></FormActions>
             <Check checked={!!profile?.last_seen_hidden} disabled={!profile||action.busy} onChange={hidden=>apply(base+'/last-seen',{hidden},'Видимость обновлена')}>Скрыть время захода</Check>
             <div><Button variant="outline" disabled={action.busy} onClick={()=>apply(base+'/spam-status',{},'Статус обновлён')}>Проверить спамбан</Button>
               <span className="ms-2 text-muted-foreground">{account.spam_status?.label||'Не проверен'}</span></div>
           </div>
-        </Card>
+        </Card>}
       </section>}
-      <Card title="Удаление аккаунта" description="Удаляет файлы аккаунта из панели."
+      {can('accounts.delete')&&<Card title="Удаление аккаунта" description="Удаляет файлы аккаунта из панели."
         action={<Button variant="outline" color="destructive" disabled={action.busy} onClick={()=>action.run(async()=>{
           if(await confirm({title:'Удалить этот аккаунт?',text:fullName(account),danger:true,label:'Удалить'})){await del(base);deleted()}
-        })}><Trash2/>Удалить</Button>}/>
+        })}><Trash2/>Удалить</Button>}/>}
     </>}
-    {view==='actions'&&<ProfileActions base={base} disabled={!account.connected||account.frozen}/>}
+    {view==='actions'&&can('accounts.leave')&&<ProfileActions base={base} disabled={!account.connected||account.frozen}/>}
     {view==='activity'&&<ProfileActivity base={base}/>}
     {view==='media'&&<ProfileMedia base={base} reload={reload}/>}
-    {view==='copy'&&<ProfileCopy base={base} settings={settings} reload={reload}/>}
-    {view==='security'&&<Security account={account} reload={reload}/>}
+    {view==='copy'&&editProfile&&<ProfileCopy base={base} settings={settings} reload={reload}/>}
+    {view==='security'&&can('accounts.security')&&<Security account={account} reload={reload}/>}
   </>
 }
 
@@ -334,6 +340,7 @@ function ProfileActivity({base}) {
 }
 
 function ProfileMedia({base,reload}) {
+  const editable=useCan()('accounts.edit')
   const photos=useData(base+'/profile-photos')
   const action=useAction()
   const confirm=useConfirm()
@@ -343,16 +350,17 @@ function ProfileMedia({base,reload}) {
   return <div className="grid gap-4 xl:grid-cols-2">
     <Card title="Аватарки" description={photos.data?.total!=null?`Всего: ${photos.data.total}`:undefined}>
       <div className="grid gap-3">
-        <Input type="file" label="Фото" accept="image/jpeg,image/png,image/webp" onChange={event=>setFile(event.target.files[0])}/>
-        <FormActions><Button disabled={!file||action.busy} onClick={()=>action.run(async()=>{await upload(base+'/avatar',file);setFile(null);await photos.reload();reload()})}><Camera/>Установить</Button><Button variant="outline" onClick={photos.reload}><RefreshCw/>Обновить</Button></FormActions>
+        {editable&&<Input type="file" label="Фото" accept="image/jpeg,image/png,image/webp" onChange={event=>setFile(event.target.files[0])}/>}
+        <FormActions>{editable&&<Button disabled={!file||action.busy} onClick={()=>action.run(async()=>{await upload(base+'/avatar',file);setFile(null);await photos.reload();reload()})}><Camera/>Установить</Button>}
+          <Button variant="outline" onClick={photos.reload}><RefreshCw/>Обновить</Button></FormActions>
         <Problem message={photos.error||action.error}/>
         {photos.data&&<div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
           {photos.data.photos.map(photo=><figure key={photo.id} className="overflow-hidden rounded-lg border border-divider">
             <img src={base+'/profile-photos/'+photo.id+'/image'} alt="Аватарка Telegram" className="aspect-square w-full object-cover" loading="lazy"/>
             <figcaption className="flex items-center justify-between gap-1 p-2 text-xs"><span>{moscow(photo.date,{dateStyle:'short'})}</span>
-              <Button size="icon-sm" variant="ghost" color="destructive" aria-label="Удалить фото" disabled={action.busy} onClick={()=>action.run(async()=>{
+              {editable&&<Button size="icon-sm" variant="ghost" color="destructive" aria-label="Удалить фото" disabled={action.busy} onClick={()=>action.run(async()=>{
                 if(await confirm({title:'Удалить аватарку из Telegram?',danger:true})){await del(base+'/profile-photos/'+photo.id);await photos.reload();reload()}
-              })}><Trash2/></Button>
+              })}><Trash2/></Button>}
             </figcaption>
           </figure>)}
         </div>}
@@ -360,11 +368,11 @@ function ProfileMedia({base,reload}) {
     </Card>
     <Card title="Музыка" description={count!=null?`Треков в профиле: ${count}`:undefined}>
       <div className="grid gap-3">
-        <Input value={music} onChange={event=>setMusic(event.target.value)} label="Ссылка на пост с аудио"/>
+        {editable&&<Input value={music} onChange={event=>setMusic(event.target.value)} label="Ссылка на пост с аудио"/>}
         <FormActions>
-          <Button disabled={!music.trim()||action.busy} onClick={()=>action.run(async()=>{
+          {editable&&<Button disabled={!music.trim()||action.busy} onClick={()=>action.run(async()=>{
             await post(base+'/music',{url:music.trim()});setMusic('');setCount((await api(base+'/music')).count);reload()
-          })}>Добавить</Button>
+          })}>Добавить</Button>}
           <Button variant="outline" disabled={action.busy} onClick={()=>action.run(async()=>setCount((await api(base+'/music')).count))}>Обновить число треков</Button>
         </FormActions>
       </div>
@@ -598,6 +606,8 @@ function LanguageJob({open,close,reloadInventory}) {
 }
 
 function SessionsInventory({close}) {
+  const can=useCan()
+  const manage=can('accounts.security')
   const data=useData('/api/2fa',12000)
   const [languages,setLanguages]=useState(false)
   const [pending,setPending]=useState(null)
@@ -620,13 +630,15 @@ function SessionsInventory({close}) {
     {id:'received',header:'Получена (МСК)',accessorFn:row=>row.received_at,cell:({getValue})=>moscow(getValue())},
     {id:'created',header:'Авторизация (МСК)',accessorFn:row=>row.session_date,cell:({getValue})=>moscow(getValue())},
     {accessorKey:'status',header:'Статус'},
-    {id:'command',header:'Действие',cell:({row})=>row.original.needs_password?
+    {id:'command',header:'Действие',cell:({row})=>!manage?null:row.original.needs_password?
       <Button size="sm" variant="outline" disabled={action.busy} onClick={()=>setPending(row.original.name)}>Ввести пароль 2FA</Button>:
       <Button size="sm" variant="outline" disabled={row.original.owned||!row.original.working||action.busy||data.data?.job?.running} onClick={()=>reissue(row.original.name)}>Перевыпустить</Button>},
   ]
   return <>
-    <PageHeader title="Безопасность и 2FA"><Button variant="outline" onClick={close}><ArrowLeft/>Профили</Button><Button variant="outline" onClick={()=>setLanguages(true)}>Сменить язык на</Button><Button disabled={action.busy} onClick={()=>reissue()}>Перевыпустить внешние</Button></PageHeader>
-    <LanguageJob open={languages} close={()=>setLanguages(false)} reloadInventory={data.reload}/>
+    <PageHeader title="Безопасность и 2FA">{close&&<Button variant="outline" onClick={close}><ArrowLeft/>Профили</Button>}
+      {manage&&<><Button variant="outline" onClick={()=>setLanguages(true)}>Сменить язык на</Button>
+      <Button disabled={action.busy} onClick={()=>reissue()}>Перевыпустить внешние</Button></>}</PageHeader>
+    {manage&&<LanguageJob open={languages} close={()=>setLanguages(false)} reloadInventory={data.reload}/>}
     <Problem message={data.error||action.error}/>
     <Card title="Сессии" description={data.data?.job?.running?'Перевыпуск выполняется':undefined}>{data.data?<SortableTable columns={columns} data={data.data.items||[]} getRowId={row=>row.name}/>:!data.error&&<Loading/>}</Card>
     <Dialog open={!!pending} onOpenChange={open=>{if(!open&&!action.busy){setPending(null);setPassword('')}}}

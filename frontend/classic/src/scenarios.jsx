@@ -1,3 +1,4 @@
+import {useCan} from './access'
 import {useEffect,useRef,useState} from 'react'
 import {BookOpen, ClipboardList, ImagePlus, Play, Terminal, X} from 'lucide-react'
 import {Badge} from '@dashral/ui/components/badge'
@@ -28,6 +29,8 @@ const docs=[
 ]
 
 export function Scenarios({parameters}) {
+  const can=useCan()
+  const runAllowed=can('scenarios.run')
   const live=useData('/api/scenarios',2000)
   const [code,setCode]=useState(()=>localStorage.getItem('veltrix.script')??example)
   const [params,setParams]=useState('{"post":"https://t.me/test/1"}')
@@ -56,7 +59,7 @@ export function Scenarios({parameters}) {
     return {code,params:json,image:image||null,stop_on_error:stopOnError,quiet_hours:from||to?{from,to}:null,start_at:start?Date.parse(start+'+03:00')/1000:null}
   }
   function attach(value) {
-    if(!value)return
+    if(!value||!runAllowed)return
     action.run(async()=>{
       setImage((await upload('/api/scenarios/photo',value,{},'photo')).image)
       setFile(value.name)
@@ -72,6 +75,7 @@ export function Scenarios({parameters}) {
     })
   }
   function preview() {
+    if(!runAllowed)return
     action.run(async()=>{setPlan(null);setPlan(await post('/api/scenarios/preview',payload()))})
   }
   function launch() {
@@ -84,8 +88,8 @@ export function Scenarios({parameters}) {
   const groups=live.data?.groups||{},templates=live.data?.templates||{}
   return <>
     <PageHeader title="Сценарии" description="Редактор, предпросмотр и журнал выполнения.">
-      <Button onClick={launch} disabled={!plan||isRunning||action.busy}><Play/>Запуск</Button>
-      <Button variant="outline" onClick={preview} disabled={!code.trim()||action.busy}><ClipboardList/>Предпросмотр</Button>
+{runAllowed&&<>      <Button onClick={launch} disabled={!plan||isRunning||action.busy}><Play/>Запуск</Button>
+      <Button variant="outline" onClick={preview} disabled={!code.trim()||action.busy}><ClipboardList/>Предпросмотр</Button></>}
       <Button variant="outline" onClick={()=>setWiki(true)}><BookOpen/>Вики</Button>
     </PageHeader>
     <Problem message={action.error||live.error}/>
@@ -94,7 +98,7 @@ export function Scenarios({parameters}) {
         <Editor value={code} change={value=>{localStorage.setItem('veltrix.script',value);set(setCode,value)}} attach={attach} preview={preview}/>
         <FormActions>
           <input ref={fileInput} type="file" accept="image/jpeg,image/png,image/webp" hidden onChange={event=>{attach(event.target.files[0]);event.target.value=''}}/>
-          <Button variant="outline" onClick={()=>fileInput.current.click()} disabled={action.busy}><ImagePlus/>Прикрепить фото</Button>
+          <Button variant="outline" onClick={()=>fileInput.current.click()} disabled={!runAllowed||action.busy}><ImagePlus/>Прикрепить фото</Button>
           {file&&<Badge variant="soft" color="neutral">{file}<Button size="icon-sm" variant="ghost" aria-label="Убрать фото" onClick={()=>{setFile('');set(setImage,'')}}><X/></Button></Badge>}
         </FormActions>
         <details className="rounded-lg border border-divider p-3">
@@ -117,16 +121,16 @@ export function Scenarios({parameters}) {
               <Input label="Имя группы" value={groupName} onChange={event=>setGroupName(event.target.value)}/>
               <Input label="Telegram ID через пробел" value={ids} onChange={event=>setIds(event.target.value)}/>
               <FormActions>
-                <Button variant="outline" disabled={action.busy||!groupName.trim()} onClick={()=>execute('group',{name:groupName.trim(),ids:ids.trim().split(/[\s,]+/).filter(Boolean).map(Number)})}>Сохранить группу</Button>
-                <Button variant="ghost" color="destructive" disabled={action.busy||!groups[groupName]} onClick={()=>execute('group',{name:groupName,delete:true})}>Удалить</Button>
+                <Button variant="outline" disabled={!can('scenarios.manage')||action.busy||!groupName.trim()} onClick={()=>execute('group',{name:groupName.trim(),ids:ids.trim().split(/[\s,]+/).filter(Boolean).map(Number)})}>Сохранить группу</Button>
+                <Button variant="ghost" color="destructive" disabled={!can('scenarios.manage')||action.busy||!groups[groupName]} onClick={()=>execute('group',{name:groupName,delete:true})}>Удалить</Button>
               </FormActions>
             </div>
             <div className="grid gap-2 self-start">
               <Picker label="Шаблон кода" placeholder="Выберите шаблон" items={Object.keys(templates).map(id=>[id,id])} value={template} onValueChange={name=>{setTemplate(name);setTemplateName(name);set(setCode,templates[name])}}/>
               <Input label="Имя шаблона" value={templateName} onChange={event=>setTemplateName(event.target.value)}/>
               <FormActions>
-                <Button variant="outline" disabled={action.busy||!templateName.trim()} onClick={()=>execute('template',{name:templateName.trim(),code})}>Сохранить шаблон</Button>
-                <Button variant="ghost" color="destructive" disabled={action.busy||!templates[templateName]} onClick={()=>execute('template',{name:templateName,delete:true})}>Удалить</Button>
+                <Button variant="outline" disabled={!can('scenarios.manage')||action.busy||!templateName.trim()} onClick={()=>execute('template',{name:templateName.trim(),code})}>Сохранить шаблон</Button>
+                <Button variant="ghost" color="destructive" disabled={!can('scenarios.manage')||action.busy||!templates[templateName]} onClick={()=>execute('template',{name:templateName,delete:true})}>Удалить</Button>
               </FormActions>
             </div>
           </div>
@@ -134,7 +138,7 @@ export function Scenarios({parameters}) {
       </div>
     </Card>
     {plan&&<PlanPreview plan={plan}/>}
-    <RunLog run={run} disabled={action.busy} execute={execute}/>
+    <RunLog run={run} disabled={!runAllowed||action.busy} execute={execute}/>
     <Wiki open={wiki} setOpen={setWiki}/>
   </>
 }

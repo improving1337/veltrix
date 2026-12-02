@@ -1,3 +1,4 @@
+import {useCan} from './access'
 import {useEffect,useRef,useState} from 'react'
 import {ArrowLeft, CheckCheck, Download, Ellipsis, EyeOff, ImagePlus, MessageSquare, Search, Send, SquarePen, X} from 'lucide-react'
 import {Avatar} from '@dashral/ui/components/avatar'
@@ -15,6 +16,7 @@ const chatPath=chat=>accountPath(chat.account)+'/chats/'+chat.chat_id
 const safeLink=link=>typeof link==='string'&&/^(https?:|tg:)/i.test(link)
 
 export function Inbox({inbox,accounts,russianOnly}) {
+  const can=useCan()
   const [query,setQuery]=useState('')
   const [active,setActive]=useState(null)
   const [dialog,setDialog]=useState('')
@@ -32,7 +34,7 @@ export function Inbox({inbox,accounts,russianOnly}) {
   const visible=items.filter(chat=>[chat.title,chat.last_text,chat.account].some(value=>String(value||'').toLocaleLowerCase('ru').includes(query.trim().toLocaleLowerCase('ru'))))
   function open(chat,fromList=false) {
     setActive({...chat,fromList})
-    if(chat.unread)post(chatPath(chat)+'/read').then(inbox.reload).catch(error=>action.setError(error.message))
+    if(chat.unread&&can('messages.manage'))post(chatPath(chat)+'/read').then(inbox.reload).catch(error=>action.setError(error.message))
   }
   function submitDialog(event) {
     event.preventDefault()
@@ -68,18 +70,18 @@ export function Inbox({inbox,accounts,russianOnly}) {
         <div className="flex items-start justify-between gap-2 p-4 pb-3">
           <div><h2 className="text-lg font-semibold tracking-tight">Чаты</h2><p className="text-sm text-muted-foreground">{inbox.data?.unread||0} непрочитанных</p></div>
           <div className="flex flex-wrap gap-1">
-            <Button size="icon-sm" variant="outline" onClick={()=>setDialog('load')} aria-label="Загрузить диалоги" title="Загрузить диалоги"><Download/></Button>
-            <Button size="icon-sm" variant="outline" disabled={action.busy} onClick={()=>action.run(async()=>{
+            {can('messages.load')&&<Button size="icon-sm" variant="outline" onClick={()=>setDialog('load')} aria-label="Загрузить диалоги" title="Загрузить диалоги"><Download/></Button>}
+            {can('messages.manage')&&<Button size="icon-sm" variant="outline" disabled={action.busy} onClick={()=>action.run(async()=>{
               await post('/api/inbox/clear')
               setActive(null);setQuery('');setNotice('')
               await inbox.reload()
-            })} aria-label="Скрыть все чаты" title="Скрыть все чаты"><EyeOff/></Button>
-            <Button size="icon-sm" variant="outline" onClick={()=>setDialog('new')} aria-label="Написать" title="Написать"><SquarePen/></Button>
+            })} aria-label="Скрыть все чаты" title="Скрыть все чаты"><EyeOff/></Button>}
+            {can('messages.send')&&<Button size="icon-sm" variant="outline" onClick={()=>setDialog('new')} aria-label="Написать" title="Написать"><SquarePen/></Button>}
           </div>
         </div>
         <div className="grid gap-2 px-4 pb-3">
           <Input prefix={<Search/>} value={query} onChange={event=>setQuery(event.target.value)} type="search" placeholder="Поиск диалогов" aria-label="Поиск диалогов"/>
-          <Button variant="ghost" size="sm" disabled={!inbox.data?.unread||action.busy} onClick={readAll} className="justify-start"><CheckCheck/>Прочитать всё</Button>
+          {can('messages.manage')&&<Button variant="ghost" size="sm" disabled={!inbox.data?.unread||action.busy} onClick={readAll} className="justify-start"><CheckCheck/>Прочитать всё</Button>}
         </div>
         <div className="thin-scrollbar min-h-0 space-y-1 overflow-y-auto px-3 pb-3">
           {!inbox.data&&!inbox.error?<Loading/>:!visible.length?<Empty>{query?'Диалоги не найдены':'Входящих диалогов пока нет.'}</Empty>:
@@ -114,6 +116,8 @@ function mergeMessages(items,messages) {
   return [...byId.values()].sort((a,b)=>a.id-b.id).slice(-300)
 }
 function Chat({chat,reloadInbox,close}) {
+  const can=useCan()
+  const manage=can('messages.manage')
   const path=chatPath(chat)
   const history=useData(path+'/messages')
   const [messages,setMessages]=useState([])
@@ -145,11 +149,11 @@ function Chat({chat,reloadInbox,close}) {
       const data=event.detail
       if(data.account!==chat.account||data.chat_id!==chat.chat_id||!data.message)return
       if(data.type==='message'||data.type==='edit')setMessages(previous=>mergeMessages(previous,[data.message]))
-      if(data.type==='message'&&!data.out&&document.visibilityState==='visible')post(path+'/read').catch(()=>{})
+      if(manage&&data.type==='message'&&!data.out&&document.visibilityState==='visible')post(path+'/read').catch(()=>{})
     }
     window.addEventListener('veltrix:event',listener)
     return ()=>window.removeEventListener('veltrix:event',listener)
-  },[chat.account,chat.chat_id,path])
+  },[chat.account,chat.chat_id,path,manage])
   useEffect(()=>{
     if(scroll.current&&follow.current)scroll.current.scrollTop=scroll.current.scrollHeight
   },[messages])
@@ -187,8 +191,8 @@ function Chat({chat,reloadInbox,close}) {
       <Button size="icon-sm" variant="ghost" className="md:hidden" onClick={close} aria-label="Диалоги"><ArrowLeft/></Button>
       <Avatar src={path+'/avatar'} name={chat.title} size="lg"/>
       <div className="min-w-0 flex-1"><h2 className="truncate font-semibold">{chat.title}</h2><p className="truncate text-xs text-muted-foreground">{chat.account}</p></div>
-      <Button variant="ghost" size="icon-sm" onClick={()=>setMenu(value=>!value)} aria-expanded={menu} aria-label="Действия чата"><Ellipsis/></Button>
-      {menu&&chat.kind==='user'&&<Button variant="outline" color={blocked?'neutral':'destructive'} size="sm" onClick={()=>action.run(async()=>{
+      {manage&&<Button variant="ghost" size="icon-sm" onClick={()=>setMenu(value=>!value)} aria-expanded={menu} aria-label="Действия чата"><Ellipsis/></Button>}
+      {manage&&menu&&chat.kind==='user'&&<Button variant="outline" color={blocked?'neutral':'destructive'} size="sm" onClick={()=>action.run(async()=>{
         if(!blocked&&!await confirm({title:'Заблокировать собеседника?',text:chat.title,danger:true}))return
         setBlocked((await post(path+'/block',{block:!blocked})).blocked);setMenu(false)
       })}>{blocked?'Разблокировать':'Заблокировать'}</Button>}
@@ -209,13 +213,13 @@ function Chat({chat,reloadInbox,close}) {
               {message.text?<p className="whitespace-pre-wrap break-words">{message.text}</p>:!message.has_media&&<p>{message.media||'Служебное сообщение'}</p>}
               <time className="block text-end text-[11px] opacity-75">{time(message.date)}</time>
             </div>
-            {(message.buttons||[]).map((row,i)=><div key={i} className="flex flex-wrap gap-1">{row.map((button,j)=>
+            {can('messages.buttons')&&(message.buttons||[]).map((row,i)=><div key={i} className="flex flex-wrap gap-1">{row.map((button,j)=>
               <Button key={j} variant="outline" size="sm" disabled={action.busy||button.kind==='other'} onClick={()=>press(message,button)}>{button.text}</Button>)}</div>)}
           </div>
         </div>
       </div>)}
     </div>
-    <form className="grid gap-2 border-t border-divider p-3" onSubmit={send}>
+    {can('messages.send')?    <form className="grid gap-2 border-t border-divider p-3" onSubmit={send}>
       <Problem message={history.error||action.error}/>
       {note&&<p className="text-xs text-muted-foreground" role="status">{note}</p>}
       {file&&<div className="flex items-center gap-2 text-sm">{preview&&<img src={preview} alt="Прикреплённое фото" className="size-10 rounded-md object-cover"/>}<span className="truncate">{file.name}</span>
@@ -229,6 +233,6 @@ function Chat({chat,reloadInbox,close}) {
           onPaste={event=>{const image=[...event.clipboardData.files].find(item=>item.type.startsWith('image/'));if(image){event.preventDefault();setFile(image)}}}/>
         <Button type="submit" size="icon-sm" disabled={action.busy||(!text.trim()&&!file)} aria-label="Отправить"><Send/></Button>
       </div>
-    </form>
+    </form>:<Problem message={history.error||action.error}/>}
   </section>
 }

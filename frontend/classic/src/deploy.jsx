@@ -1,3 +1,4 @@
+import {useCan} from './access'
 import {useEffect,useEffectEvent,useState} from 'react'
 import {FileUp, Phone, Plus, Shield} from 'lucide-react'
 import {Button} from '@dashral/ui/components/button'
@@ -9,6 +10,8 @@ import {Check,FormActions,Problem,TextArea,useConfirm} from './ui'
 import {PageHeader} from './page-header'
 
 export function Deploy({settings,reloadSettings,reloadAccounts}) {
+  const can=useCan()
+  const phoneAllowed=can('upload.phone')
   const [phone,setPhone]=useState('')
   const [step,setStep]=useState('phone')
   const [token,setToken]=useState('')
@@ -16,7 +19,7 @@ export function Deploy({settings,reloadSettings,reloadAccounts}) {
   const [password,setPassword]=useState('')
   const [message,setMessage]=useState('')
   const action=useAction()
-  const security=useData('/api/security',15000)
+  const security=useData(can('upload.settings')?'/api/security':null,15000)
   const confirm=useConfirm()
   function reset() {setPhone('');setStep('phone');setToken('');setCode('');setPassword('')}
   function submitLogin(pasted) {
@@ -40,7 +43,7 @@ export function Deploy({settings,reloadSettings,reloadAccounts}) {
   }
 
   const handlePaste=useEffectEvent(event=>{
-    if(event.defaultPrevented||action.busy||step==='password')return
+    if(!phoneAllowed||event.defaultPrevented||action.busy||step==='password')return
     const target=event.target
     if(target instanceof HTMLElement&&target.closest('input, textarea, select, [contenteditable]')&&
       !(target instanceof HTMLInputElement&&target.name===step))return
@@ -64,7 +67,7 @@ export function Deploy({settings,reloadSettings,reloadAccounts}) {
   return <>
     <PageHeader title="Deploy" description="Подключение аккаунтов Telegram."/>
     <div className="grid items-start gap-4 xl:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)]">
-      <Card title={<span className="flex items-center gap-2"><Phone className="size-4"/>Вход по номеру</span>} description="Вставьте номер или пятизначный код через Ctrl+V, чтобы сразу отправить его.">
+      {phoneAllowed&&      <Card title={<span className="flex items-center gap-2"><Phone className="size-4"/>Вход по номеру</span>} description="Вставьте номер или пятизначный код через Ctrl+V, чтобы сразу отправить его.">
         <form className="grid gap-4" onSubmit={event=>{event.preventDefault();submitLogin()}}>
           <Input label="Телефон" type="tel" name="phone" autoComplete="tel" placeholder="+79991234567" value={phone} onChange={event=>setPhone(event.target.value.replace(/[\s()]/g,''))} required disabled={step!=='phone'}/>
           {step==='code'&&<Input label="Код из Telegram" name="code" value={code} onChange={event=>setCode(event.target.value)} autoComplete="one-time-code" inputMode="numeric" required autoFocus/>}
@@ -76,8 +79,8 @@ export function Deploy({settings,reloadSettings,reloadAccounts}) {
           <Problem message={action.error}/>
           {message&&<p className="text-sm text-muted-foreground" role="status">{message}</p>}
         </form>
-      </Card>
-      <Card title={<span className="flex items-center gap-2"><Shield className="size-4"/>Настройки подключения</span>}>
+      </Card>}
+      {can('upload.settings')&&      <Card title={<span className="flex items-center gap-2"><Shield className="size-4"/>Настройки подключения</span>}>
         <div className="grid gap-3">
           <Check checked={!!settings?.autopilot_for_new_accounts} disabled={!settings||action.busy} onChange={value=>action.run(async()=>{
             await post('/api/panel-settings',{autopilot_for_new_accounts:value});await reloadSettings()
@@ -88,10 +91,10 @@ export function Deploy({settings,reloadSettings,reloadAccounts}) {
           })}>Автоматическая защита аккаунтов</Check>
           <Problem message={security.error}/>
         </div>
-      </Card>
+      </Card>}
     </div>
-    {settings&&<DeployPhonePrefix key={settings.deploy_phone_prefix} current={settings.deploy_phone_prefix||''} reload={reloadSettings}/>}
-    <DeployImport reloadAccounts={reloadAccounts}/>
+    {can('upload.settings')&&settings&&<DeployPhonePrefix key={settings.deploy_phone_prefix} current={settings.deploy_phone_prefix||''} reload={reloadSettings}/>}
+    {can('upload.import')&&<DeployImport reloadAccounts={reloadAccounts}/>}
   </>
 }
 

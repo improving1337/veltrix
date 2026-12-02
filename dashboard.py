@@ -8,6 +8,7 @@ from pathlib import Path
 
 from aiohttp import web
 
+import panel_users
 from template_library import atomic_json_save, json_load
 
 ORDER_SERVICES = web.AppKey("dashboard_order_services", dict)
@@ -37,7 +38,7 @@ class Dashboard:
             recorded[key] = max(done, recorded.get(key, 0))
         return done
 
-    def snapshot(self, app, *, save=False):
+    def snapshot(self, app, *, save=False, user=None):
         accounts = self.accounts()
         frozen = {a.me.id if a.me else a.name for a in accounts.values()
                   if (getattr(a, 'freeze', None) or {}).get('frozen')}
@@ -59,7 +60,7 @@ class Dashboard:
         for name, service in app.get(ORDER_SERVICES, {}).items():
             for job in service.jobs.values():
                 done = self.count_order(name, job)
-                if job['status'] == 'running':
+                if job['status'] == 'running' and (user is None or user.order(job)):
                     running.append({"service": name, "title": job['title'], "done": done, "total": len(job['items'])})
         hub = app.get('automatic_hub')
         posts = []
@@ -116,7 +117,25 @@ class Dashboard:
             await asyncio.sleep(60)
 
     async def read(self, request):
-        return web.json_response(self.snapshot(request.app), headers={"Cache-Control": "no-store"})
+        user = panel_users.access(request)
+        result = self.snapshot(request.app, user=user)
+        if not user.owner:
+            from automatic_multi import channel_key
+            if not user.can("cs3bet.view"):
+                result.update(balance=None, largest=None)
+                result["series"] = [{k: v for k, v in row.items() if k not in {"balance", "largest"}}
+                                    for row in result["series"]]
+            if not user.can("overview.view"):
+                for key in ("accounts", "active", "frozen"):
+                    result.pop(key, None)
+                result["series"] = [{k: v for k, v in row.items() if k != "active"} for row in result["series"]]
+            result["posts"] = [row for row in result["posts"] if user.can("automatic.view") and
+                               user.channel(channel_key(row["channel"]))]
+            result["running"] = [row for row in result["running"] if user.can(f'orders.{row["service"]}.view')]
+            result["services"] = {name: count for name, count in result["services"].items()
+                                  if user.can(f"orders.{name}.view")}
+            result["completed"] = sum(result["services"].values())
+        return web.json_response(result, headers={"Cache-Control": "no-store"})
 
     def register(self, app):
         app.router.add_get('/api/overview', self.read)

@@ -26,6 +26,7 @@ from telethon import functions, types
 
 import dashboard
 import plan_options
+from panel_users import access
 from template_library import atomic_json_save
 
 
@@ -550,8 +551,8 @@ class ChannelJoiner:
                 "source": (j.get("extra") or {}).get("giveaway_origin") or
                           ("Автопилот" if (j.get("extra") or {}).get("giveaway_deadline") else None)}
 
-    def public_jobs(self):
-        return {"jobs": [self._pub(j) for j in self.jobs.values()]}
+    def public_jobs(self, visible=lambda job: True):
+        return {"jobs": [self._pub(j) for j in self.jobs.values() if visible(j)]}
 
 
 def register(app, get_clients, prefix="channels", joiner_cls=None):
@@ -610,6 +611,9 @@ def register(app, get_clients, prefix="channels", joiner_cls=None):
 
     async def stop(request):
         d = await body(request)
+        job = joiner.jobs.get(d.get("job_id"))
+        if job and not access(request).order(job):
+            raise web.HTTPForbidden(text="Недостаточно прав для этого заказа")
 
         async def f():
             return joiner.stop(d.get("job_id"))
@@ -617,6 +621,9 @@ def register(app, get_clients, prefix="channels", joiner_cls=None):
 
     async def skip(request):
         d = await body(request)
+        job = joiner.jobs.get(d.get("job_id"))
+        if job and not access(request).order(job):
+            raise web.HTTPForbidden(text="Недостаточно прав для этого заказа")
 
         async def f():
             return joiner.skip(d.get("job_id"))
@@ -637,7 +644,7 @@ def register(app, get_clients, prefix="channels", joiner_cls=None):
         return await run(f)
 
     async def job(request):
-        return web.json_response(joiner.public_jobs())
+        return web.json_response(joiner.public_jobs(access(request).order))
 
     app.add_routes([
         web.post(f"/api/{prefix}/plan", plan),

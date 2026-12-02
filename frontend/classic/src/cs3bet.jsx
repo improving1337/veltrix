@@ -1,3 +1,4 @@
+import {useCan} from './access'
 import {useEffect,useState} from 'react'
 import {ArrowLeft, CircleDollarSign, Coins, ExternalLink, GitBranch, RefreshCw, Trophy} from 'lucide-react'
 import {Badge} from '@dashral/ui/components/badge'
@@ -17,13 +18,14 @@ const bulkPath=root+'/bulk'
 const gameStatuses={queue:'Очередь',checking:'Проверка',sending:'Отправка',ok:'Принято',unknown:'Нужно проверить',error:'Ошибка до отправки',not_run:'Не выполнено',skipped:'Пропущено',rejected:'Отклонено',partial:'Часть принята'}
 const resumable=new Set(['error','not_run','skipped','rejected'])
 export function Cs3bet({accounts}) {
+  const can=useCan()
   const [view,setView]=useState('accounts')
   const [target,setTarget]=useState('')
   const [hideEmpty,setHideEmpty]=useState(false)
   const [promo,setPromo]=useState(false)
-  const overview=useData('/api/overview',30000)
-  const state=useData(root+'/state',5000)
-  const template=useData(root+'/template')
+  const overview=useData(can('cs3bet.view')?'/api/overview':null,30000)
+  const state=useData(can('cs3bet.view')?root+'/state':null,5000)
+  const template=useData(can('cs3bet.bet')?root+'/template':null)
   const users=connected(accounts)
   const action=useAction()
   const user=users.find(account=>account.name===target)
@@ -46,7 +48,7 @@ export function Cs3bet({accounts}) {
     {id:'account',header:'Аккаунт',accessorFn:fullName,cell:({row})=>{
       const account=row.original
       const label=<><AccountAvatar account={account}/>{fullName(account)}</>
-      return eligible.has(account.name)?
+      return eligible.has(account.name)&&(can('cs3bet.bet')||can('cs3bet.view')||can('cs3bet.rewards'))?
         <button className="flex cursor-pointer items-center gap-2 text-start font-medium hover:text-primary-text" onClick={()=>open('bet',account.name)}>{label}</button>:
         <span className="flex items-center gap-2 font-medium">{label}</span>
     }},
@@ -54,36 +56,38 @@ export function Cs3bet({accounts}) {
     {id:'balance',header:'Баланс',accessorFn:account=>account.game.balance==null?undefined:Number(account.game.balance),sortUndefined:'last',cell:({getValue})=>num(getValue())},
     {id:'access',header:'Статус',accessorFn:account=>account.frozen?'Заморожен':!account.connected?'Отключён':'Доступен'},
     {id:'checked',header:'Проверено (МСК)',accessorFn:account=>account.game.ts,cell:({getValue})=>moscow(getValue())},
-    {id:'actions',header:'Действия',cell:({row})=>eligible.has(row.original.name)?<FormActions><Button variant="outline" size="sm" onClick={()=>open('bet',row.original.name)}>Ставка</Button>
-      <Button variant="outline" size="sm" disabled={action.busy} title="Открыть Mini App" onClick={()=>miniApp(row.original)}><ExternalLink/>Mini App</Button></FormActions>:null},
+    {id:'actions',header:'Действия',cell:({row})=>eligible.has(row.original.name)?<FormActions>{can('cs3bet.bet')&&<Button variant="outline" size="sm" onClick={()=>open('bet',row.original.name)}>Ставка</Button>}
+      {can('cs3bet.miniapp')&&<Button variant="outline" size="sm" disabled={action.busy} title="Открыть Mini App" onClick={()=>miniApp(row.original)}><ExternalLink/>Mini App</Button>}</FormActions>:null},
   ]
-  if(view==='bulk')return <BulkBets users={users} selected={target} setSelected={setTarget} back={()=>setView('accounts')}/>
-  if(view==='bet'||view==='template')return <BetDesk key={view+target} view={view} users={users} selected={user} template={template} change={setTarget}
+  if(view==='bulk'&&can('cs3bet.bulk'))return <BulkBets users={users} selected={target} setSelected={setTarget} back={()=>setView('accounts')}/>
+  if(view==='bet'&&(can('cs3bet.view')||can('cs3bet.bet')||can('cs3bet.rewards'))||view==='template'&&can('cs3bet.bet'))return <BetDesk key={view+target} view={view} users={users} selected={user} template={template} change={setTarget}
     back={()=>setView('accounts')} refresh={state.reload}/>
   return <>
     <PageHeader title="CS3BET" description="Виртуальные монеты, счета и ставки аккаунтов.">
-      <Button variant="outline" disabled={!users.length} onClick={()=>setPromo(true)}>Промокод</Button>
-      <Button variant="outline" disabled={!users.length} onClick={()=>open('template')}>Шаблон</Button>
-      <Button disabled={!users.length} onClick={()=>open('bulk')}><GitBranch/>Вилка</Button>
+      {can('cs3bet.promo')&&<Button variant="outline" disabled={!users.length} onClick={()=>setPromo(true)}>Промокод</Button>}
+      {can('cs3bet.bet')&&<Button variant="outline" disabled={!users.length} onClick={()=>open('template')}>Шаблон</Button>}
+      {can('cs3bet.bulk')&&<Button disabled={!users.length} onClick={()=>open('bulk')}><GitBranch/>Вилка</Button>}
     </PageHeader>
     <Problem message={action.error||overview.error||state.error}/>
-    <div className="grid gap-4 sm:grid-cols-2">
+    {can('cs3bet.view')&&<><div className="grid gap-4 sm:grid-cols-2">
       <MetricCard label="Общий баланс" value={overview.data?.balance??null} icon={<Coins/>} locale="ru-RU"/>
       <MetricCard label="Наибольший баланс" value={overview.data?.largest??null} icon={<Trophy/>} locale="ru-RU"/>
     </div>
-    <History data={overview.data} type="balance"/>
+    <History data={overview.data} type="balance"/></>}
     <Card title="Аккаунты CS3BET" description={`Всего: ${accounts.length} · доступны для действий: ${users.length}`} action={<Button variant="outline" size="sm" onClick={state.reload}><RefreshCw/>Обновить</Button>}>
       <div className="mb-3"><Check checked={hideEmpty} onChange={setHideEmpty}>Скрыть нулевой баланс</Check></div>
       <SortableTable columns={columns} data={rows} getRowId={account=>account.name} autoResetPage={false} emptyMessage="Нет аккаунтов"/>
     </Card>
-    {promo&&<Promo users={users} close={()=>setPromo(false)}/>}
+    {promo&&can('cs3bet.promo')&&<Promo users={users} close={()=>setPromo(false)}/>}
   </>
 }
 
 function BetDesk({view,users,selected,template,change,back,refresh}) {
+  const can=useCan()
   const name=selected?.name
   const path=name?'/'+url(name):null
-  const matches=useData(path?root+'/matches'+path:null)
+  const showMatches=can('cs3bet.view')||can('cs3bet.bet')
+  const matches=useData(path&&showMatches?root+'/matches'+path:null)
   const [choices,setChoices]=useState({})
   const [stake,setStake]=useState('')
   const [note,setNote]=useState('')
@@ -91,8 +95,8 @@ function BetDesk({view,users,selected,template,change,back,refresh}) {
   const action=useAction()
   const confirm=useConfirm()
   const templateMode=view==='template'
-  const rewards=useData(extra==='rewards'&&path?root+'/rewards'+path:null)
-  const expresses=useData(extra==='stats'&&path?root+'/express-stats'+path:null)
+  const rewards=useData((can('cs3bet.view')||can('cs3bet.rewards'))&&extra==='rewards'&&path?root+'/rewards'+path:null)
+  const expresses=useData(can('cs3bet.view')&&extra==='stats'&&path?root+'/express-stats'+path:null)
   useEffect(()=>{
     if(templateMode&&template.data)setChoices(Object.fromEntries(template.data.legs.map(leg=>[leg.match_id,leg.side])))
   },[templateMode,template.data])
@@ -103,6 +107,7 @@ function BetDesk({view,users,selected,template,change,back,refresh}) {
   const total=legs.reduce((value,leg)=>value*Number(leg.odds),1)
   const ready=legs.length>0&&total>1&&total<=30
   function submit(useBalance=false) {
+    if(!can('cs3bet.bet'))return
     action.run(async()=>{
       if(!templateMode&&!await confirm({title:'Отправить ставку?',text:`${fullName(selected)} · ${useBalance?'доступный баланс, не более 50 000':num(stake)} монет · ×${num(total)}`}))return
       if(templateMode) {
@@ -117,10 +122,10 @@ function BetDesk({view,users,selected,template,change,back,refresh}) {
   return <>
     <PageHeader title={templateMode?'Шаблон ставок':'Новая ставка'} description={selected?fullName(selected):'Выберите аккаунт'}>
       <Button variant="outline" onClick={back}><ArrowLeft/>CS3BET</Button>
-      <Button variant="outline" disabled={!path} onClick={matches.reload}><RefreshCw/>Матчи</Button>
+      {showMatches&&<Button variant="outline" disabled={!path} onClick={matches.reload}><RefreshCw/>Матчи</Button>}
     </PageHeader>
     <div className="grid gap-4 xl:grid-cols-[minmax(0,1.6fr)_minmax(0,1fr)]">
-      <Card title="Доступные матчи" description="Выберите по одному исходу в каждом матче.">
+      {showMatches&&<Card title="Доступные матчи" description="Выберите по одному исходу в каждом матче.">
         <div className="grid gap-3">
           <AccountPicker items={users} value={name||''} onChange={change}/>
           <Problem message={matches.error}/>
@@ -137,9 +142,9 @@ function BetDesk({view,users,selected,template,change,back,refresh}) {
                 })}>{team} · ×{num(odds)}</Button>)}</div>
           </div>)}
         </div>
-      </Card>
+      </Card>}
       <div className="grid content-start gap-4">
-        <Card title={templateMode?'Шаблон':'Купон'} description={legs.length?`${legs.length} исходов · ×${num(total)}`:'Выберите исходы'}>
+        {can('cs3bet.bet')&&<Card title={templateMode?'Шаблон':'Купон'} description={legs.length?`${legs.length} исходов · ×${num(total)}`:'Выберите исходы'}>
           <div className="grid gap-3">
             {!templateMode&&<>
               <Input label="Сумма, игровых монет" type="number" min={100} max={50000} step="0.01" value={stake} onChange={event=>setStake(event.target.value)}/>
@@ -153,9 +158,9 @@ function BetDesk({view,users,selected,template,change,back,refresh}) {
               {!templateMode&&<Button variant="outline" disabled={!ready||action.busy} onClick={()=>submit(true)}>На доступный баланс</Button>}
             </FormActions>
           </div>
-        </Card>
-        {!templateMode&&path&&<Card title="Данные аккаунта">
-          <FormActions><Button variant="outline" size="sm" onClick={()=>setExtra('rewards')}>Награды</Button><Button variant="outline" size="sm" onClick={()=>setExtra('stats')}>Экспрессы</Button></FormActions>
+        </Card>}
+        {!templateMode&&path&&(can('cs3bet.rewards')||can('cs3bet.view'))&&<Card title="Данные аккаунта">
+          <FormActions><Button variant="outline" size="sm" onClick={()=>setExtra('rewards')}>Награды</Button>{can('cs3bet.view')&&<Button variant="outline" size="sm" onClick={()=>setExtra('stats')}>Экспрессы</Button>}</FormActions>
           <div className="mt-3"><Problem message={rewards.error||expresses.error}/></div>
           {extra==='stats'&&expresses.data&&<p className="text-sm text-muted-foreground">Активные экспрессы: {expresses.data.count??'—'} · возможная выплата: {num(expresses.data.potential)}</p>}
           {extra==='rewards'&&rewards.data&&<Rewards path={path} data={rewards.data} refresh={rewards.reload}/>}
@@ -166,17 +171,18 @@ function BetDesk({view,users,selected,template,change,back,refresh}) {
 }
 
 function Rewards({path,data,refresh}) {
+  const can=useCan()
   const action=useAction()
   const [note,setNote]=useState('')
   const entries=[['daily','Дневная',data.state?.daily?.claimable],['wheel','Колесо',data.state?.wheel?.available]]
   return <div className="grid gap-2 pt-3">
     {entries.map(([key,label,available])=><div className="flex flex-wrap items-center justify-between gap-2 text-sm" key={key}><span>{label}</span>
-      <Button variant="outline" size="sm" disabled={action.busy||!available} onClick={()=>action.run(async()=>{
+      {can('cs3bet.rewards')&&<Button variant="outline" size="sm" disabled={action.busy||!available} onClick={()=>action.run(async()=>{
         const result=await post(root+'/rewards'+path+'/collect',{[key]:true})
         if(result.error||result.rate_limited)throw new Error(result.error||'Достигнут лимит запросов')
         setNote(Object.values(result.results||{}).map(item=>item.message||item.text||String(item)).join(' · ')||'Проверка завершена')
         await refresh()
-      })}>Получить</Button>
+      })}>Получить</Button>}
     </div>)}
     <Problem message={action.error||data.error}/>{note&&<p className="text-xs text-muted-foreground">{note}</p>}
   </div>
