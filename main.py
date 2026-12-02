@@ -31,8 +31,10 @@ from telethon.errors import (BotResponseTimeoutError, ChannelPrivateError, Flood
 from telethon.tl.functions.channels import JoinChannelRequest
 from telethon.tl.functions.users import GetFullUserRequest
 
+import cloudflare_tunnel
 import dashboard
 import channels
+from automatic import env_value
 import automatic_multi
 import cs3bet
 import multi
@@ -3334,7 +3336,11 @@ async def main():
 
     PANEL_PASSWORD = load_password()
     PASSWORD_FILE.chmod(0o600)
-    app = web.Application(middlewares=[auth_mw, error_mw], client_max_size=15 * 1024 * 1024)
+    tunnel_token = env_value("CLOUDFLARED_TOKEN", BASE_DIR)
+    tunnel_only = bool(tunnel_token) and env_value("CLOUDFLARED_LOCAL_ONLY", BASE_DIR) != "0"
+    app = web.Application(middlewares=[cloudflare_tunnel.origin_scheme, auth_mw, error_mw],
+                          client_max_size=15 * 1024 * 1024)
+    app[cloudflare_tunnel.TRUST_LOCAL_PROXY] = bool(tunnel_token)
     updater = panel_update.PanelUpdate(BASE_DIR, stop)
     updater.register(app)
     app[dashboard.ORDER_SERVICES] = {}
@@ -3522,10 +3528,16 @@ async def main():
     app.on_shutdown.append(stop_http_background)
     runner = web.AppRunner(app, shutdown_timeout=3)
     await runner.setup()
-    await web.TCPSite(runner, HOST, PORT).start()
+    listen_host = "127.0.0.1" if tunnel_only else HOST
+    await web.TCPSite(runner, listen_host, PORT).start()
+    tunnel_task = (asyncio.create_task(cloudflare_tunnel.run_tunnel(BASE_DIR, tunnel_token, PORT),
+                                       name="cloudflare-tunnel") if tunnel_token else None)
     panel_update.signal_ready(BASE_DIR)
-    print(f"\n[2] Веб-панель слушает {HOST}:{PORT}", flush=True)
-    print("    Открывай её по адресу и порту, назначенным в разделе Network/Allocations Pterodactyl.", flush=True)
+    print(f"\n[2] Веб-панель слушает {listen_host}:{PORT}", flush=True)
+    if tunnel_only:
+        print("    Доступ к панели через опубликованный домен Cloudflare Tunnel.", flush=True)
+    else:
+        print("    Открывай её по адресу и порту, назначенным в разделе Network/Allocations Pterodactyl.", flush=True)
     print(f"    Логин: {PANEL_USER}. Пароль хранится в {PASSWORD_FILE.name}", flush=True)
     # Start Telegram connections only AFTER the HTTP socket is listening.
     # A slow/unreachable Telegram data centre cannot make the panel unavailable.
@@ -3545,8 +3557,12 @@ async def main():
         await stop.wait()
     finally:
         print("[STOP] Останавливаю панель.", flush=True)
-        retry_task.cancel()
-        await asyncio.gather(retry_task, return_exceptions=True)
+        tasks = [retry_task]
+        if tunnel_task:
+            tasks.append(tunnel_task)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
         if connect_task:
             connect_task.cancel()
             await asyncio.gather(connect_task, return_exceptions=True)

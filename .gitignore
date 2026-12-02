@@ -32,3 +32,7 @@ gmail-credentials.env
 client_secret_*.json
 
 frontend/**/node_modules/
+
+# Optional host-specific Cloudflare Tunnel connector.
+/cloudflared
+/cloudflared.exe
