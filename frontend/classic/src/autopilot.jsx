@@ -372,18 +372,39 @@ function TestPost({channels,initialId,close}) {
   const [text,setText]=useState('')
   const [button,setButton]=useState('none')
   const [result,setResult]=useState(null)
+  const [count,setCount]=useState('')
+  const [job,setJob]=useState(null)
   const action=useAction()
+  const confirm=useConfirm()
+  const plan=result?.plan
+  const canLaunch=plan?.launch_link&&Number.isInteger(Number(count))&&Number(count)>=1&&Number(count)<=plan.available
+  const path='/api/automatic/channels/'+url(channel)+'/test-post'
+  function edit(set,value){set(value);setResult(null);setJob(null)}
+  function launch(){
+    action.run(async()=>{
+      if(!await confirm({title:'Запустить участие в розыгрыше?',text:`Аккаунтов с меткой «Публичный» — ${count}. Заказ появится в «Услугах».`,label:'Запустить'}))return
+      const response=await post(path+'/start',{link:plan.launch_link,count:Number(count)})
+      setJob(response.job)
+    })
+  }
   return <Dialog open size="xl" title="Тест поста" description="Предпросмотр анализа и действий по условиям розыгрыша."
     onOpenChange={open=>{if(!open)close()}} form={{onSubmit:event=>{
       event.preventDefault()
-      action.run(async()=>setResult(await post('/api/automatic/channels/'+url(channel)+'/test-post',{link,text,button})))
-    }}} footer={<Button type="submit" disabled={action.busy||!(link.trim()||text.trim())}>Проверить пост</Button>}>
+      action.run(async()=>{
+        setResult(null);setJob(null)
+        const inspected=await post(path,{link,text,button})
+        setResult(inspected);setCount(String(inspected.plan?.accounts||''))
+      })
+    }}} footer={<>
+      <Button type="submit" variant={plan?.launch_link?'outline':'solid'} disabled={action.busy||!(link.trim()||text.trim())}>Проверить пост</Button>
+      {plan?.launch_link&&<Button type="button" disabled={action.busy||!canLaunch||!!job} onClick={launch}>Запустить</Button>}
+    </>}>
     <div className="grid gap-4">
-      <Picker label="Настройки канала" items={channels.map(item=>[item.id,name(item.channel)])} value={channel} onValueChange={setChannel}/>
-      <Input label="Ссылка на публикацию" placeholder="https://t.me/channel/123" value={link} onChange={event=>setLink(event.target.value)}/>
+      <Picker label="Настройки канала" items={channels.map(item=>[item.id,name(item.channel)])} value={channel} disabled={action.busy} onValueChange={value=>edit(setChannel,value)}/>
+      <Input label="Ссылка на публикацию" placeholder="https://t.me/channel/123" value={link} disabled={action.busy} onChange={event=>edit(setLink,event.target.value)}/>
       {!link.trim()&&<>
-        <TextArea label="Текст публикации" rows={5} value={text} onChange={event=>setText(event.target.value)}/>
-        <Picker label="Кнопка под постом" items={[[ 'none','Без кнопки'],['link','Ссылка'],['action','Кнопка с действием']]} value={button} onValueChange={setButton}/>
+        <TextArea label="Текст публикации" rows={5} value={text} disabled={action.busy} onChange={event=>edit(setText,event.target.value)}/>
+        <Picker label="Кнопка под постом" items={[[ 'none','Без кнопки'],['link','Ссылка'],['action','Кнопка с действием']]} value={button} disabled={action.busy} onValueChange={value=>edit(setButton,value)}/>
       </>}
       <Problem message={action.error}/>
       {result&&<>
@@ -393,6 +414,9 @@ function TestPost({channels,initialId,close}) {
         {result.plan&&<section className="grid gap-2 rounded-lg border border-divider p-3 text-sm">
           <h3 className="font-medium">{result.plan.service} · {num(result.plan.accounts)} аккаунтов «Публичный»</h3>
           <p className="text-muted-foreground">Расписание «Реалистик» до {moscow(result.plan.deadline)} МСК</p>
+          {plan.launch_link&&<Input label="Число аккаунтов" type="number" min={1} max={plan.available} step={1} value={count} disabled={action.busy||!!job||!plan.available}
+            description={`Доступно с меткой «Публичный» — ${num(plan.available)}`} onChange={event=>setCount(event.target.value)}/>}
+          {job&&<p role="status">Заказ {job.seq?'#'+job.seq:''} · {num(job.accounts)} аккаунтов. <a className="underline" href={'#orders?job='+url('multi:'+job.id)}>Открыть в услугах</a></p>}
           <ol className="grid list-decimal gap-2 ps-5">{result.plan.steps.map((step,index)=><li key={index}>
             <p>{step.service} · {step.post||step.channel}</p>
             {step.subscribe.length>0&&<p>Подписаться на {step.subscribe.join(', ')}.</p>}
@@ -423,6 +447,7 @@ function PostDetail({post,close}) {
         {post.giveaway.status==='queued'?'Розыгрыш · создан заказ «Уч» · аккаунтов: '+post.giveaway.account_count:
           post.giveaway.status==='pending'?'Розыгрыш · подготавливается заказ «Уч»':'Розыгрыш · '+post.giveaway.note}
         {post.giveaway.deadline&&' · до '+moscow(post.giveaway.deadline)+' МСК'}
+        {post.giveaway.order_id&&<> · <a className="underline" href={'#orders?job='+url('multi:'+post.giveaway.order_id)}>Открыть в услугах</a></>}
         {!!post.giveaway.related_count&&' · связанных розыгрышей: '+post.giveaway.related_count}
         {post.giveaway.schedule_deadline&&' · дедлайн цепочки '+moscow(post.giveaway.schedule_deadline)+' МСК'}
       </p>}

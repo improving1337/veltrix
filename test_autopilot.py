@@ -311,6 +311,28 @@ class AutopilotTests(unittest.IsolatedAsyncioTestCase):
         mon.giveaway_order.assert_not_awaited()
         dispatch.assert_not_awaited()
 
+    async def test_launch_from_post_uses_selected_count_and_shared_giveaway_order(self):
+        mon = self.monitor
+        post = self.message(15, 'Подписаться на @sponsor\nНажать кнопку ❤️\nИтоги через 1 день')
+        post.reply_markup = types.ReplyInlineMarkup([types.KeyboardInlineButtonRow([
+            types.KeyboardInlineButton('❤️', types.InlineButtonTypeCallback(b'entry')),
+        ])])
+        self.clients = {'reader': SimpleNamespace(get_messages=AsyncMock(return_value=post))}
+        link = 'https://t.me/example/15'
+        order_id = mon.giveaway_order_id(link)
+        mon.giveaway_order = AsyncMock(return_value={'id': order_id, 'items': [{}, {}], 'seq': 54})
+        with (patch('automatic.utc_now', return_value=self.now),
+              patch.object(mon, 'analyze', AsyncMock()) as analyze):
+            invalid = await mon.test_post(_JsonRequest({'text': 'test', 'count': 2}), launch=True)
+            response = await mon.test_post(_JsonRequest({'link': link, 'count': 2}), launch=True)
+        self.assertEqual(invalid.status, 400)
+        self.assertEqual(json.loads(response.text)['job'], {'id': order_id, 'seq': 54, 'accounts': 2})
+        arguments = mon.giveaway_order.await_args
+        self.assertEqual(arguments.args[:3], (order_id, link, ['@sponsor']))
+        self.assertEqual(arguments.args[6], 2)
+        self.assertTrue(arguments.kwargs['exact_count'])
+        analyze.assert_not_awaited()
+
     async def test_album_creates_one_post_and_uses_its_caption(self):
         first = self.message(10, '')
         caption = self.message(11, 'Текст альбома')

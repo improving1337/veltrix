@@ -225,6 +225,9 @@ class Hub:
     async def test_post(self, request):
         return await self.lookup(request.match_info['id']).test_post(request)
 
+    async def launch_test_post(self, request):
+        return await self.lookup(request.match_info['id']).test_post(request, launch=True)
+
     async def start_all(self, request):
         failures = {}
         for ident in list(self.order):
@@ -274,6 +277,7 @@ def register(app, clients, directory, account_ids=None, preferences=None,
     app.router.add_post('/api/automatic/channels/{id}/schedule', hub.channel_schedule)
     app.router.add_post('/api/automatic/channels/{id}/preview-views', hub.preview_views)
     app.router.add_post('/api/automatic/channels/{id}/test-post', hub.test_post)
+    app.router.add_post('/api/automatic/channels/{id}/test-post/start', hub.launch_test_post)
     app.router.add_post('/api/automatic/channels/{id}/subscribers', hub.refresh_subscribers)
     app.router.add_post('/api/automatic/channels/{id}/preview-reaction-prompt', hub.preview_reaction_prompt)
     app.router.add_post('/api/automatic/start-all', hub.start_all)

@@ -86,7 +86,7 @@ function App() {
     accounts:<Profiles key={JSON.stringify(parameters)} navigate={navigate} parameters={parameters} settings={settings} query={accounts}/>,
     upload:<Deploy settings={settings} reloadSettings={preferences.reload} reloadAccounts={accounts.reload}/>,
     messages:<Inbox accounts={items} inbox={inbox} russianOnly={!!settings?.inbox_russian_only}/>,
-    orders:<Orders/>,
+    orders:<Orders key={parameters.job||''} initialSelection={parameters.job}/>,
     automatic:<Autopilot/>,
     cs3bet:settings?.cs3bet_enabled===true?<Cs3bet accounts={items}/>:<Overview navigate={navigate}/>,
     scenarios:<Scenarios key={JSON.stringify(parameters)} parameters={parameters}/>,

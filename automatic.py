@@ -1443,6 +1443,10 @@ class Monitor:
             await visit(link, parse_timestamp(entry['deadline']))
         return dependencies
 
+    @staticmethod
+    def giveaway_order_id(link):
+        return hashlib.sha256(("giveaway:" + link.lower()).encode()).hexdigest()[:32]
+
     async def queue_giveaways(self, reader=None):
         if not self.giveaway_order:
             return
@@ -1461,7 +1465,7 @@ class Monitor:
                 self.save()
                 continue
             link = f"{channel}/{post['post_id']}"
-            order_id = hashlib.sha256(("giveaway:" + link.lower()).encode()).hexdigest()[:32]
+            order_id = self.giveaway_order_id(link)
             try:
                 dependencies = (await self.giveaway_dependencies(reader or self.client(random_reader=True), link, entry)
                                 if entry.get('related') else [])
@@ -2131,7 +2135,7 @@ class Monitor:
             raise web.HTTPBadRequest(text=json.dumps({'error': 'Проверьте настройки реакций'}, ensure_ascii=False), content_type='application/json')
         return web.json_response({'prompt': reaction_system_prompt(allowed, count, guidance, payload.get('poll') is True)})
 
-    async def test_post(self, request):
+    async def test_post(self, request, *, launch=False):
         from multi import giveaway_subscriptions
         from posts import parse_post_link
 
@@ -2141,6 +2145,11 @@ class Monitor:
         link = str(payload.get('link') or '').strip()
         text = str(payload.get('text') or '').strip()
         simulate = payload.get('button', 'none')
+        count = payload.get('count')
+        if launch and (not link or type(count) is not int or count < 1):
+            return web.json_response({'error': 'Укажите ссылку на пост и число аккаунтов'}, status=400)
+        if launch and not self.giveaway_order:
+            return web.json_response({'error': 'Услуга участия недоступна'}, status=503)
         now = utc_now()
         reader = None
         try:
@@ -2180,6 +2189,15 @@ class Monitor:
             except (ValueError, RuntimeError) as exc:
                 entry.update(status='skipped', note=str(exc))
             else:
+                if launch:
+                    try:
+                        job = await self.giveaway_order(self.giveaway_order_id(link), link, entry['channels'],
+                                                        deadline.timestamp(), entry['heart'], linked, count,
+                                                        invite_aliases=entry.get('invite_aliases'), exact_count=True)
+                    except (ValueError, RuntimeError) as exc:
+                        return web.json_response({'error': str(exc)}, status=400)
+                    return web.json_response({'job': {'id': job['id'], 'seq': job.get('seq'),
+                                                      'accounts': len(job['items'])}})
                 root = {**entry, 'link': link, 'deadline': deadline.timestamp()}
                 subscriptions = giveaway_subscriptions(channel.rsplit('/', 1)[-1], entry['channels'], linked,
                                                        entry.get('invite_aliases'))
@@ -2195,7 +2213,10 @@ class Monitor:
                 limit = settings['giveaway_limit']
                 plan = {'service': ' и '.join(services), 'steps': steps,
                         'accounts': min(limit, available) if limit else available, 'limit': limit,
+                        'available': available, 'launch_link': link if self.giveaway_order else None,
                         'deadline': min([deadline.timestamp(), *(node['deadline'] for node in linked)])}
+        if launch:
+            return web.json_response({'error': (entry or {}).get('note', 'В посте нет доступного розыгрыша')}, status=400)
         await self.analyze(sample['post_id'], test_post=sample, test_channel=channel)
         kind = sample.get('button_kind') or ('giveaway' if entry else (sample.get('suggestion') or {}).get('post_kind', 'news'))
         result = {'kind': kind,

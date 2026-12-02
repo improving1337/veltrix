@@ -149,6 +149,12 @@ class MultiJoiner(ChannelJoiner):
         for k in [k for k, v in self.plans.items() if time.time() - v["created"] > 600]:
             self.plans.pop(k, None)
         alive = await self.eligible(extra)
+        if extra.get("giveaway_deadline"):
+            identities = self.account_ids()
+            unique_accounts = {}
+            for name, client in alive.items():
+                unique_accounts.setdefault(identities.get(name) or name, (name, client))
+            alive = dict(unique_accounts.values())
         if not alive:
             raise ValueError("Нет подключённых аккаунтов")
 
@@ -237,7 +243,7 @@ class MultiJoiner(ChannelJoiner):
                 extra["reaction_accounts"] = reaction_accounts(plan["items"], percent)
         return await super().start(plan_id)
 
-    async def start_giveaway(self, order_id, link, channels, deadline, heart, dependencies=(), account_limit=0, *, invite_aliases=None):
+    async def start_giveaway(self, order_id, link, channels, deadline, heart, dependencies=(), account_limit=0, *, invite_aliases=None, exact_count=False):
         if order_id in self.jobs:
             return self.jobs[order_id]
         requirements = [{"link": entry["link"], "key": parse_post_link(entry["link"])[1],
@@ -260,11 +266,14 @@ class MultiJoiner(ChannelJoiner):
             "giveaway_deadline": deadline, "giveaway_heart": heart,
         })
         plan = self.plans.pop(result["id"])
+        if exact_count and len(plan["items"]) != account_limit:
+            raise ValueError(f'Доступно аккаунтов «Публичный»: {len(plan["items"])}')
         if order_id in self.jobs:
             return self.jobs[order_id]
         plan["id"] = order_id
         plan["extra"].update(giveaway_deadline=deadline, giveaway_heart=heart,
-                             giveaway_dependencies=requirements, giveaway_subscriptions=True)
+                             giveaway_dependencies=requirements, giveaway_subscriptions=True,
+                             giveaway_origin="Тест поста" if exact_count else "Автопилот")
         self.plans[order_id] = plan
         await self.start(order_id)
         return self.jobs[order_id]
@@ -326,13 +335,20 @@ class MultiJoiner(ChannelJoiner):
                 stop_all = True   # Telegram просит подождать — остальные шаги этого аккаунта не делаем
             it["note"] = " · ".join(notes)
 
-        async def pause():
+        async def pause(low=0.7, high=2.0):
             """Небольшая пауза между шагами; True — задачу остановили."""
             try:
-                await asyncio.wait_for(job["stop"].wait(), random.uniform(0.7, 2.0))
+                await asyncio.wait_for(job["stop"].wait(), random.uniform(low, high))
                 return True
             except asyncio.TimeoutError:
                 return False
+
+        async def after_join():
+            return await pause(3.0, 4.0)
+
+        async def wait_short_flood(seconds):
+            minimum = max(3.0, seconds + .1)
+            return await pause(minimum, max(4.0, minimum))
 
         async def enter_dependencies():
             for entry in extra.get("giveaway_dependencies", []):
@@ -362,7 +378,9 @@ class MultiJoiner(ChannelJoiner):
                 break
             it["note"] = f"подписывается ({i + 1}/{len(chans)})…"
             required_source = not posts and not extra.get("giveaway_subscriptions") and i == 0
-            join_extra = {**extra, "require_membership": True} if required_source or giveaway_entry else extra
+            join_extra = {**extra, "after_join": after_join, "wait_short_flood": wait_short_flood}
+            if required_source or giveaway_entry:
+                join_extra["require_membership"] = True
             identity = (ch["kind"], ch["key"].lower() if ch["kind"] == "public" else ch["key"])
             state, note = (("ok", "уже в канале") if identity in joined_targets
                            else await ChannelJoiner._join(client, ch["kind"], ch["key"], join_extra))

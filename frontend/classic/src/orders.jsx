@@ -39,16 +39,17 @@ function useOrders() {
   return {...state,reload}
 }
 
-export function Orders() {
+export function Orders({initialSelection}) {
   const orders=useOrders()
   const [form,setForm]=useState(false)
-  const [selection,setSelection]=useState('')
+  const [selection,setSelection]=useState(initialSelection)
   const detail=orders.data.find(order=>orderKey(order)===selection)
   if(form)return <OrderForm cancel={()=>setForm(false)} started={(id,service)=>{setForm(false);setSelection(service+':'+id);orders.reload()}}/>
   if(detail)return <JobDetails order={detail} back={()=>setSelection('')} reload={orders.reload}/>
   const columns=[
     {id:'id',header:'Заказ',accessorFn:order=>order.seq??order.id,cell:({row})=><Button size="sm" variant="ghost" className="font-semibold" onClick={()=>setSelection(orderKey(row.original))}>#{row.original.seq||row.original.id.slice(0,7)}</Button>},
     {id:'service',header:'Услуга',accessorFn:job=>services[job.service]||job.service},
+    {accessorKey:'source',header:'Источник',cell:({getValue})=>getValue()||'Услуги'},
     {accessorKey:'link',header:'Ссылка'},
     {accessorKey:'status',header:'Статус',cell:({getValue})=>statusBadge(getValue())},
     {id:'progress',header:'Выполнение',accessorFn:confirmed,cell:({row})=>{

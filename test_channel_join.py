@@ -3,6 +3,7 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+from telethon.errors import FloodWaitError
 from telethon.tl import functions, types
 
 import channels
@@ -33,6 +34,25 @@ class JoinViewsTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsInstance(request, functions.messages.GetMessagesViewsRequest)
             self.assertTrue(request.increment)
             self.assertEqual(request.id, expected)
+
+    async def test_short_flood_wait_retries_subscription_then_pauses_before_views(self):
+        peer = channel(10, 'Новости', broadcast=True, access_hash=100)
+        client = AsyncMock(side_effect=[FloodWaitError(None, capture=3), SimpleNamespace(chats=[peer])])
+        calls = []
+        async def wait(seconds):
+            calls.append(('flood', seconds))
+            return False
+        async def after():
+            calls.append(('joined', client.await_count))
+            return False
+        async def views(*args):
+            calls.append(('views', client.await_count))
+            return 0
+        with patch.object(channels, 'view_after_join', new=views):
+            result = await channels.ChannelJoiner._join(client, 'invite', 'invitation',
+                                                         {'wait_short_flood': wait, 'after_join': after})
+        self.assertEqual(result, ('ok', 'вошёл'))
+        self.assertEqual(calls, [('flood', 3), ('joined', 2), ('views', 2)])
 
     async def test_optional_view_failure_keeps_successful_join(self):
         peer = channel(10, 'Новости', broadcast=True, access_hash=100)

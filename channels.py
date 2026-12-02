@@ -456,13 +456,27 @@ class ChannelJoiner:
     async def _join(client, kind, key, extra=None):
         from telethon.tl.functions.channels import JoinChannelRequest
         from telethon.tl.functions.messages import ImportChatInviteRequest
+        extra = extra or {}
         try:
-            peer = await client.get_entity(key) if kind != "invite" else None
-            request = ImportChatInviteRequest(key) if kind == "invite" else JoinChannelRequest(peer)
-            if await plan_options.wait_before_action(extra):
-                return "skip", "остановлено"
-            result = await client(request)
-            count = await view_after_join(client, result, peer, extra)
+            for attempt in range(2):
+                try:
+                    if await plan_options.wait_before_action(extra):
+                        return "skip", "остановлено"
+                    peer = await client.get_entity(key) if kind != "invite" else None
+                    request = ImportChatInviteRequest(key) if kind == "invite" else JoinChannelRequest(peer)
+                    if await plan_options.wait_before_action(extra):
+                        return "skip", "остановлено"
+                    result = await client(request)
+                    break
+                except Exception as exc:
+                    wait = extra.get("wait_short_flood")
+                    seconds = getattr(exc, "seconds", None)
+                    if attempt or not wait or type(exc).__name__ != "FloodWaitError" or not isinstance(seconds, int) or not 0 <= seconds <= 4:
+                        raise
+                    if await wait(seconds):
+                        return "skip", "остановлено"
+            pause = extra.get("after_join")
+            count = 0 if pause and await pause() else await view_after_join(client, result, peer, extra)
             if count:
                 return "ok", f"вошёл · просмотрено постов: {count}"
             return "ok", "вошёл"
@@ -532,7 +546,9 @@ class ChannelJoiner:
         return {"id": j["id"], "link": j["link"], "title": j["title"], "status": j["status"],
                 "total": j["total"], "items": items, "error": j.get("error"),
                 "seq": j.get("seq"), "service": j.get("service", ""), "started": j.get("started"), "now": now,
-                "finish_at": j.get("finish_at")}
+                "finish_at": j.get("finish_at"),
+                "source": (j.get("extra") or {}).get("giveaway_origin") or
+                          ("Автопилот" if (j.get("extra") or {}).get("giveaway_deadline") else None)}
 
     def public_jobs(self):
         return {"jobs": [self._pub(j) for j in self.jobs.values()]}
