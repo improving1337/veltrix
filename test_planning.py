@@ -397,6 +397,14 @@ class EligibilityTests(unittest.IsolatedAsyncioTestCase):
             await capped['task']
         self.assertEqual(len(capped['items']), 1)
         self.assertIn(capped['items'][0]['account'], ('one', 'two'))
+        self.assertEqual(capped['extra']['giveaway_deadline'], deadline)
+        now = time.time()
+        with (patch.object(joiner, '_run', AsyncMock()), patch('multi.random.randrange', return_value=99),
+              patch('multi.time.time', return_value=now)):
+            long = await joiner.start_giveaway('long', 'https://t.me/example/12', [], now + 3 * 86400, True)
+            await long['task']
+        self.assertEqual(long['extra']['giveaway_deadline'], now + 86400)
+        self.assertLess(long['finish_at'], now + 86400)
 
     async def test_subentry_subscribes_and_visits_posts_in_order(self):
         accounts = {'a': client()}

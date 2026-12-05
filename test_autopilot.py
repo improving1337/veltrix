@@ -109,6 +109,45 @@ class AutopilotTests(unittest.IsolatedAsyncioTestCase):
     def message(self, ident, text):
         return SimpleNamespace(id=ident, message=text, date=self.now)
 
+    async def test_compact_giveaway_deadline_is_independent_of_the_one_day_schedule(self):
+        from giveaway import giveaway_deadline
+
+        published = datetime(2026, 12, 5, 12, tzinfo=automatic.MOSCOW)
+        deadline = datetime(2026, 12, 10, 22, tzinfo=automatic.MOSCOW)
+        text = 'Розыгрыш\nНажать кнопку ❤️\n⏱Итоги 10.12.22:00⏱'
+        self.assertEqual(giveaway_deadline(text, published), deadline)
+        self.assertEqual(giveaway_deadline('Итоги 10.12.22', published).year, 2022)
+        self.assertEqual(giveaway_deadline('Итоги 10.12.2026 в 22:00', published), deadline)
+        message = self.message(38, text)
+        message.date = published
+        message.reply_markup = types.ReplyInlineMarkup([types.KeyboardInlineButtonRow([
+            types.KeyboardInlineButton('❤️', types.InlineButtonTypeCallback(b'entry')),
+        ])])
+        mon = self.monitor
+        mon.state.update(channel='https://t.me/example', giveaway_entries=True, execute_plan=True)
+        mon.giveaway_order = AsyncMock(return_value={'items': [{'account': 'public'}]})
+        post = mon.add_post(message, published.isoformat())
+        with patch('automatic.utc_now', return_value=published):
+            await mon.queue_giveaways()
+        cutoff = published + timedelta(days=1)
+        self.assertEqual(mon.giveaway_order.await_args.args[3], cutoff.timestamp())
+        self.assertEqual(automatic.parse_timestamp(post['giveaway']['schedule_deadline']), cutoff)
+        self.assertEqual(mon.snapshot_post(post, cutoff)['giveaway']['status'], 'queued')
+        self.assertEqual(mon.snapshot_post(post, deadline)['giveaway']['status'], 'expired')
+
+        self.clients = {'reader': SimpleNamespace(get_messages=AsyncMock(return_value=message))}
+        with (patch('automatic.utc_now', return_value=deadline),
+              patch.object(mon, 'analyze', AsyncMock())):
+            response = await mon.test_post(_JsonRequest({'link': 'https://t.me/example/38'}))
+            result = json.loads(response.text)
+            self.assertEqual(result['giveaway']['note'], 'Розыгрыш завершён')
+            self.assertIsNone(result['plan'])
+
+        post['giveaway']['deadline'] = '2022-12-10T00:00:00+03:00'
+        mon.save()
+        restored = automatic.Monitor(mon.storage, lambda: self.clients)
+        self.assertEqual(automatic.parse_timestamp(restored.find_post(38)['giveaway']['deadline']), deadline)
+
     async def test_giveaway_reads_hidden_sponsors_and_queues_once(self):
         mon = self.monitor
         mon.state.update(channel='https://t.me/example', giveaway_entries=True, execute_plan=True)
@@ -189,8 +228,9 @@ class AutopilotTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(post['giveaway']['status'], 'queued')
         _, link, channels, deadline, heart, dependencies, _ = mon.giveaway_order.await_args.args
         self.assertEqual(dependencies, [])
+        self.assertEqual(automatic.parse_timestamp(post['giveaway']['deadline']), result_time)
         self.assertEqual((link, channels, deadline, heart),
-                         ('https://t.me/example/7', ['https://t.me/sponsor'], result_time.timestamp(), True))
+                         ('https://t.me/example/7', ['https://t.me/sponsor'], (published + timedelta(days=1)).timestamp(), True))
 
         state, _ = await multi.click_first_button(selected, 'example', 7, {
             'giveaway_deadline': deadline, 'giveaway_heart': True,
@@ -304,6 +344,7 @@ class AutopilotTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result['kind'], 'giveaway')
         self.assertEqual(result['plan']['service'], 'Саб+Уч и Уч')
         self.assertEqual(result['plan']['accounts'], 3)
+        self.assertEqual(result['plan']['deadline'], (self.now + timedelta(days=1)).timestamp())
         self.assertEqual(result['plan']['steps'][0]['subscribe'], ['@sponsor', 'https://t.me/example', 'https://t.me/linked'])
         self.assertEqual(result['plan']['steps'][-1]['subscribe'], [])
         self.assertEqual(result['plan']['steps'][-1]['skipped_conditions'], ['Запуск бота'])

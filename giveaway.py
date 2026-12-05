@@ -7,7 +7,11 @@ GIVEAWAY = re.compile(r"\b(?:розыгрыш\w*|giveaway|разыгра\w*|ко
 JOIN = re.compile(r"\b(?:подписат\w*|подпиш\w*|подписывай\w*|вступ\w*)\b", re.I)
 PRESS = re.compile(r"\b(?:наж\w*|жм\w*|клик\w*)\b[^\n]{0,60}?(?:\n[ \t]*)?\bкноп\w*", re.I)
 DEADLINE = re.compile(r"\b(?:итог\w*|заверш\w*|оконч\w*|результат\w*|до)\b", re.I)
-DATE = re.compile(r"(?<!\d)(\d{1,2})[./](\d{1,2})(?:[./](\d{4}|\d{2})(?!\d))?(?![\d./])(?:[ \t]*(?:в[ \t]*)?(\d{1,2}):(\d{2}))?")
+DATE = re.compile(
+    r"(?<!\d)(\d{1,2})[./](\d{1,2})(?!\d)(?:[./](\d{4}|\d{2})(?![\d:]))?"
+    r"(?:[./]?[ \t]*(?:в[ \t]*)?(\d{1,2}):(\d{2}))?(?![\d:]|[./]\d)", re.I
+)
+GIVEAWAY_MAX_SCHEDULE_SECONDS = 24 * 60 * 60
 RELATIVE = re.compile(r"\bчерез\s+(\d{1,3})\s*(день|дня|дней|сутки|суток|час\w*|минут\w*)\b", re.I)
 CHANNEL = re.compile(r"(?<![\w./])(?:https?://)?(?:t\.me|telegram\.me)/(?:\+[-_\w]+|joinchat/[-_\w]+|[A-Za-z][A-Za-z0-9_]{3,})(?![\w/])|(?<![\w@])@[A-Za-z][A-Za-z0-9_]{3,}", re.I)
 POST = re.compile(r'(?<![\w./])(?:https?://)?(?:t\.me|telegram\.me)/([A-Za-z][A-Za-z0-9_]{3,})/(\d+)(?![\w/])', re.I)
@@ -56,6 +60,10 @@ def giveaway_deadline(text, published):
     return None
 
 
+def giveaway_schedule_deadline(deadline, now, dependencies=()):
+    return min(deadline, now + GIVEAWAY_MAX_SCHEDULE_SECONDS, *(entry["deadline"] for entry in dependencies))
+
+
 def select_button(buttons, heart):
     candidates = [button for button in buttons if not heart or "❤" in button.text]
     return candidates[0] if len(candidates) == 1 else None
@@ -66,9 +74,11 @@ def read_giveaway(text, published, buttons, *, fallback_deadline=None):
     press = PRESS.search(text)
     if not buttons and not (GIVEAWAY.search(text) and press):
         return None
+    deadline = giveaway_deadline(text, published) or fallback_deadline
+    timing = {"deadline": deadline.isoformat()} if deadline else {}
     heart = bool(press and "❤" in text[press.end():].split("\n", 1)[0])
     if select_button(buttons, heart) is None:
-        return {"status":"skipped", "note":"Не удалось однозначно определить кнопку" + (" ❤️" if heart else "")}
+        return {"status":"skipped", "note":"Не удалось однозначно определить кнопку" + (" ❤️" if heart else ""), **timing}
     skipped = ["Запуск бота"] if BOT_LINK.search(text) or re.search(BOT_START, text, re.I) else []
     text = BOT_LINK.sub('', text)
     channels, related, aliases = [], [], {}
@@ -95,8 +105,7 @@ def read_giveaway(text, published, buttons, *, fallback_deadline=None):
         elif condition.lastgroup == 'entry':
             related.extend(f'https://t.me/{channel.lower()}/{int(mid)}' for channel, mid in POST.findall(clause))
     if JOIN.search(text) and not channels:
-        return {"status":"skipped", "note":"В условиях подписки нет ссылок на каналы"}
-    deadline = giveaway_deadline(text, published) or fallback_deadline
+        return {"status":"skipped", "note":"В условиях подписки нет ссылок на каналы", **timing}
     if deadline is None:
         return {"status":"skipped", "note":"Не удалось определить срок"}
     return {"status":"pending", "channels":list(dict.fromkeys(channels)), "skipped_conditions":skipped,

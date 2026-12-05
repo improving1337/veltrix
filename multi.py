@@ -27,7 +27,7 @@ import channels
 import plan_options
 import presence
 from channels import ChannelJoiner, parse_link
-from giveaway import select_button
+from giveaway import giveaway_schedule_deadline, select_button
 from posts import REACTIONS, ReactionJoiner, ViewsJoiner, explain, parse_post_link
 from telegram_content import giveaway_buttons, rich_content
 
@@ -251,8 +251,9 @@ class MultiJoiner(ChannelJoiner):
                         for entry in dependencies]
         channel = parse_post_link(link)[1][0]
         subscriptions = giveaway_subscriptions(channel, channels, dependencies, invite_aliases)
-        deadline = min([deadline] + [entry["deadline"] for entry in dependencies])
-        remaining = deadline - time.time()
+        now = time.time()
+        deadline = giveaway_schedule_deadline(deadline, now, dependencies)
+        remaining = deadline - now
         if remaining <= 0:
             raise ValueError("Срок розыгрыша истёк")
         finish = deadline - min(600, remaining * .1)

@@ -23,7 +23,7 @@ from aiohttp import web
 
 import panel_users
 from deepseek import chat as deepseek_chat
-from giveaway import read_giveaway
+from giveaway import giveaway_deadline, giveaway_schedule_deadline, read_giveaway
 from telethon import functions, types
 from telethon.helpers import add_surrogate, del_surrogate
 from telethon.errors import ChannelPrivateError, FloodPremiumWaitError, FloodWaitError, UserNotParticipantError
@@ -848,6 +848,15 @@ class Monitor:
             if type(post.get('repost_pct')) is int and post['repost_pct'] > 0:
                 post['repost_pct'] /= 2
                 migrated = True
+            entry = post.get('giveaway')
+            published = parse_timestamp(post.get('post_date'))
+            if entry and entry.get('deadline') and published:
+                deadline = giveaway_deadline(post.get('post_text', ''), published)
+                if deadline and deadline != parse_timestamp(entry['deadline']):
+                    entry['deadline'] = deadline.isoformat()
+                    if entry.get('note') in ('Срок розыгрыша истёк', 'Розыгрыш завершён'):
+                        entry.update(status='skipped', note='Срок уточнён. Заказ участия не создан')
+                    migrated = True
             for plan in (post.get('execution') or {}).values():
                 for action in plan.get('actions', []):
                     if action.get('status') == 'running':
@@ -1067,6 +1076,10 @@ class Monitor:
     def snapshot_post(self, post, now=None):
         now = now or utc_now()
         result = {k: v for k, v in post.items() if k not in ('samples', 'settings', 'view_curve', 'poll')}
+        if (entry := post.get('giveaway')) and not post.get('missing'):
+            deadline = parse_timestamp(entry.get('deadline'))
+            if deadline and now >= deadline:
+                result['giveaway'] = {**entry, 'status': 'expired', 'note': 'Розыгрыш завершён'}
         age = post_age_seconds(post, now)
         result['post_age_seconds'] = age
         window = view_window(post)
@@ -1338,6 +1351,9 @@ class Monitor:
         if published and button_kind != 'ad' and (testing or settings["giveaway_entries"] and settings["execute_plan"]):
             entry = read_giveaway(post["post_text"], published, action_buttons(buttons))
             if entry is not None:
+                deadline = parse_timestamp(entry.get('deadline'))
+                if deadline and deadline <= (parse_timestamp(now) or utc_now()):
+                    entry.update(status='expired', note='Розыгрыш завершён')
                 post["giveaway"] = entry
         poll = native_poll(message, published)
         if poll:
@@ -1467,8 +1483,9 @@ class Monitor:
             if not entry or entry["status"] != "pending":
                 continue
             deadline = parse_timestamp(entry["deadline"])
-            if not deadline or deadline <= utc_now():
-                entry.update(status="skipped", note="Срок розыгрыша истёк")
+            now = utc_now()
+            if not deadline or deadline <= now:
+                entry.update(status="expired", note="Розыгрыш завершён")
                 self.save()
                 continue
             link = f"{channel}/{post['post_id']}"
@@ -1476,7 +1493,8 @@ class Monitor:
             try:
                 dependencies = (await self.giveaway_dependencies(reader or self.client(random_reader=True), link, entry)
                                 if entry.get('related') else [])
-                job = await self.giveaway_order(order_id, link, entry["channels"], deadline.timestamp(),
+                cutoff = giveaway_schedule_deadline(deadline.timestamp(), now.timestamp(), dependencies)
+                job = await self.giveaway_order(order_id, link, entry["channels"], cutoff,
                                                 entry["heart"], dependencies, self.post_settings(post).get('giveaway_limit', 0),
                                                 invite_aliases=entry.get('invite_aliases'))
             except ValueError as exc:
@@ -1484,10 +1502,8 @@ class Monitor:
             else:
                 entry.update(status="queued", order_id=order_id, account_count=len(job["items"]),
                              related_count=len(dependencies))
-                if dependencies:
-                    first_deadline = min(item['deadline'] for item in dependencies)
-                    if first_deadline < deadline.timestamp():
-                        entry['schedule_deadline'] = datetime.fromtimestamp(first_deadline, MOSCOW).isoformat()
+                if cutoff < deadline.timestamp():
+                    entry['schedule_deadline'] = datetime.fromtimestamp(cutoff, MOSCOW).isoformat()
             self.save()
 
     async def refresh(self, sample_stats=True):
@@ -2200,17 +2216,16 @@ class Monitor:
         if entry and entry['status'] == 'pending':
             deadline = parse_timestamp(entry['deadline'])
             try:
-                if deadline <= now:
-                    raise ValueError('Срок исходного розыгрыша истёк')
                 linked = (await self.giveaway_dependencies(reader or self.client(random_reader=True),
                                                           link or f'{channel}/0', entry, allowed_channel) if entry['related'] else [])
             except (ValueError, RuntimeError) as exc:
                 entry.update(status='skipped', note=str(exc))
             else:
+                cutoff = giveaway_schedule_deadline(deadline.timestamp(), now.timestamp(), linked)
                 if launch:
                     try:
                         job = await self.giveaway_order(self.giveaway_order_id(link), link, entry['channels'],
-                                                        deadline.timestamp(), entry['heart'], linked, count,
+                                                        cutoff, entry['heart'], linked, count,
                                                         invite_aliases=entry.get('invite_aliases'), exact_count=True)
                     except (ValueError, RuntimeError) as exc:
                         return web.json_response({'error': str(exc)}, status=400)
@@ -2232,7 +2247,7 @@ class Monitor:
                 plan = {'service': ' и '.join(services), 'steps': steps,
                         'accounts': min(limit, available) if limit else available, 'limit': limit,
                         'available': available, 'launch_link': link if self.giveaway_order else None,
-                        'deadline': min([deadline.timestamp(), *(node['deadline'] for node in linked)])}
+                        'deadline': cutoff}
         if launch:
             return web.json_response({'error': (entry or {}).get('note', 'В посте нет доступного розыгрыша')}, status=400)
         await self.analyze(sample['post_id'], test_post=sample, test_channel=channel)

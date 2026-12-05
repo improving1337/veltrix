@@ -58,6 +58,7 @@ export function Autopilot() {
     {id:'post',header:'Публикация',accessorFn:item=>'#'+item.post_id+' · '+name(item.channel)+' '+(item.post_text||''),cell:({row})=>
       <button type="button" className="grid max-w-64 cursor-pointer gap-1 text-start hover:text-primary-text" onClick={()=>setPostDetail(row.original)}>
         <span className="font-medium">{name(row.original.channel)} · #{row.original.post_id}</span>
+        {row.original.giveaway?.status==='expired'&&<Badge variant="soft" color="neutral">Розыгрыш завершён</Badge>}
         {row.original.post_text&&<span className="truncate text-xs text-muted-foreground">{row.original.post_text}</span>}
       </button>},
     {id:'date',header:'Дата (МСК)',accessorFn:item=>item.post_date,cell:({getValue})=>moscow(getValue())},
@@ -457,12 +458,13 @@ function PostDetail({post,close}) {
       {post.button_kind==='ad'&&<p className="text-sm text-muted-foreground">Реклама · кнопка-ссылка</p>}
       {post.button_kind==='giveaway'&&!post.giveaway&&<p className="text-sm text-muted-foreground">Розыгрыш · кнопка с действием</p>}
       {post.giveaway&&<p className="text-sm text-muted-foreground">
-        {post.giveaway.status==='queued'?'Розыгрыш · создан заказ «Уч» · аккаунтов: '+post.giveaway.account_count:
+        {post.giveaway.status==='expired'?'Розыгрыш завершён':
+          post.giveaway.status==='queued'?'Розыгрыш · создан заказ «Уч» · аккаунтов: '+post.giveaway.account_count:
           post.giveaway.status==='pending'?'Розыгрыш · подготавливается заказ «Уч»':'Розыгрыш · '+post.giveaway.note}
-        {post.giveaway.deadline&&' · до '+moscow(post.giveaway.deadline)+' МСК'}
+        {post.giveaway.deadline&&' · итоги '+moscow(post.giveaway.deadline)+' МСК'}
         {can('orders.multi.view')&&post.giveaway.order_id&&<> · <a className="underline" href={'#orders?job='+url('multi:'+post.giveaway.order_id)}>Открыть в услугах</a></>}
         {!!post.giveaway.related_count&&' · связанных розыгрышей: '+post.giveaway.related_count}
-        {post.giveaway.schedule_deadline&&' · дедлайн цепочки '+moscow(post.giveaway.schedule_deadline)+' МСК'}
+        {post.giveaway.schedule_deadline&&' · участие до '+moscow(post.giveaway.schedule_deadline)+' МСК'}
       </p>}
       {post.post_text&&<p className="max-h-32 overflow-auto whitespace-pre-wrap text-sm">{post.post_text}</p>}
       <div className="grid gap-2 sm:grid-cols-2">
