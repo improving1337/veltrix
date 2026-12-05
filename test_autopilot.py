@@ -167,6 +167,7 @@ class AutopilotTests(unittest.IsolatedAsyncioTestCase):
         entity = types.InputPeerChannel(12, 34)
         selected = AsyncMock()
         selected.is_connected = lambda: True
+        selected.get_input_entity.return_value = entity
         selected.get_entity.return_value = entity
         selected.get_messages.side_effect = [[message], message]
         del selected.iter_messages
@@ -181,7 +182,7 @@ class AutopilotTests(unittest.IsolatedAsyncioTestCase):
             await mon.refresh()
         choose.assert_called_once_with((other, selected))
         other.get_entity.assert_not_called()
-        selected.get_entity.assert_awaited_once_with('example')
+        selected.get_input_entity.assert_awaited_once_with('example')
         selected.get_messages.assert_awaited_once_with(entity, min_id=6, limit=automatic.NEW_POST_BATCH)
         post = mon.find_post(7)
         self.assertIn('СПОНСОР(https://t.me/sponsor)', post['post_text'])
@@ -569,7 +570,7 @@ class AutopilotTests(unittest.IsolatedAsyncioTestCase):
         session.post.return_value.__aenter__.return_value = response
         with (patch('automatic.env_value', return_value='test-key'),
               patch('automatic.random.randint', side_effect=lambda low, high: high),
-              patch('automatic.aiohttp.ClientSession') as http,
+              patch('deepseek.aiohttp.ClientSession') as http,
               patch.object(mon, 'channel_reactions', AsyncMock()) as reactions):
             http.return_value.__aenter__.return_value = session
             await mon.analyze(4)
@@ -599,7 +600,7 @@ class AutopilotTests(unittest.IsolatedAsyncioTestCase):
         session.post.return_value.__aenter__.return_value = response
         with (patch('automatic.env_value', return_value='test-key'),
               patch('automatic.utc_now', return_value=self.now),
-              patch('automatic.aiohttp.ClientSession') as http,
+              patch('deepseek.aiohttp.ClientSession') as http,
               patch.object(mon, 'channel_reactions', AsyncMock(return_value={'❤️', '👍'}))):
             http.return_value.__aenter__.return_value = session
             await mon.analyze(4)
@@ -872,7 +873,7 @@ class AutopilotTests(unittest.IsolatedAsyncioTestCase):
         session = MagicMock()
         session.post.return_value.__aenter__.return_value = response
         with (patch('automatic.env_value', return_value='test-key'),
-              patch('automatic.aiohttp.ClientSession') as http,
+              patch('deepseek.aiohttp.ClientSession') as http,
               patch.object(mon, 'channel_reactions', AsyncMock(return_value={'❤️', '👍', '👎'}))):
             http.return_value.__aenter__.return_value = session
             await mon.analyze(1)
@@ -1005,7 +1006,7 @@ class AutopilotTests(unittest.IsolatedAsyncioTestCase):
         mon.state.update(active=True,channel='https://t.me/example',last_post_id=1,posts=[post])
         mon.channel_entity=AsyncMock(return_value=object());mon.new_messages=AsyncMock(return_value=[])
         mon.sample_existing=AsyncMock()
-        for seconds in [10,599]:
+        for seconds in [1,599]:
             with patch('automatic.utc_now',return_value=self.now+timedelta(seconds=seconds)):
                 await mon.refresh()
             mon.sample_existing.assert_not_awaited()
@@ -1013,7 +1014,7 @@ class AutopilotTests(unittest.IsolatedAsyncioTestCase):
             await mon.refresh()
         mon.sample_existing.assert_awaited_once()
         self.assertEqual(mon.new_messages.await_count,3)
-        self.assertEqual(automatic.DISCOVERY_SECONDS,10)
+        self.assertEqual(automatic.DISCOVERY_SECONDS,1)
         self.assertEqual(automatic.POLL_SECONDS,600)
 
     async def test_visible_active_and_two_latest_completed_only(self):

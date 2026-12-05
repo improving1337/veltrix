@@ -14,6 +14,7 @@ import {Progress} from '@dashral/ui/components/progress'
 import {del,moscow,num,post,useAction,useData,url} from './api'
 import {Check,Empty,FormActions,Loading,Picker,Problem,TextArea,useConfirm} from './ui'
 import {PageHeader} from './page-header'
+import CommentAgents from './comment-agents'
 
 const actions=[['views','Просмотры'],['reactions','Реакции'],['reposts','Репосты'],['votes','Голоса']]
 const postKinds={ad:'Реклама',giveaway:'Розыгрыш',poll:'Голосование реакциями',news:'Новость'}
@@ -35,6 +36,8 @@ export function Autopilot() {
   const [postDetail,setPostDetail]=useState(null)
   const [settings,setSettings]=useState(false)
   const [testing,setTesting]=useState(false)
+  const [agents,setAgents]=useState(false)
+  const canManageAgents=can('automatic.agents')&&(viewer.owner||viewer.all_channels)
   const [added,setAdded]=useState(false)
   const [link,setLink]=useState('')
   const action=useAction()
@@ -75,6 +78,7 @@ export function Autopilot() {
     <PageHeader title="Автопилот" description="Состояние мониторинга, выполнение плана и журнал публикаций.">
       {can('automatic.test')&&channels.length>0&&<Button variant="outline" onClick={()=>setTesting(true)}>Тест поста</Button>}
       {can('automatic.settings')&&channel&&<Button variant="outline" onClick={()=>setSettings(true)}><Settings2/>Настройки</Button>}
+      {canManageAgents&&<Button variant="outline" onClick={()=>setAgents(true)}><Bot/>Агенты</Button>}
       {can('automatic.remove')&&!can('automatic.settings')&&channel&&<Button variant="outline" color="destructive" onClick={removeChannel}>Удалить канал</Button>}
       {can('automatic.control')&&(channel ? <Button variant="outline" disabled={action.busy} onClick={()=>command(channel.active?'stop':'start')}>{channel.active?<CircleStop/>:<CirclePlay/>}{channel.active?'Остановить':'Запустить'}</Button> :
         (viewer.owner||viewer.all_channels)&&channels.length>0&&<><Button variant="outline" disabled={action.busy} onClick={()=>command('start')}><CirclePlay/>Запустить все</Button>
@@ -122,6 +126,7 @@ export function Autopilot() {
       remove={can('automatic.remove')?removeChannel:null}/>}
     {can('automatic.view')&&detail&&channels.some(item=>item.id===detail.channelId)&&<PostDetail post={detail} close={()=>setPostDetail(null)}/>}
     {can('automatic.test')&&testing&&channels.length>0&&<TestPost channels={channels} initialId={channel?.id} close={()=>setTesting(false)}/>}
+    {canManageAgents&&agents&&<CommentAgents close={()=>setAgents(false)}/>}
   </>
 }
 

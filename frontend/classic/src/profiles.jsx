@@ -52,28 +52,52 @@ function useWide() {
 function Bulk({table,reload}) {
   const can=useCan()
   const rows=table.getSelectedRowModel().flatRows.map(row=>row.original)
+  const filtered=table.getFilteredRowModel().flatRows
+  const selection=table.state.rowSelection
+  const allVisible=filtered.length>0&&filtered.every(row=>selection[row.id])
   const exportRows=rows.length?rows:table.getSortedRowModel().flatRows.map(row=>row.original)
   const visible=new Set(table.getVisibleLeafColumns().map(column=>column.columnDef.meta?.key||column.id))
   const selectedCols=columns.filter(([id])=>visible.has(id))
   const [flag,setFlag]=useState('public')
+  const [feedback,setFeedback]=useState('')
   const action=useAction()
   const confirm=useConfirm()
-  function apply(remove) {
+  function apply(operation) {
+    const remove=operation==='delete'
+    const title={delete:'Удалить аккаунты?',flag:'Изменить метку?',lastSeen:'Скрыть время захода?',bio:'Открыть био всем?'}[operation]
+    const details={delete:'Файлы сессий будут удалены.',flag:'Метка · '+flags[flag],
+      lastSeen:'Видимость времени захода будет установлена на «Никто».',bio:'Видимость био будет установлена на «Все».'}
     action.run(async()=>{
-      if (!await confirm({title:remove?'Удалить аккаунты?':'Изменить метку?',
-        text:remove?`Файлы сессий будут удалены у ${rows.length} аккаунтов.`:`Назначить «${flags[flag]}» аккаунтам (${rows.length})?`,danger:remove})) return
+      if (!await confirm({title,text:`${details[operation]} Выбрано аккаунтов · ${rows.length}`,danger:remove})) return
+      setFeedback('')
       const errors=[]
+      let done=0
       for(const row of rows) {
-        try {if(remove)await del(accountPath(row.name));else await post(accountPath(row.name)+'/flag',{flag})}
+        try {
+          const path=accountPath(row.name)
+          if(remove)await del(path)
+          else if(operation==='flag')await post(path+'/flag',{flag})
+          else {
+            const result=operation==='lastSeen'?await post(path+'/last-seen',{hidden:true}):await post(path+'/open-bio')
+            if(result.errors?.length)throw new Error(result.errors.join(', '))
+          }
+          done++
+        }
         catch(error){errors.push(fullName(row)+' · '+error.message)}
       }
-      table.resetRowSelection()
+      if(remove||operation==='flag')table.resetRowSelection()
       await reload()
+      setFeedback(`Выполнено ${done} из ${rows.length}`)
       if(errors.length)throw new Error(errors.join(' · '))
     })
   }
   return <div className="grid gap-2">
     <FormActions>
+      {(can('accounts.edit')||can('accounts.delete'))&&!!filtered.length&&
+        <Button variant="outline" disabled={action.busy} onClick={()=>{
+          if(allVisible)table.resetRowSelection()
+          else table.setRowSelection(Object.fromEntries(filtered.map(row=>[row.id,true])))
+        }}>{allVisible?'Снять выделение':'Выбрать все'}</Button>}
       <DownloadButton filename="veltrix-profiles.csv" rows={[
         ['Имя',...selectedCols.map(([,label])=>label)],
         ...exportRows.map(a=>[fullName(a),...selectedCols.map(([, ,read])=>read(a))]),
@@ -81,11 +105,14 @@ function Bulk({table,reload}) {
       {!!rows.length&&(can('accounts.edit')||can('accounts.delete'))&&<>
         <span className="text-sm text-muted-foreground">{rows.length} выбрано</span>
         {can('accounts.edit')&&<><Picker items={accountFlags} value={flag} onValueChange={setFlag} aria-label="Метка для выбранных"/>
-        <Button variant="outline" disabled={action.busy} onClick={()=>apply(false)}>Назначить</Button></>}
-        {can('accounts.delete')&&<Button variant="outline" color="destructive" disabled={action.busy} onClick={()=>apply(true)}><Trash2/>Удалить</Button>}
+        <Button variant="outline" disabled={action.busy} onClick={()=>apply('flag')}>Назначить</Button>
+        <Button variant="outline" disabled={action.busy} onClick={()=>apply('lastSeen')}>Скрыть время захода</Button>
+        <Button variant="outline" disabled={action.busy} onClick={()=>apply('bio')}>Открыть био</Button></>}
+        {can('accounts.delete')&&<Button variant="outline" color="destructive" disabled={action.busy} onClick={()=>apply('delete')}><Trash2/>Удалить</Button>}
       </>}
     </FormActions>
     <Problem message={action.error}/>
+    {feedback&&<p className="text-sm text-muted-foreground" role="status">{feedback}</p>}
   </div>
 }
 
@@ -97,6 +124,10 @@ export function Profiles({parameters,navigate,settings,query}) {
   const [tag,setTag]=useState('all')
   const [selected,setSelected]=useState('')
   const cleanup=useAction()
+  const spamCheck=useAction()
+  const [spamPending,setSpamPending]=useState('')
+  const [spamResults,setSpamResults]=useState({})
+  const canCheckSpam=can('accounts.edit')
   const confirm=useConfirm()
   const [cleanupResult,setCleanupResult]=useState('')
   const unauthorized=query.data?.unauthorized||[]
@@ -132,9 +163,23 @@ export function Profiles({parameters,navigate,settings,query}) {
       id,header,accessorFn,
       ...(id==='birthday'||id==='last_avatar'?{sortingFn:dateSort(id)}:{}),
       cell:({row,getValue})=>id==='status'?<AccountState account={row.original}/>:id==='flag'?
-        <Badge color={row.original.flag==='public'?'info':row.original.flag==='autopilot'?'primary':'neutral'} variant="soft">{getValue()}</Badge>:getValue()??'—',
+        <Badge color={row.original.flag==='public'?'info':row.original.flag==='autopilot'?'primary':'neutral'} variant="soft">{getValue()}</Badge>:
+        id==='spam_status'&&canCheckSpam&&row.original.connected&&!row.original.frozen&&!row.original.spam_status&&!spamResults[row.original.name]?
+          <button type="button" className="cursor-pointer text-start underline-offset-4 hover:underline focus-visible:underline"
+            disabled={!!spamPending} aria-label={'Проверить спамбан · '+fullName(row.original)} onClick={()=>{
+              const {name}=row.original
+              setSpamPending(name)
+              spamCheck.run(async()=>{
+                try {
+                  const result=await post(accountPath(name)+'/spam-status')
+                  setSpamResults(previous=>({...previous,[name]:result.label}))
+                  await query.reload()
+                } finally {setSpamPending('')}
+              })
+            }}>{spamPending===row.original.name?'Проверка…':getValue()}</button>:
+        ((id==='spam_status'&&!row.original.spam_status&&spamResults[row.original.name])||(getValue()??'—')),
     }))]
-  },[wide,mobile])
+  },[wide,mobile,canCheckSpam,spamPending,spamResults,query.reload])
   if(inventory||!viewProfiles)return <SessionsInventory close={viewProfiles?()=>setInventory(false):null}/>
   if(account)return <Profile account={account} settings={settings} reload={query.reload} back={()=>setSelected('')} deleted={()=>{setSelected('');query.reload()}}/>
   return <>
@@ -147,7 +192,7 @@ export function Profiles({parameters,navigate,settings,query}) {
       <MetricCard label="Активные" value={query.data?active.size:null} icon={<UserRoundCheck/>}/>
       <MetricCard label="Замороженные" value={query.data?frozen.size:null} icon={<Shield/>}/>
     </div>
-    <Problem message={query.error||cleanup.error}/>
+    <Problem message={query.error||cleanup.error||spamCheck.error}/>
     {cleanupResult&&<p className="text-sm" role="status">{cleanupResult}</p>}
     {(query.data?.load_errors||[]).map(item=><Problem key={item.name} message={item.name+' · '+item.error}/>)}
     <Card title="Список аккаунтов" action={can('accounts.delete')&&unauthorized.length>0&&
@@ -517,8 +562,44 @@ function Security({account,reload}) {
 
 const languagePresets=[['ru','ru · Русский'],['en','en · English'],['uk','uk · Українська'],['kk','kk · Қазақша'],
   ['de','de · Deutsch'],['es','es · Español'],['custom','Свой код']]
+const languageNames=new Intl.DisplayNames('ru',{type:'language',fallback:'code'})
+const languageColors={en:'#3b82f6',ru:'#22c55e',uk:'#f59e0b',kk:'#a855f7'}
 
-function LanguageJob({open,close,reloadInventory}) {
+function LanguageDistribution({accounts}) {
+  if(!accounts)return null
+  if(!accounts.length)return <p className="text-sm text-muted-foreground">Нет аккаунтов для распределения</p>
+  const counts=new Map()
+  for(const {language} of accounts)counts.set(language||'',(counts.get(language||'')||0)+1)
+  let start=0,other=0
+  const slices=[...counts].sort((a,b)=>b[1]-a[1]||a[0].localeCompare(b[0])).map(([code,count])=>{
+    let label='Не определён'
+    if(code){
+      try {label=languageNames.of(code)} catch {label=code}
+      label=label.charAt(0).toUpperCase()+label.slice(1)
+    }
+    const color=code?(languageColors[code]||`hsl(${(other++*137.5+12)%360} 70% 55%)`):'#64748b'
+    const end=start+count/accounts.length*100
+    const segment=`${color} ${start}% ${Math.min(100,end)}%`
+    start=end
+    return {code,label,count,color,segment}
+  })
+  return <section className="grid gap-3 rounded-lg border border-divider p-3" aria-label="Текущее распределение языков">
+    <div className="mx-auto grid size-32 place-items-center rounded-full"
+      style={{background:`conic-gradient(${slices.map(slice=>slice.segment).join(', ')})`}}>
+      <div className="grid size-24 place-content-center rounded-full bg-background text-center">
+        <strong className="text-lg tabular-nums">{num(accounts.length)}</strong>
+        <span className="text-xs text-muted-foreground">Аккаунтов</span>
+      </div>
+    </div>
+    <ul className="flex flex-wrap justify-center gap-x-4 gap-y-1 text-sm">
+      {slices.map(({code,label,count,color})=><li key={code} className="flex items-center gap-2">
+        <span aria-hidden="true" className="size-2.5 rounded-full" style={{backgroundColor:color}}/>{label} · {num(count)}
+      </li>)}
+    </ul>
+  </section>
+}
+
+function LanguageJob({open,close,reloadInventory,accounts}) {
   const path='/api/2fa/languages'
   const status=useData(path,2000)
   const [mode,setMode]=useState('single')
@@ -566,6 +647,7 @@ function LanguageJob({open,close,reloadInventory}) {
         <Button type="button" disabled={action.busy||running||!preview?.change_count} onClick={start}>Сменить язык</Button>
       </>}>
       <div className="grid gap-3">
+        <LanguageDistribution accounts={accounts}/>
         <Picker label="Режим" items={[[ 'single','Один язык'],['percent','Распределение по процентам']]} value={mode}
           onValueChange={value=>edit(()=>setMode(value))} disabled={running}/>
         {mode==='single'?<div className="grid gap-3 sm:grid-cols-2">
@@ -638,7 +720,7 @@ function SessionsInventory({close}) {
     <PageHeader title="Безопасность и 2FA">{close&&<Button variant="outline" onClick={close}><ArrowLeft/>Профили</Button>}
       {manage&&<><Button variant="outline" onClick={()=>setLanguages(true)}>Сменить язык на</Button>
       <Button disabled={action.busy} onClick={()=>reissue()}>Перевыпустить внешние</Button></>}</PageHeader>
-    {manage&&<LanguageJob open={languages} close={()=>setLanguages(false)} reloadInventory={data.reload}/>}
+    {manage&&<LanguageJob open={languages} close={()=>setLanguages(false)} reloadInventory={data.reload} accounts={data.data?.items}/>}
     <Problem message={data.error||action.error}/>
     <Card title="Сессии" description={data.data?.job?.running?'Перевыпуск выполняется':undefined}>{data.data?<SortableTable columns={columns} data={data.data.items||[]} getRowId={row=>row.name}/>:!data.error&&<Loading/>}</Card>
     <Dialog open={!!pending} onOpenChange={open=>{if(!open&&!action.busy){setPending(null);setPassword('')}}}

@@ -32,7 +32,8 @@ GROUPS = {
                           for suffix, action in (("view", "просмотр"), ("create", "создание"), ("manage", "остановка и ускорение"))}),
     "automatic": ("Автопилот", {"view": "Просмотр выбранных каналов", "settings": "Настройки расписания, участников и реакций",
                                "control": "Запуск и остановка мониторинга", "add": "Добавление каналов", "remove": "Удаление каналов",
-                               "test": "Тест поста", "launch": "Запуск участия из теста"}),
+                               "test": "Тест поста", "launch": "Запуск участия из теста",
+                               "agents": "Управление агентами комментариев (все каналы)"}),
     "cs3bet": ("CS3BET", {"view": "Просмотр счетов, балансов и матчей", "bet": "Ставки и редактирование шаблона",
                           "bulk": "Создание и управление вилками", "promo": "Ввод промокодов",
                           "miniapp": "Открытие Mini App выбранного аккаунта", "rewards": "Получение наград"}),
@@ -135,7 +136,7 @@ def allowed(request, user):
             return user.can("accounts.view")
         return user.can("accounts.edit") if tail[0] in {
             "apply-template", "profile-copy", "flag", "avatar", "music", "profile-photos",
-            "profile", "spam-status", "open", "last-seen",
+            "profile", "spam-status", "open", "open-bio", "last-seen",
         } else False
     if path.startswith("/api/template/"):
         return user.can("accounts.edit")
@@ -164,6 +165,8 @@ def allowed(request, user):
         return read and user.can("cs3bet.view")
     if path == "/api/automatic":
         return read and user.can("automatic.view")
+    if path == "/api/automatic/agents" or path.startswith("/api/automatic/agents/"):
+        return user.all_channels and user.can("automatic.agents")
     if path == "/api/automatic/channels":
         return request.method == "POST" and user.can("automatic.add")
     if path in ("/api/automatic/start-all", "/api/automatic/stop-all"):

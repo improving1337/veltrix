@@ -19,10 +19,10 @@ from time import monotonic
 from types import SimpleNamespace
 from weakref import WeakValueDictionary
 
-import aiohttp
 from aiohttp import web
 
 import panel_users
+from deepseek import chat as deepseek_chat
 from giveaway import read_giveaway
 from telethon import functions, types
 from telethon.helpers import add_surrogate, del_surrogate
@@ -647,7 +647,7 @@ def observed_hours(history, post_date, window=24):
 # Data retention is bounded so long-running channels do not grow forever.
 MONITOR_HOURS = 24
 POLL_SECONDS = 600
-DISCOVERY_SECONDS = 10
+DISCOVERY_SECONDS = 1
 MAX_STORED_POSTS = 300
 NEW_POST_BATCH = 100
 MAX_ACTIONS_PER_TICK = 4
@@ -772,6 +772,8 @@ class Monitor:
         # stored alongside an individual channel JSON.
         self.env_directory = Path(env_directory) if env_directory is not None else self.storage.parent
         self.clients = clients
+        self.on_publication = None
+        self.discovery_after = 0
         self.preferences = preferences or (lambda: {})
         # Optional Telegram user IDs from the application's authenticated accounts.
         # Different session filenames may represent the same real Telegram account.
@@ -1211,13 +1213,14 @@ class Monitor:
                 selected.entities = getattr(caption, 'entities', None)
         return selected
 
-    async def resolve_album(self, client, entity, message):
+    @classmethod
+    async def resolve_album(cls, client, entity, message):
         group = getattr(message, 'grouped_id', None)
         if group is None:
             return message
         ids = list(range(max(1, message.id - 9), message.id + 10))
         siblings = await client.get_messages(entity, ids=ids)
-        return self.album_message([message, *(item for item in siblings or []
+        return cls.album_message([message, *(item for item in siblings or []
                                               if item and getattr(item, 'grouped_id', None) == group)])
 
     async def discover_publications(self, client, entity, messages):
@@ -1489,11 +1492,13 @@ class Monitor:
 
     async def refresh(self, sample_stats=True):
         async with self.lock:
-            if not self.state['active'] or not self.state['channel']:
+            if not self.state['active'] or not self.state['channel'] or monotonic() < self.discovery_after:
                 return
             try:
                 client = self.client(random_reader=True)
-                entity = await self.channel_entity(self.state['channel'], client)
+                channel = self.state['channel']
+                entity = (await client.get_input_entity(channel.rsplit('/', 1)[-1])
+                          if hasattr(client, 'get_input_entity') else await self.channel_entity(channel, client))
                 now_dt = utc_now()
                 now = now_dt.isoformat()
                 cursor = self.state.get('last_post_id')
@@ -1504,6 +1509,7 @@ class Monitor:
                 known = {p['post_id'] for p in self.state['posts']}
                 known_groups = {p.get('grouped_id') for p in self.state['posts'] if p.get('grouped_id')}
                 ids_of_new_posts = []
+                new_posts = []
                 for message in sorted(publications, key=lambda message: message.id):
                     if (getattr(message, 'action', None) or message.id in known
                             or getattr(message, 'grouped_id', None) in known_groups):
@@ -1513,8 +1519,13 @@ class Monitor:
                     # A newly discovered historical message is archived, not tracked.
                     if post_age_seconds(post, now_dt) < MONITOR_HOURS * 3600 and (post['post_text'] or post.get('poll')):
                         ids_of_new_posts.append(post['post_id'])
+                        new_posts.append(post)
                 if newly_discovered:
                     self.state['last_post_id'] = max(message.id for message in newly_discovered)
+                    self.save()
+                if self.on_publication:
+                    for post in new_posts:
+                        self.on_publication(channel, post)
                 # An independent window for every post. Newly seen posts
                 # have already had their initial sample; do not duplicate it.
                 eligible = [p for p in self.state['posts']
@@ -1522,34 +1533,42 @@ class Monitor:
                             and not p.get('missing')
                             and within_window(p, now_dt)
                             and (not p['samples'] or parse_timestamp(p['samples'][-1].get('at')) is None or (now_dt - parse_timestamp(p['samples'][-1]['at'])).total_seconds() >= POLL_SECONDS)]
-                if eligible and sample_stats:
+                sampled = bool(eligible and sample_stats)
+                if sampled:
                     await self.sample_existing(client, entity, eligible, now)
                 # Retain all still-active posts and recent finished ones.
+                trimmed = False
                 if len(self.state['posts']) > MAX_STORED_POSTS:
                     active = [post for post in self.state['posts'] if within_window(post, now_dt)]
                     finished = [p for p in self.state['posts'] if p not in active]
                     keep_finished = max(0, MAX_STORED_POSTS - len(active))
-                    self.state['posts'] = (finished[-keep_finished:] if keep_finished else []) + active
-                    self.state['posts'].sort(key=lambda p: p['post_id'])
+                    retained = (finished[-keep_finished:] if keep_finished else []) + active
+                    trimmed = len(retained) < len(self.state['posts'])
+                    if trimmed:
+                        self.state['posts'] = sorted(retained, key=lambda p: p['post_id'])
+                recovered = bool(self.state['error'])
                 self.state.update({'checked_at': now, 'error': ''})
-                self.save()
                 analyses_started = False
                 for post in self.state['posts']:
                     if self.needs_analysis(post, now_dt):
                         post['suggestion'] = {'status': 'pending', 'message': 'Анализ новости в DeepSeek…'}
                         self.request_analysis(post['post_id'])
                         analyses_started = True
-                if analyses_started:
+                if sampled or trimmed or recovered or analyses_started:
                     self.save()
                 await self.queue_giveaways(client)
                 await self.dispatch_actions()
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                self.state['error'] = str(exc)[:500]
+                if isinstance(exc, (FloodWaitError, FloodPremiumWaitError)):
+                    self.discovery_after = monotonic() + exc.seconds
+                message = str(exc)[:500]
                 self.state['checked_at'] = utc_now().isoformat()
-                self.save()
-                LOG.warning('Channel monitoring: %s', exc)
+                if message != self.state['error']:
+                    self.state['error'] = message
+                    self.save()
+                    LOG.warning('Channel monitoring: %s', exc)
 
     async def channel_reactions(self, channel=None):
         channel = channel or self.state['channel']
@@ -1659,19 +1678,7 @@ class Monitor:
             }, ensure_ascii=False)
         try:
             async with self.analysis_semaphore:
-                timeout = aiohttp.ClientTimeout(total=30)
-                async with aiohttp.ClientSession(timeout=timeout) as session:
-                    async with session.post(
-                        'https://api.deepseek.com/chat/completions',
-                        headers={'Authorization': 'Bearer ' + key},
-                        json={'model': 'deepseek-chat', 'temperature': 0.35,
-                              'response_format': {'type': 'json_object'},
-                              'messages': [{'role': 'system', 'content': prompt}, {'role': 'user', 'content': user_input}]},
-                    ) as response:
-                        body = await response.json(content_type=None)
-                        if response.status >= 400:
-                            raise RuntimeError(f'DeepSeek HTTP {response.status}: {str(body)[:170]}')
-                data = json.loads(body['choices'][0]['message']['content'])
+                data = json.loads(await deepseek_chat(key, prompt, user_input, temperature=0.35, json_mode=True))
                 if not isinstance(data, dict):
                     raise ValueError('DeepSeek returned invalid JSON object')
                 data['post_kind'] = 'ad' if data.get('post_kind') == 'ad' else 'news'

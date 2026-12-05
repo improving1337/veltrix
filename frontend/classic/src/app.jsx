@@ -94,7 +94,7 @@ function App() {
   const readable={
     overview:can('overview.view'),accounts:can('accounts.view')||can('accounts.sessions')||can('accounts.security'),
     upload:['phone','import','settings'].some(right=>can('upload.'+right)),messages:can('messages.view'),
-    automatic:can('automatic.view')||can('automatic.add'),cs3bet:['view','bet','bulk','promo','miniapp','rewards'].some(right=>can('cs3bet.'+right)),scenarios:can('scenarios.view'),
+    automatic:can('automatic.view')||can('automatic.add')||can('automatic.agents')&&who.all_channels,cs3bet:['view','bet','bulk','promo','miniapp','rewards'].some(right=>can('cs3bet.'+right)),scenarios:can('scenarios.view'),
     vpn:['issue','history','settings','miniapp','transfer'].some(right=>can('vpn.'+right)),
     orders:who?.owner||who?.permissions.some(right=>right.startsWith('orders.')&&can(right)),
     settings:can('settings.view')||can('settings.edit')||can('settings.gmail'),users:who?.owner,

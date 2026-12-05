@@ -1543,6 +1543,10 @@ async def api_open(request):
     errors = await set_public(acc, ["bio", "birthday", "photo"])
     return web.json_response({"errors": errors, **await full_info(acc)})
 
+
+async def api_open_bio(request):
+    return web.json_response({"errors": await set_public(get_acc(request), ["bio"])})
+
 async def apply_template_to_account(acc, tpl):
     """Ставит на аккаунт: имя, фамилию, username, био, ДР, аватарку и открывает видимость.
     Возвращает список ошибок (пусто — всё ок)."""
@@ -3444,6 +3448,7 @@ async def main():
         web.delete(r"/api/accounts/{acc}/profile-photos/{pid:\d+}", api_account_photo_delete),
         web.post("/api/accounts/{acc}/profile", api_profile),
         web.post("/api/accounts/{acc}/spam-status", api_spam_status),
+        web.post("/api/accounts/{acc}/open-bio", api_open_bio),
         web.get("/api/accounts/{acc}/full", api_full),
         web.post("/api/accounts/{acc}/open", api_open),
         web.post("/api/accounts/{acc}/last-seen", api_last_seen),
@@ -3498,10 +3503,20 @@ async def main():
                     if account.me and account.client.is_connected() and not is_frozen(account)
                     and flag_for(name) == account_flags.PUBLIC})
 
+    def comment_candidates():
+        return {name: {
+            "name": name, "id": acc.me.id, "client": acc.client,
+            "first_name": acc.me.first_name, "last_name": acc.me.last_name, "username": acc.me.username,
+            "label": display_name(acc.me) or name,
+        } for name, acc in ACCOUNTS.items()
+            if acc.me and acc.client.is_connected() and not is_frozen(acc)
+            and SPAM_STATUS.get(str(acc.me.id), {}).get("label") == "Отсутствует"}
+
     automatic_multi.register(app, service_clients, BASE_DIR,
                        account_ids=lambda: {n: a.me.id for n, a in ACCOUNTS.items()
                                             if a.me is not None}, preferences=preferences.get, giveaway_order=giveaway_order,
-                       stop_giveaway_order=stop_giveaway_order, public_account_count=public_account_count)
+                       stop_giveaway_order=stop_giveaway_order, public_account_count=public_account_count,
+                       comment_candidates=comment_candidates)
     app[channels.ORDER_JOBS_DIRECTORY] = BASE_DIR / "order_jobs"
     app[channels.ORDER_ACCOUNT_CONNECTING] = (
         lambda name: name in ACCOUNTS and not is_frozen(ACCOUNTS[name])

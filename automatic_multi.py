@@ -14,6 +14,7 @@ from aiohttp import web
 
 import panel_users
 from automatic import MAX_PARALLEL_ACTIONS, MembershipRequests, Monitor, clean_link, utc_now
+from comment_agents import CommentAgents
 
 LOG = logging.getLogger(__name__)
 MAX_CHANNELS = 100
@@ -34,7 +35,7 @@ def channel_key(link):
 
 class Hub:
     def __init__(self, directory, clients, account_ids=None, preferences=None,
-                 giveaway_order=None, stop_giveaway_order=None, public_account_count=None):
+                 giveaway_order=None, stop_giveaway_order=None, public_account_count=None, comment_candidates=None):
         self.directory = Path(directory)
         self.registry_path = self.directory / 'automatic_channels.json'
         self.clients = clients
@@ -48,6 +49,8 @@ class Hub:
         # number of simultaneous Telegram actions / DeepSeek HTTP requests.
         self.action_semaphore = asyncio.Semaphore(MAX_PARALLEL_ACTIONS)
         self.analysis_semaphore = asyncio.Semaphore(2)
+        self.agents = (CommentAgents(directory, comment_candidates, self.analysis_semaphore)
+                       if comment_candidates is not None else None)
         self.membership_requests = MembershipRequests()
         self.order = []
         self.lock = asyncio.Lock()
@@ -98,6 +101,8 @@ class Hub:
                           env_directory=self.directory, preferences=self.preferences)
             mon.action_semaphore = self.action_semaphore
             mon.analysis_semaphore = self.analysis_semaphore
+            if self.agents is not None:
+                mon.on_publication = self.agents.new_publication
             mon.membership_requests = self.membership_requests
             mon.giveaway_order = self.giveaway_order
             mon.stop_giveaway_order = self.stop_giveaway_order
@@ -189,6 +194,8 @@ class Hub:
         async with self.lock:
             mon = self.lookup(ident)
             await mon.stop(_JsonRequest())
+            if self.agents is not None:
+                await self.agents.cancel(mon.state['channel'])
             self.order.remove(ident)
             self.monitors.pop(ident)
             # Keep per-channel history file if user later re-adds this channel.
@@ -201,7 +208,10 @@ class Hub:
         return web.json_response(self.snapshot(request))
 
     async def channel_stop(self, request):
-        await self.lookup(request.match_info['id']).stop(_JsonRequest())
+        mon = self.lookup(request.match_info['id'])
+        await mon.stop(_JsonRequest())
+        if self.agents is not None:
+            await self.agents.cancel(mon.state['channel'])
         return web.json_response(self.snapshot(request))
 
     async def channel_config(self, request):
@@ -267,6 +277,8 @@ class Hub:
     async def stop_all(self, request):
         for ident in list(self.order):
             await self.monitors[ident].stop(_JsonRequest())
+        if self.agents is not None:
+            await self.agents.cancel()
         return web.json_response(self.snapshot(request))
 
     async def startup(self, app):
@@ -279,12 +291,17 @@ class Hub:
 
     async def shutdown(self, app):
         await asyncio.gather(*(mon.close() for mon in self.monitors.values()))
+        if self.agents is not None:
+            await self.agents.cancel()
         self.save()
 
 
 def register(app, clients, directory, account_ids=None, preferences=None,
-             giveaway_order=None, stop_giveaway_order=None, public_account_count=None):
-    hub = Hub(directory, clients, account_ids, preferences, giveaway_order, stop_giveaway_order, public_account_count)
+             giveaway_order=None, stop_giveaway_order=None, public_account_count=None, comment_candidates=None):
+    hub = Hub(directory, clients, account_ids, preferences, giveaway_order, stop_giveaway_order,
+              public_account_count, comment_candidates)
+    if hub.agents is not None:
+        hub.agents.register(app)
     app['automatic_hub'] = hub
     app.on_startup.append(hub.startup)
     app.on_cleanup.append(hub.shutdown)
