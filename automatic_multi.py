@@ -282,6 +282,8 @@ class Hub:
         return web.json_response(self.snapshot(request))
 
     async def startup(self, app):
+        if self.agents is not None:
+            self.agents.resume(mon.state['channel'] for mon in self.monitors.values() if mon.state['active'])
         for mon in self.monitors.values():
             if mon.state['active'] and mon.state['channel']:
                 mon.task = asyncio.create_task(mon.loop())
@@ -292,7 +294,7 @@ class Hub:
     async def shutdown(self, app):
         await asyncio.gather(*(mon.close() for mon in self.monitors.values()))
         if self.agents is not None:
-            await self.agents.cancel()
+            await self.agents.cancel(preserve_pending=True)
         self.save()
 
 

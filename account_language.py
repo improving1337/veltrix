@@ -33,19 +33,27 @@ def session_language(account):
         return code
 
 
-def save_language(directory, account, code):
+def session_system_language(account):
+    return getattr(getattr(account.client, "_init_request", None), "system_lang_code", None) or None
+
+
+def save_language(directory, account, code, *, system_code=None):
     init = getattr(account.client, "_init_request", None)
     if init is None:
         raise ValueError("Параметры сессии недоступны")
-    if session_language(account) == code:
+    if session_language(account) == code and (system_code is None or session_system_language(account) == system_code):
         return False
     path = directory / (account.name + ".json")
     config = json.loads(path.read_text(encoding="utf-8-sig"))
     if not isinstance(config, dict):
         raise ValueError("Повреждены настройки аккаунта")
     config["lang_code"] = code
+    if system_code is not None:
+        config["system_lang_code"] = system_code
     private_json(path, config)
     init.lang_code = code
+    if system_code is not None:
+        init.system_lang_code = system_code
     return True
 
 
@@ -102,13 +110,22 @@ class SessionLanguages:
     def plan(self, payload):
         if not isinstance(payload, dict):
             raise ValueError("Проверьте параметры смены языка")
-        shares = parse_shares(payload.get("languages"))
         low, high = payload.get("delay_min"), payload.get("delay_max")
         if type(low) is not int or type(high) is not int or not 0 <= low <= high <= 300:
             raise ValueError("Укажите диапазон задержки от 0 до 300 секунд")
         accounts = dict(self.accounts())
-        current = {name: code for name, account in accounts.items() if (code := session_language(account)) is not None}
-        changes, summary = plan_languages(current, shares)
+        if payload.get("all_russian") is True:
+            target = ("ru", "ru")
+            current = {name: (session_language(account), session_system_language(account))
+                       for name, account in accounts.items() if getattr(account.client, "_init_request", None) is not None}
+            changes, summary = plan_languages(current, {target: Decimal(100)})
+            summary["targets"][0]["language"] = "ru"
+            summary["all_russian"] = True
+        else:
+            shares = parse_shares(payload.get("languages"))
+            current = {name: code for name, account in accounts.items() if (code := session_language(account)) is not None}
+            language_changes, summary = plan_languages(current, shares)
+            changes = [(name, (old, None), (new, None)) for name, old, new in language_changes]
         summary["unavailable"] = len(accounts) - len(current)
         return [(accounts[name], old, new) for name, old, new in changes], summary, (low, high)
 
@@ -143,11 +160,15 @@ class SessionLanguages:
                 if last_change is not None:
                     await asyncio.sleep(max(0, last_change + random.uniform(*delay) - time.monotonic()))
                 async with self.lock:
-                    if self.accounts().get(account.name) is not account or session_language(account) != old:
+                    old_language, old_system = old
+                    new_language, new_system = new
+                    if (self.accounts().get(account.name) is not account
+                            or session_language(account) != old_language
+                            or (new_system is not None and session_system_language(account) != old_system)):
                         job["skipped"] += 1
                         continue
                     try:
-                        save_language(self.directory, account, new)
+                        save_language(self.directory, account, new_language, system_code=new_system)
                     except (OSError, ValueError) as exc:
                         job["errors"].append({"account": account.name, "message": type(exc).__name__})
                     else:

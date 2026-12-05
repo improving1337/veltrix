@@ -8,7 +8,7 @@ import {AccountPicker,Check,Empty,FormActions,Loading,Picker,Problem,TextArea,us
 
 const path='/api/automatic/agents'
 const channelName=link=>link.replace(/^https:\/\/t\.me\//,'')
-const newAgent=()=>({account:'',channels:[],probability:50,enabled:true,style:''})
+const newAgent=()=>({account:'',channels:[],probability:50,enabled:true,style:'',delay_min:0,delay_max:0})
 
 function parseChannels(input) {
   return input.trim().split(/[\s,;]+/).filter(Boolean).map(value=>{
@@ -36,7 +36,7 @@ export default function CommentAgents({close}) {
     action.setError('')
     setChannelInput('')
     setExamples(null)
-    setForm(agent?{...agent}:newAgent())
+    setForm({...newAgent(),...agent})
   }
   function applyChannels(value) {
     try {
@@ -55,7 +55,10 @@ export default function CommentAgents({close}) {
       if(!form.account||!form.style.trim()||!channels.length||form.probability===''){
         throw new Error('Укажите аккаунт, вероятность, канал и стиль')
       }
-      const payload={...form,channels,probability:Number(form.probability)}
+      const delay_min=Number(form.delay_min),delay_max=Number(form.delay_max)
+      if(form.delay_min===''||form.delay_max===''||!Number.isInteger(delay_min)||!Number.isInteger(delay_max)||
+        delay_min<0||delay_min>delay_max||delay_max>2147483647)throw new Error('Проверьте диапазон задержки в целых секундах')
+      const payload={...form,channels,probability:Number(form.probability),delay_min,delay_max}
       if(form.id)await api(path+'/'+url(form.id),{method:'PUT',data:payload})
       else await post(path,payload)
       setForm(null)
@@ -98,8 +101,14 @@ export default function CommentAgents({close}) {
       {form.account&&!accounts.some(account=>account.name===form.account)&&
         <p className="text-sm text-muted-foreground">{form.label} сейчас недоступен. Можно изменить настройки или выбрать другой аккаунт.</p>}
       {!accounts.length&&!form.account&&<p className="text-sm text-muted-foreground">Проверьте спамбан аккаунта во вкладке «Профили». Здесь доступны подключённые аккаунты со статусом «Отсутствует».</p>}
-      <Input label="Вероятность комментария, %" type="number" min={0} max={100} step="any"
-        value={form.probability} onChange={event=>update('probability',event.target.value)}/>
+      <div className="grid gap-3 sm:grid-cols-3">
+        <Input label="Вероятность, %" type="number" min={0} max={100} step="any"
+          value={form.probability} onChange={event=>update('probability',event.target.value)}/>
+        <Input label="Задержка от, с" type="number" min={0} step={1}
+          value={form.delay_min} onChange={event=>update('delay_min',event.target.value)}/>
+        <Input label="Задержка до, с" type="number" min={0} step={1}
+          value={form.delay_max} onChange={event=>update('delay_max',event.target.value)}/>
+      </div>
       <Check checked={form.enabled} onChange={value=>update('enabled',value)}>Агент включён</Check>
       <div className="grid gap-2">
         <Input label="Каналы" placeholder="cs2lab" value={channelInput}
@@ -137,6 +146,7 @@ export default function CommentAgents({close}) {
         <div key={agent.id} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-divider p-3">
           <div className="grid min-w-0 gap-1 text-sm">
             <strong>{agent.label} · {agent.enabled?`${agent.probability}%`:'Выключен'}</strong>
+            {agent.delay_max>0&&<span className="text-xs text-muted-foreground">Задержка {agent.delay_min}–{agent.delay_max} с</span>}
             <span className="break-words text-muted-foreground">{agent.channels.map(channelName).join(', ')}</span>
             {agent.last&&<span className={'break-words '+(agent.last.error?'text-destructive-text':'text-muted-foreground')}>
               {moscow(agent.last.at)} · {agent.last.error||agent.last.text}

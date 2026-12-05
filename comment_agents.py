@@ -3,6 +3,7 @@ import asyncio
 import json
 import logging
 import random
+import time
 from pathlib import Path
 from uuid import uuid4
 from weakref import WeakValueDictionary
@@ -51,15 +52,21 @@ class CommentAgents:
     def __init__(self, directory, candidates, analysis_slots):
         self.directory = Path(directory)
         self.path = self.directory / 'security' / 'comment_agents.json'
+        self.pending_path = self.path.with_name('comment_agent_pending.json')
         self.candidates = candidates
         self.analysis_slots = analysis_slots
         self.comment_slots = asyncio.Semaphore(3)
         self.account_locks = WeakValueDictionary()
         self.blocked_until = {}
         self.tasks = {}
+        self.pending = {}
         self.agents = json_load(self.path)
         if not isinstance(self.agents, dict):
             self.agents = {}
+
+    def store_pending(self, pending):
+        atomic_json_save(self.pending_path, list(pending.values()))
+        self.pending = pending
 
     def store(self, records):
         atomic_json_save(self.path, records)
@@ -100,6 +107,10 @@ class CommentAgents:
             return web.json_response({'error': 'У этого аккаунта уже есть агент'}, status=409)
         if type(probability) not in (int, float) or not 0 <= probability <= 100:
             return web.json_response({'error': 'Вероятность должна быть от 0 до 100%'}, status=400)
+        delay_min = data.get('delay_min', previous.get('delay_min', 0))
+        delay_max = data.get('delay_max', previous.get('delay_max', 0))
+        if type(delay_min) is not int or type(delay_max) is not int or not 0 <= delay_min <= delay_max <= 2147483647:
+            return web.json_response({'error': 'Укажите целые секунды задержки от 0, минимум не больше максимума'}, status=400)
         style = data.get('style')
         if not isinstance(style, str) or not 1 <= len(style.strip()) <= STYLE_LIMIT:
             return web.json_response({'error': f'Укажите стиль до {STYLE_LIMIT} символов'}, status=400)
@@ -110,6 +121,7 @@ class CommentAgents:
         ident = ident or uuid4().hex
         agent = dict(previous, id=ident, account=name, telegram_id=telegram_id, channels=channels,
                      probability=probability, style=style.strip(), enabled=data.get('enabled', True) is True,
+                     delay_min=delay_min, delay_max=delay_max,
                      label=account['label'] if account else previous['label'])
         if telegram_id != previous.get('telegram_id'):
             agent.pop('last', None)
@@ -211,36 +223,78 @@ class CommentAgents:
         return web.json_response(result)
 
     def new_publication(self, channel, post):
+        jobs = []
         for agent in self.agents.values():
             if not agent['enabled'] or channel.casefold() not in agent['channels']:
                 continue
             if random.random() * 100 >= agent['probability']:
                 continue
-            key = (channel.casefold(), post['post_id'], agent['id'])
-            if key not in self.tasks:
-                task = asyncio.create_task(self.run(agent, channel, post))
-                self.tasks[key] = task
-                task.add_done_callback(lambda _, key=key: self.tasks.pop(key, None))
+            delay = random.randint(agent.get('delay_min', 0), agent.get('delay_max', 0))
+            text = post['post_text']
+            if poll := post.get('poll'):
+                text = f'{text}\nОпрос: {poll["question"]}'.strip()
+            job = {'agent': agent, 'channel': channel, 'post_id': post['post_id'], 'text': text, 'due': time.time() + delay}
+            key = self.job_key(job)
+            if key not in self.tasks and key not in self.pending:
+                jobs.append((key, job, delay))
+        delayed = {key: job for key, job, delay in jobs if delay}
+        if delayed:
+            self.store_pending({**self.pending, **delayed})
+        for key, job, _ in jobs:
+            self.schedule(key, job)
 
-    async def run(self, agent, channel, post):
-        text = post['post_text']
-        if poll := post.get('poll'):
-            text = f'{text}\nОпрос: {poll["question"]}'.strip()
+    @staticmethod
+    def job_key(job):
+        return job['channel'].casefold(), job['post_id'], job['agent']['id']
+
+    def schedule(self, key, job):
+        task = asyncio.create_task(self.run(key, job))
+        self.tasks[key] = task
+        task.add_done_callback(lambda _: self.tasks.pop(key, None))
+
+    def resume(self, active_channels):
+        jobs = json_load(self.pending_path, [])
+        if not isinstance(jobs, list) or not jobs:
+            return
+        active = {link.casefold() for link in active_channels}
+        pending = {self.job_key(job): job for job in jobs
+                   if job['channel'].casefold() in active and self.current(job['agent'])}
+        if len(pending) != len(jobs):
+            self.store_pending(pending)
+        else:
+            self.pending = pending
+        for key, job in pending.items():
+            self.schedule(key, job)
+
+    async def run(self, key, job):
+        agent, channel, post_id = job['agent'], job['channel'], job['post_id']
         try:
-            result = await self.send(agent, channel, post['post_id'], text)
+            wait = job['due'] - time.time()
+            if wait > 0:
+                await asyncio.sleep(wait)
+            # Remove before the send. After a crash the outcome may be unknown.
+            if key in self.pending:
+                self.store_pending({other: item for other, item in self.pending.items() if other != key})
+            if not self.current(agent):
+                return
+            result = await self.send(agent, channel, post_id, job['text'])
         except Exception as error:
             result = {'error': str(error)[:300] or type(error).__name__}
-            LOG.warning('Comment agent %s, %s/%s: %s', agent['id'], channel, post['post_id'], result['error'])
+            LOG.warning('Comment agent %s, %s/%s: %s', agent['id'], channel, post_id, result['error'])
         try:
-            self.record(agent, channel, post['post_id'], result)
+            self.record(agent, channel, post_id, result)
         except OSError:
             LOG.exception('Could not save result of comment agent %s', agent['id'])
 
-    async def cancel(self, channel=None):
+    async def cancel(self, channel=None, *, preserve_pending=False):
         tasks = [task for (link, _, _), task in self.tasks.items() if channel is None or link == channel.casefold()]
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        if not preserve_pending:
+            pending = {key: job for key, job in self.pending.items() if channel is not None and key[0] != channel.casefold()}
+            if len(pending) != len(self.pending):
+                self.store_pending(pending)
 
     def register(self, app):
         path = '/api/automatic/agents'

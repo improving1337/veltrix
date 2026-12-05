@@ -10,7 +10,7 @@ from pathlib import Path
 from datetime import datetime, timezone
 from aiohttp import web
 from telethon import TelegramClient, functions, errors
-from account_language import SessionLanguages, session_language
+from account_language import SessionLanguages, session_language, session_system_language
 from account_security import private_json, read_json
 from account_deploy import publish_session
 from panel_users import access
@@ -73,6 +73,7 @@ class SessionAdmin:
             saved = self.security.passwords.get(identity, {})
             rows.append({'name': account.name, 'phone': getattr(me, 'phone', '') or record.get('phone', ''),
                          'owned': self.owned(account), 'working': working, 'language': session_language(account),
+                         'system_language': session_system_language(account),
                          'password': saved.get('password') if access(request).owner else None, 'session_date': record.get('session_date'),
                          'received_at': record['received_at'],
                          'status': record.get('status', ''), 'needs_password': account.name in self.pending})
@@ -221,6 +222,8 @@ class SessionAdmin:
         settings = {'app_id': 2040, 'app_hash': 'b18441a1ff607e10a989891a5462e627'}
         if language := session_language(source):
             settings['lang_code'] = language
+        if system_language := session_system_language(source):
+            settings['system_lang_code'] = system_language
         private_json(config, settings, exclusive=True)
         try:
             publish_session(item['directory']/'new.session', self.root/'Session'/(name+'.session'))

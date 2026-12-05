@@ -1,5 +1,6 @@
 import {useCan} from './access'
 import {useEffect,useMemo,useState} from 'react'
+import {createPortal} from 'react-dom'
 import {ArrowLeft, Camera, Plus, RefreshCw, Shield, Trash2, UserRoundCheck, Users} from 'lucide-react'
 import {Badge} from '@dashral/ui/components/badge'
 import {Button} from '@dashral/ui/components/button'
@@ -49,7 +50,7 @@ function useWide() {
   return wide
 }
 
-function Bulk({table,reload}) {
+function Bulk({table,reload,actionsHost}) {
   const can=useCan()
   const rows=table.getSelectedRowModel().flatRows.map(row=>row.original)
   const filtered=table.getFilteredRowModel().flatRows
@@ -91,8 +92,10 @@ function Bulk({table,reload}) {
       if(errors.length)throw new Error(errors.join(' · '))
     })
   }
-  return <div className="grid gap-2">
-    <FormActions>
+  const canEdit=can('accounts.edit')
+  const canDelete=can('accounts.delete')
+  return <>
+    <div className="flex flex-wrap items-center justify-end gap-2">
       {(can('accounts.edit')||can('accounts.delete'))&&!!filtered.length&&
         <Button variant="outline" disabled={action.busy} onClick={()=>{
           if(allVisible)table.resetRowSelection()
@@ -102,18 +105,27 @@ function Bulk({table,reload}) {
         ['Имя',...selectedCols.map(([,label])=>label)],
         ...exportRows.map(a=>[fullName(a),...selectedCols.map(([, ,read])=>read(a))]),
       ]}/>
-      {!!rows.length&&(can('accounts.edit')||can('accounts.delete'))&&<>
-        <span className="text-sm text-muted-foreground">{rows.length} выбрано</span>
-        {can('accounts.edit')&&<><Picker items={accountFlags} value={flag} onValueChange={setFlag} aria-label="Метка для выбранных"/>
-        <Button variant="outline" disabled={action.busy} onClick={()=>apply('flag')}>Назначить</Button>
-        <Button variant="outline" disabled={action.busy} onClick={()=>apply('lastSeen')}>Скрыть время захода</Button>
-        <Button variant="outline" disabled={action.busy} onClick={()=>apply('bio')}>Открыть био</Button></>}
-        {can('accounts.delete')&&<Button variant="outline" color="destructive" disabled={action.busy} onClick={()=>apply('delete')}><Trash2/>Удалить</Button>}
-      </>}
-    </FormActions>
-    <Problem message={action.error}/>
-    {feedback&&<p className="text-sm text-muted-foreground" role="status">{feedback}</p>}
-  </div>
+    </div>
+    {actionsHost&&createPortal(<>
+      {!!rows.length&&(canEdit||canDelete)&&<div className="mb-3 flex flex-wrap items-center gap-x-4 gap-y-2 rounded-lg border border-divider bg-muted/40 px-3 py-2">
+        <span className="shrink-0 text-sm font-medium">{rows.length} выбрано</span>
+        {canEdit&&<>
+          <div className="flex items-center gap-2">
+            <div className="w-32"><Picker size="sm" items={accountFlags} value={flag} onValueChange={setFlag} aria-label="Метка для выбранных"/></div>
+            <Button size="sm" variant="outline" disabled={action.busy} onClick={()=>apply('flag')}>Назначить метку</Button>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <Button size="sm" variant="outline" disabled={action.busy} onClick={()=>apply('lastSeen')}>Скрыть время захода</Button>
+            <Button size="sm" variant="outline" disabled={action.busy} onClick={()=>apply('bio')}>Открыть био</Button>
+          </div>
+        </>}
+        {canDelete&&<Button size="sm" className="sm:ms-auto" variant="outline" color="destructive"
+          disabled={action.busy} onClick={()=>apply('delete')}><Trash2/>Удалить</Button>}
+      </div>}
+      <Problem message={action.error}/>
+      {feedback&&<p className="mb-3 text-sm text-muted-foreground" role="status">{feedback}</p>}
+    </>,actionsHost)}
+  </>
 }
 
 export function Profiles({parameters,navigate,settings,query}) {
@@ -123,6 +135,7 @@ export function Profiles({parameters,navigate,settings,query}) {
   const [status,setStatus]=useState(parameters.filter||'all')
   const [tag,setTag]=useState('all')
   const [selected,setSelected]=useState('')
+  const [actionsHost,setActionsHost]=useState(null)
   const cleanup=useAction()
   const spamCheck=useAction()
   const [spamPending,setSpamPending]=useState('')
@@ -199,13 +212,14 @@ export function Profiles({parameters,navigate,settings,query}) {
       <Button variant="outline" color="destructive" disabled={cleanup.busy} onClick={removeUnauthorized}>
         <Trash2/>Удалить неавторизованные ({unauthorized.length})
       </Button>}>
-      <div className="mb-4 flex flex-wrap items-center gap-2">
-        <Picker items={statuses} value={status} onValueChange={setStatus} aria-label="Статус"/>
-        <Picker items={[[ 'all','Все метки'],...accountFlags]} value={tag} onValueChange={setTag} aria-label="Метка"/>
-        {!wide&&<Picker items={columns.map(([id,label])=>[id,label])} value={mobile} onValueChange={value=>{setMobile(value);localStorage.setItem('veltrix-accounts-column',value)}} aria-label="Второй столбец"/>}
+      <div className="mb-3 flex flex-wrap items-center gap-2">
+        <div className="min-w-32 flex-1 sm:w-40 sm:flex-none"><Picker size="sm" items={statuses} value={status} onValueChange={setStatus} aria-label="Статус"/></div>
+        <div className="min-w-32 flex-1 sm:w-40 sm:flex-none"><Picker size="sm" items={[[ 'all','Все метки'],...accountFlags]} value={tag} onValueChange={setTag} aria-label="Метка"/></div>
+        {!wide&&<div className="min-w-32 flex-1"><Picker size="sm" items={columns.map(([id,label])=>[id,label])} value={mobile} onValueChange={value=>{setMobile(value);localStorage.setItem('veltrix-accounts-column',value)}} aria-label="Второй столбец"/></div>}
       </div>
+      <div ref={setActionsHost}/>
       {!query.data&&!query.error?<Loading/>:<SortableTable columns={schema} data={data} getRowId={a=>a.name} autoResetPage={false}
-        searchPlaceholder="Поиск по аккаунтам…" emptyMessage="Аккаунты не найдены" toolbar={table=><Bulk table={table} reload={query.reload}/>}/>}
+        searchPlaceholder="Поиск по аккаунтам…" emptyMessage="Аккаунты не найдены" toolbar={table=><Bulk table={table} reload={query.reload} actionsHost={actionsHost}/>}/>}
     </Card>
   </>
 }
@@ -264,7 +278,7 @@ function Profile({account,settings,reload,back,deleted}) {
           </form>
         </Card>
         {(editProfile||can('accounts.security'))&&<Card title="Язык сессии Telegram" description="Применяется при следующем подключении сессии Veltrix.">
-          <SessionLanguage base={base} language={profile?.session_language} reload={details.reload}/>
+          <SessionLanguage base={base} language={profile?.session_language} systemLanguage={profile?.session_system_language} reload={details.reload}/>
         </Card>}
         {editProfile&&<Card title="Приватность">
           <div className="grid gap-4 text-sm">
@@ -288,7 +302,7 @@ function Profile({account,settings,reload,back,deleted}) {
   </>
 }
 
-function SessionLanguage({base,language,reload}) {
+function SessionLanguage({base,language,systemLanguage,reload}) {
   const [value,setValue]=useState(null)
   const action=useAction()
   const [saved,setSaved]=useState(false)
@@ -305,13 +319,17 @@ function SessionLanguage({base,language,reload}) {
     })
   }
   return <form className="grid gap-3" onSubmit={event=>{event.preventDefault();save(code)}}>
-    <p className="text-sm">Текущий язык в настройках — {current}</p>
-    <Input label="Код языка" value={code} onChange={event=>{setSaved(false);setValue(event.target.value.toLowerCase())}} placeholder="ru" required pattern="[a-z]{2,3}(-[a-z0-9]{2,8})?"/>
+    <div className="grid gap-1 text-sm">
+      <p>Язык сессии Veltrix · {current}{language&&' ('+language+')'}</p>
+      <p className="text-muted-foreground">Код системного языка сессии · {systemLanguage||'—'}</p>
+      <p className="text-muted-foreground">Veltrix отправляет код языка при подключении своей сессии.</p>
+    </div>
+    <Input label="Код языка сессии" value={code} onChange={event=>{setSaved(false);setValue(event.target.value.toLowerCase())}} placeholder="ru" required pattern="[a-z]{2,3}(-[a-z0-9]{2,8})*"/>
     <FormActions>
       <Button type="submit" disabled={!language||code===language||action.busy}>Сохранить</Button>
       <Button type="button" variant="outline" disabled={!language||language==='ru'||action.busy} onClick={()=>save('ru')}>Русский</Button>
     </FormActions>
-    {saved&&<p className="text-sm text-success-text" role="status">Язык сохранён.</p>}
+    {saved&&<p className="text-sm text-success-text" role="status">Код сохранён для следующего подключения.</p>}
     <Problem message={action.error}/>
   </form>
 }
@@ -583,7 +601,7 @@ function LanguageDistribution({accounts}) {
     start=end
     return {code,label,count,color,segment}
   })
-  return <section className="grid gap-3 rounded-lg border border-divider p-3" aria-label="Текущее распределение языков">
+  return <section className="grid gap-3 rounded-lg border border-divider p-3" aria-label="Распределение настроенных языков сессий Veltrix">
     <div className="mx-auto grid size-32 place-items-center rounded-full"
       style={{background:`conic-gradient(${slices.map(slice=>slice.segment).join(', ')})`}}>
       <div className="grid size-24 place-content-center rounded-full bg-background text-center">
@@ -613,7 +631,8 @@ function LanguageJob({open,close,reloadInventory,accounts}) {
   const confirm=useConfirm()
   const job=status.data?.job
   const running=job?.running
-  const payload={languages:mode==='single'?[{language:preset==='custom'?custom:preset,percent:100}]:rows.map(({language,percent})=>({language,percent})),
+  const payload={...(mode==='all-russian'?{all_russian:true}:
+    {languages:mode==='single'?[{language:preset==='custom'?custom:preset,percent:100}]:rows.map(({language,percent})=>({language,percent}))}),
     delay_min:Number(low),delay_max:Number(high)}
   useEffect(()=>{
     if(job&&!running)reloadInventory()
@@ -641,20 +660,20 @@ function LanguageJob({open,close,reloadInventory,accounts}) {
       {job.current&&' · '+job.current}{job.skipped>0&&' · пропущено '+job.skipped}{job.errors.length>0&&' · ошибок '+job.errors.length}
     </p>}
     <Dialog open={open} onOpenChange={value=>{if(!value&&!action.busy)close()}} title="Сменить язык на"
-      description="Язык сессий Veltrix применится при следующем подключении." size="lg" form={{onSubmit:refreshPlan}}
+      description="Диаграмма показывает настроенные коды языка сессий Veltrix. Новый код отправляется при следующем подключении сессии." size="lg" form={{onSubmit:refreshPlan}}
       footer={<>
         <Button type="submit" variant="outline" disabled={action.busy||running}>Предпросмотр</Button>
         <Button type="button" disabled={action.busy||running||!preview?.change_count} onClick={start}>Сменить язык</Button>
       </>}>
       <div className="grid gap-3">
         <LanguageDistribution accounts={accounts}/>
-        <Picker label="Режим" items={[[ 'single','Один язык'],['percent','Распределение по процентам']]} value={mode}
+        <Picker label="Режим" items={[[ 'single','Один язык'],['percent','Распределение по процентам'],['all-russian','100% русский']]} value={mode}
           onValueChange={value=>edit(()=>setMode(value))} disabled={running}/>
         {mode==='single'?<div className="grid gap-3 sm:grid-cols-2">
           <Picker label="Язык" items={languagePresets} value={preset} onValueChange={value=>edit(()=>setPreset(value))} disabled={running}/>
           {preset==='custom'&&<Input label="Код языка" value={custom} placeholder="fr" required maxLength={32}
             onChange={event=>edit(()=>setCustom(event.target.value))} disabled={running}/>}
-        </div>:<>
+        </div>:mode==='percent'?<>
           {rows.map((row,index)=><div key={row.id} className="grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] items-end gap-2">
             <Input label={'Язык '+(index+1)} value={row.language} placeholder="ru" required maxLength={32}
               onChange={event=>editRow(row.id,'language',event.target.value)} disabled={running}/>
@@ -665,7 +684,7 @@ function LanguageJob({open,close,reloadInventory,accounts}) {
           </div>)}
           <div><Button type="button" variant="outline" size="sm" disabled={running||rows.length>=30}
             onClick={()=>edit(()=>setRows(previous=>[...previous,{id:previous.at(-1).id+1,language:'',percent:''}]))}><Plus/>Новый язык</Button></div>
-        </>}
+        </>:<p className="text-sm text-muted-foreground">У всех сессий Veltrix язык и системный код будут установлены на ru.</p>}
         <div className="grid grid-cols-2 gap-3">
           <Input label="Задержка от, с" type="number" min={0} max={300} step={1} value={low} required disabled={running}
             onChange={event=>edit(()=>setLow(event.target.value))}/>
@@ -673,11 +692,11 @@ function LanguageJob({open,close,reloadInventory,accounts}) {
             onChange={event=>edit(()=>setHigh(event.target.value))}/>
         </div>
         {summary&&<div className="grid gap-2 rounded-md border border-divider p-3 text-sm">
-          <p>Сохранят язык {num(summary.kept)} из {num(summary.total)} · в плане {num(summary.change_count)} изменений</p>
+          <p>{summary.all_russian?'Уже ru по обоим кодам':'Сохранят язык'} {num(summary.kept)} из {num(summary.total)} · в плане {num(summary.change_count)} изменений</p>
           {summary.unavailable>0&&<p>Язык недоступен для {num(summary.unavailable)} сессий.</p>}
           <table className="text-left">
             <thead><tr><th scope="col">Язык</th><th scope="col">До запуска</th><th scope="col">Цель</th></tr></thead>
-            <tbody>{summary.targets.map(target=><tr key={target.language}><td>{target.language}</td><td>{target.current}</td><td>{target.count}</td></tr>)}</tbody>
+            <tbody>{summary.targets.map(target=><tr key={target.language}><td>{summary.all_russian?'ru / ru':target.language}</td><td>{target.current}</td><td>{target.count}</td></tr>)}</tbody>
           </table>
         </div>}
         {job?.errors.length>0&&<ul className="text-sm text-destructive-text">{job.errors.map(item=><li key={item.account}>{item.account} · {item.message}</li>)}</ul>}
@@ -706,7 +725,10 @@ function SessionsInventory({close}) {
   const columns=[
     {accessorKey:'name',header:'Аккаунт'},
     {accessorKey:'phone',header:'Телефон'},
-    {accessorKey:'language',header:'Язык'},
+    {accessorKey:'language',header:'Язык сессии Veltrix',cell:({row,getValue})=><div className="grid gap-1">
+      <span>{getValue()||'—'}</span>
+      {row.original.system_language&&<span className="text-xs text-muted-foreground">Системный · {row.original.system_language}</span>}
+    </div>},
     {id:'owned',header:'Происхождение',accessorFn:row=>row.owned?'Своя':'Внешняя'},
     {id:'password',header:'Пароль 2FA',cell:({row})=>row.original.password?<Input type="password" value={row.original.password} readOnly aria-label="Пароль 2FA"/>:'—'},
     {id:'received',header:'Получена (МСК)',accessorFn:row=>row.received_at,cell:({getValue})=>moscow(getValue())},

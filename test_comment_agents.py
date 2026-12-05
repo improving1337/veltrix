@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
@@ -76,3 +76,36 @@ class CommentAgentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status, 200)
         self.assertEqual((await response.json())['style'], 'фальконс сегодня разнесли')
         self.assertEqual(self.agents.generate.await_args.args[1], {'examples': examples})
+
+    async def test_delayed_comment_keeps_its_due_time_after_restart(self):
+        response = await self.http.post(self.path, json={**self.config, 'delay_min': 1000, 'delay_max': 500})
+        self.assertEqual(response.status, 400)
+        self.config.update(delay_min=500, delay_max=1000)
+        agent = await self.create()
+        post = {'post_id': 42, 'post_text': 'Falcons выиграли'}
+        with (patch('comment_agents.time', SimpleNamespace(time=lambda: 1000)),
+              patch('comment_agents.random.randint', return_value=750) as choose):
+            self.agents.new_publication(self.channel, post)
+            await asyncio.sleep(0)
+            self.telegram.send_message.assert_not_awaited()
+            self.assertEqual(next(iter(self.agents.pending.values()))['due'], 1750)
+            choose.assert_called_once_with(500, 1000)
+            await self.agents.cancel(preserve_pending=True)
+        restored = CommentAgents(self.root, self.accounts.copy, asyncio.Semaphore(2))
+        restored.generate = self.agents.generate
+        self.assertEqual(restored.agents[agent['id']]['delay_min'], 500)
+        with patch('comment_agents.time', SimpleNamespace(time=lambda: 1750)):
+            restored.resume([self.channel])
+            await asyncio.gather(*restored.tasks.values())
+        self.telegram.send_message.assert_awaited_once()
+        self.assertFalse(restored.pending)
+
+    async def test_stopping_channel_clears_delayed_comments(self):
+        self.config.update(delay_min=500, delay_max=500)
+        await self.create()
+        self.agents.new_publication(self.channel, {'post_id': 42, 'post_text': 'Следующая публикация'})
+        await self.agents.cancel(self.channel)
+        self.agents.resume([self.channel])
+        self.assertFalse(self.agents.tasks)
+        self.assertFalse(self.agents.pending)
+        self.telegram.send_message.assert_not_awaited()

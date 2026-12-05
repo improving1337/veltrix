@@ -1504,7 +1504,8 @@ async def set_last_seen_hidden(acc, hidden):
 
 async def full_info(acc):
     info = await get_full(acc)
-    info["session_language"] = account_language.session_language(acc) or "en"
+    info["session_language"] = account_language.session_language(acc)
+    info["session_system_language"] = account_language.session_system_language(acc)
     try:
         info["last_seen_hidden"] = await is_last_seen_hidden(acc)
     except Exception:
