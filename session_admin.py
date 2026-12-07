@@ -2,7 +2,9 @@
 import asyncio
 import hashlib
 import re
+import secrets
 import shutil
+import string
 import tempfile
 import time
 import uuid
@@ -140,7 +142,7 @@ class SessionAdmin:
             item['client'].session.close()
             shutil.rmtree(item['directory'], ignore_errors=True)
 
-    async def replace(self, source, *, force=False):
+    async def replace(self, source, *, force=False, automatic_2fa=None):
         if (self.owned(source) and not force) or source.me is None:
             return
         record = self.records.setdefault(source.name, {'received_at': time.time()})
@@ -151,6 +153,8 @@ class SessionAdmin:
         self.security.suspended.add(source.name)
         directory = Path(tempfile.mkdtemp(prefix='reissue-', dir=self.root/'temp'))
         item = {'directory': directory, 'source': source, 'expires': time.time()+600}
+        if automatic_2fa is not None:
+            item['automatic_2fa'] = automatic_2fa
         try:
             client = self.factory(str(directory/'new'), 2040, 'b18441a1ff607e10a989891a5462e627', flood_sleep_threshold=0)
             item['client'] = client
@@ -164,6 +168,8 @@ class SessionAdmin:
             await self.call(client.connect())
             sent = await self.call(client.send_code_request('+'+me.phone.lstrip('+')))
             record['status'] = 'Ожидание нового кода Telegram'
+            if self.job and self.job.get('imported'):
+                self.job['activity'] = f'Жду код для {source.name}.'
             self.save()
             code = None
             end = time.monotonic()+90
@@ -185,6 +191,8 @@ class SessionAdmin:
                 await asyncio.sleep(2)
             if not code:
                 raise RuntimeError('CodeNotReceivedUseDeploy')
+            if self.job and self.job.get('imported'):
+                self.job['activity'] = f'Проверяю вход для {source.name}.'
             try:
                 await self.call(client.sign_in(phone=me.phone, code=code, phone_code_hash=sent.phone_code_hash))
             except errors.SessionPasswordNeededError:
@@ -220,6 +228,8 @@ class SessionAdmin:
         name = 'own_'+str(me.id)+'_'+uuid.uuid4().hex[:8]
         config = self.root/'Account'/(name+'.json')
         settings = {'app_id': 2040, 'app_hash': 'b18441a1ff607e10a989891a5462e627'}
+        if 'automatic_2fa' in item:
+            settings['automatic_2fa'] = item['automatic_2fa']
         if language := session_language(source):
             settings['lang_code'] = language
         if system_language := session_system_language(source):
@@ -244,20 +254,44 @@ class SessionAdmin:
         self.security.state.setdefault('accounts', {}).pop(new.name, None)
         self.security.save()
 
-    async def run(self, name=None, *, force=False, names=None):
-        self.job = {'running': True, 'done': 0, 'errors': 0, 'account': name}
+    async def run(self, name=None, *, force=False, names=None, imported_job=None, reissue=True, enable_2fa=None):
+        self.job = imported_job if imported_job is not None else {
+            'running': True, 'done': 0, 'errors': 0, 'account': name}
         try:
             if names is not None:
                 sources = [self.accounts().get(account_name) for account_name in names]
             else:
                 sources = list(self.accounts().values()) if name is None else [self.accounts().get(name)]
-            for source in sources:
+            for index, source in enumerate(sources):
+                if imported_job is not None:
+                    self.job['remaining'] = len(sources) - index - 1
                 if (source is None or self.accounts().get(source.name) is not source or not source.me
                         or (self.owned(source) and not force)):
+                    if imported_job is not None:
+                        self.job['errors'] += 1
                     continue
                 try:
                     async with self.security.lock:
-                        if force:
+                        if imported_job is not None:
+                            if enable_2fa:
+                                self.job['activity'] = f'Проверяю и включаю 2FA для {source.name}.'
+                                record = self.records.setdefault(source.name, {'received_at': time.time()})
+                                try:
+                                    await self.security.ensure_2fa(
+                                        source, record, str(source.me.id),
+                                        password_factory=lambda: ''.join(
+                                            secrets.choice(string.ascii_lowercase + string.digits) for _ in range(16)))
+                                except Exception as exc:
+                                    self.job['errors'] += 1
+                                    record['status'] = '2FA не подтверждена: ' + type(exc).__name__
+                                self.save()
+                            if reissue:
+                                self.job['activity'] = f'Запрашиваю код для {source.name}.'
+                                await self.replace(source, force=True,
+                                                   automatic_2fa=None if enable_2fa is None else False)
+                                if source.name in self.pending:
+                                    self.job['needs_password'] += 1
+                        elif force:
                             await self.replace(source, force=True)
                         else:
                             await self.replace(source)
@@ -274,6 +308,8 @@ class SessionAdmin:
                 self.save()
         finally:
             self.job['running'] = False
+            if imported_job is not None:
+                self.job['activity'] = ''
 
     async def start(self, request, single=False):
         try:
@@ -318,6 +354,10 @@ class SessionAdmin:
         if not isinstance(names, list) or not names or any(
                 not isinstance(name, str) or not name.strip() for name in names):
             return web.json_response({'error': 'Укажите импортированные аккаунты'}, status=400)
+        reissue = data.get('reissue', True)
+        enable_2fa = data.get('enable_2fa')
+        if type(reissue) is not bool or ('enable_2fa' in data and type(enable_2fa) is not bool):
+            return web.json_response({'error': 'Некорректный выбор действий'}, status=400)
         async with self.lock:
             if self.task and not self.task.done():
                 return web.json_response({'error': 'Перевыпуск уже выполняется'}, status=409)
@@ -329,8 +369,19 @@ class SessionAdmin:
                 else:
                     eligible.append(name)
             if eligible:
-                self.task = asyncio.create_task(self.run(force=True, names=eligible))
+                imported_job = {'imported': True, 'running': True, 'remaining': len(eligible),
+                                'activity': '', 'done': 0, 'errors': 0, 'needs_password': 0,
+                                'reissue': reissue, 'account': None}
+                self.job = imported_job
+                self.task = asyncio.create_task(self.run(
+                    force=True, names=eligible, imported_job=imported_job, reissue=reissue, enable_2fa=enable_2fa))
         return web.json_response({'queued': len(eligible), 'skipped': skipped})
+
+    async def imported_progress(self, request):
+        if not is_builtin_admin(request):
+            return web.json_response({'error': 'Доступно только пользователю admin'}, status=403)
+        job = self.job if self.job and self.job.get('imported') else None
+        return web.json_response({'job': job}, headers={'Cache-Control': 'no-store'})
 
     async def password(self, request):
         data = await request.json()
@@ -377,4 +428,5 @@ class SessionAdmin:
         app.router.add_post('/api/2fa/reissue', self.start)
         app.router.add_post('/api/2fa/reissue-one', self.start_one)
         app.router.add_post('/api/2fa/reissue-imported', self.start_imported)
+        app.router.add_get('/api/2fa/reissue-imported', self.imported_progress)
         app.router.add_post('/api/2fa/password', self.password)

@@ -746,6 +746,7 @@ def load_accounts():
             client.account_name = name
             client.issue_handler = record_runtime_account_issue
             acc = Account(name, client, automatic_security=cfg.get("automatic_security") is not False)
+            acc.automatic_2fa = cfg.get("automatic_2fa") is not False
         except Exception as exc:
             ACCOUNT_LOAD_ERRORS[name] = f"ошибка открытия сессии [{type(exc).__name__}]: {exc}"[:240]
             print(f"[LOAD] {name}: {ACCOUNT_LOAD_ERRORS[name]}", flush=True)

@@ -87,7 +87,7 @@ class AccountSecurity:
         if now < record.get("next_2fa_check", 0) and now < record.get("next_sessions_check", 0):
             return
         record["error"] = None
-        if now >= record.get("next_2fa_check", 0):
+        if getattr(account, "automatic_2fa", True) and now >= record.get("next_2fa_check", 0):
             try:
                 await self.ensure_2fa(account, record, identity)
                 record["next_2fa_check"] = now + 86400
@@ -133,7 +133,7 @@ class AccountSecurity:
         record["checked_at"] = self.clock()
         self.save()
 
-    async def ensure_2fa(self, account, record, identity):
+    async def ensure_2fa(self, account, record, identity, *, password_factory=lambda: secrets.token_urlsafe(24)):
         password_info = await self.request(account.client(functions.account.GetPasswordRequest()))
         record["two_factor_enabled"] = bool(password_info.has_password)
         if password_info.has_password:
@@ -146,7 +146,9 @@ class AccountSecurity:
             record["two_factor_status"] = "2FA включена; пароль сохранён" if identity in self.passwords else "2FA уже включена; пароль не изменён"
             return
         # Persist BEFORE the request so crashes/timeouts cannot lose the password.
-        candidate = self.pending.setdefault(identity, {"account": account.name, "password": secrets.token_urlsafe(24)})
+        if identity not in self.pending:
+            self.pending[identity] = {"account": account.name, "password": password_factory()}
+        candidate = self.pending[identity]
         private_json(self.pending_path, self.pending)
         changed = await self.request(account.client.edit_2fa(new_password=candidate["password"], hint="Account security"))
         if not changed:

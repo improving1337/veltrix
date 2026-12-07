@@ -5,7 +5,7 @@ import {Button} from '@dashral/ui/components/button'
 import {Card} from '@dashral/ui/components/card'
 import {Input} from '@dashral/ui/components/input'
 import SortableTable from './tables'
-import {post,reissueAccountSession,upload,useAction,useData} from './api'
+import {post,upload,useAction,useData} from './api'
 import {Check,FormActions,Problem,TextArea,useConfirm} from './ui'
 import {PageHeader} from './page-header'
 
@@ -130,6 +130,8 @@ function DeployImport({reloadAccounts}) {
   const [links,setLinks]=useState('')
   const [message,setMessage]=useState('')
   const job=useData('/api/upload/job',3000)
+  const progress=useData(zipAllowed?'/api/2fa/reissue-imported':null,1000)
+  const importJob=progress.data?.job
   const action=useAction()
   const state=job.data?.job
   const running=state?.status==='running'
@@ -162,24 +164,29 @@ function DeployImport({reloadAccounts}) {
         const phone=accountNumbers.get(account)
         return phone?'+'+phone.replace(/^\+/,''):batch?`${account} (номер не определён)`:'не определён'
       })
-      const accepted=await confirm({
+      const reissue=await confirm({
         title:batch?`Загружено аккаунтов: ${imported.length}`:'Загружен новый аккаунт',
         text:<>{batch?'Номера':'Номер'}: {numbers.join(', ')}<br/>
           {batch?'Перевыпустить сессии для всех загруженных аккаунтов?':'Перевыпустить сессию?'}</>,
         label:batch?'Да, для всех':'Да',
         cancelLabel:'Нет',
       })
-      if (!accepted) return
-      if (batch) {
-        const result=await post('/api/2fa/reissue-imported',{names:imported.map(({account})=>account)})
-        setMessage(`Аккаунтов в очереди на перевыпуск: ${result.queued}.`)
-        if (result.skipped.length) {
-          setUploadErrors([...failures,`Перевыпуск недоступен для аккаунтов: ${result.skipped.join(', ')}.`])
-        }
-      } else {
-        await reissueAccountSession(first.account)
-        setMessage('Перевыпуск сессии запущен. Статус доступен в профиле аккаунта.')
+      const enable2fa=await confirm({
+        title:'Включить 2FA на новых аккаунтах?',
+        text:'Панель сохранит созданные пароли в профилях. Существующие пароли сохранятся.',
+        label:'Да',
+        cancelLabel:'Нет',
+      })
+      if (!reissue&&!enable2fa) return
+      const result=await post('/api/2fa/reissue-imported',{
+        names:imported.map(({account})=>account),
+        reissue,
+        enable_2fa:enable2fa,
+      })
+      if (result.skipped.length) {
+        setUploadErrors([...failures,`Действие недоступно для аккаунтов: ${result.skipped.join(', ')}.`])
       }
+      if (result.queued) await progress.reload()
     })
   }
   return <Card title="Дополнительные способы импорта">
@@ -215,6 +222,11 @@ function DeployImport({reloadAccounts}) {
       <Problem message={action.error}/>
       {uploadErrors.map((error,index)=><Problem key={index} message={error}/>)}
       {message&&<p className="text-sm text-muted-foreground">{message}</p>}
+      {importJob&&<p role="status" className="text-sm text-muted-foreground">
+        {importJob.running
+          ? `Аккаунтов в очереди ${importJob.reissue?'на перевыпуск':'на включение 2FA'}: ${importJob.remaining}. ${importJob.activity}`
+          : `Обработка завершена. Ошибок: ${importJob.errors}. ${importJob.needs_password?'Для продолжения перевыпуска введите текущий пароль 2FA в профиле.':''}`}
+      </p>}
     </div>
   </Card>
 }
