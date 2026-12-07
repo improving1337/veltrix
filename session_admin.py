@@ -13,7 +13,7 @@ from telethon import TelegramClient, functions, errors
 from account_language import SessionLanguages, session_language, session_system_language
 from account_security import private_json, read_json
 from account_deploy import publish_session
-from panel_users import access
+from panel_users import access, is_builtin_admin
 
 
 def fingerprint(client):
@@ -244,10 +244,13 @@ class SessionAdmin:
         self.security.state.setdefault('accounts', {}).pop(new.name, None)
         self.security.save()
 
-    async def run(self, name=None, *, force=False):
+    async def run(self, name=None, *, force=False, names=None):
         self.job = {'running': True, 'done': 0, 'errors': 0, 'account': name}
         try:
-            sources = list(self.accounts().values()) if name is None else [self.accounts().get(name)]
+            if names is not None:
+                sources = [self.accounts().get(account_name) for account_name in names]
+            else:
+                sources = list(self.accounts().values()) if name is None else [self.accounts().get(name)]
             for source in sources:
                 if (source is None or self.accounts().get(source.name) is not source or not source.me
                         or (self.owned(source) and not force)):
@@ -304,6 +307,31 @@ class SessionAdmin:
     async def start_one(self, request):
         return await self.start(request, single=True)
 
+    async def start_imported(self, request):
+        if not is_builtin_admin(request):
+            return web.json_response({'error': 'Доступно только пользователю admin'}, status=403)
+        try:
+            data = await request.json()
+        except (ValueError, TypeError):
+            return web.json_response({'error': 'Некорректный запрос'}, status=400)
+        names = data.get('names') if isinstance(data, dict) else None
+        if not isinstance(names, list) or not names or any(
+                not isinstance(name, str) or not name.strip() for name in names):
+            return web.json_response({'error': 'Укажите импортированные аккаунты'}, status=400)
+        async with self.lock:
+            if self.task and not self.task.done():
+                return web.json_response({'error': 'Перевыпуск уже выполняется'}, status=409)
+            eligible, skipped = [], []
+            for name in dict.fromkeys(names):
+                account = self.accounts().get(name)
+                if account is None or getattr(account, 'automatic_security', True) or not account.me or name in self.pending:
+                    skipped.append(name)
+                else:
+                    eligible.append(name)
+            if eligible:
+                self.task = asyncio.create_task(self.run(force=True, names=eligible))
+        return web.json_response({'queued': len(eligible), 'skipped': skipped})
+
     async def password(self, request):
         data = await request.json()
         name = str(data.get('name', ''))
@@ -348,4 +376,5 @@ class SessionAdmin:
         app.router.add_post('/api/2fa/reset-others', self.reset_other_sessions)
         app.router.add_post('/api/2fa/reissue', self.start)
         app.router.add_post('/api/2fa/reissue-one', self.start_one)
+        app.router.add_post('/api/2fa/reissue-imported', self.start_imported)
         app.router.add_post('/api/2fa/password', self.password)

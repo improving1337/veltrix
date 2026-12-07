@@ -125,7 +125,8 @@ function DeployImport({reloadAccounts}) {
   const viewer=useViewer()
   const confirm=useConfirm()
   const zipAllowed=viewer?.owner&&viewer?.username==='admin'
-  const [file,setFile]=useState(null)
+  const [files,setFiles]=useState([])
+  const [uploadErrors,setUploadErrors]=useState([])
   const [links,setLinks]=useState('')
   const [message,setMessage]=useState('')
   const job=useData('/api/upload/job',3000)
@@ -133,38 +134,72 @@ function DeployImport({reloadAccounts}) {
   const state=job.data?.job
   const running=state?.status==='running'
   const columns=[{accessorKey:'url',header:'Ссылка'},{accessorKey:'state',header:'Статус'},{accessorKey:'note',header:'Результат'}]
+  function importFiles() {
+    return action.run(async()=>{
+      setMessage('')
+      setUploadErrors([])
+      const imported=[]
+      const failures=[]
+      for (const file of files) {
+        try {
+          imported.push(await upload('/api/deploy/session',file))
+        } catch (error) {
+          failures.push(`${file.name} — ${error.message}`)
+        }
+      }
+      setUploadErrors(failures)
+      setFiles([])
+      if (!imported.length) return
+      const first=imported[0]
+      const batch=files.length>1
+      setMessage(batch?`Загружено аккаунтов: ${imported.length} из ${files.length}.`:
+        first.connected?'Сессия добавлена и подключена.':'Сессия добавлена.')
+      const accounts=await reloadAccounts()
+      if (!/\.zip$/i.test(files[0].name)) return
+
+      const accountNumbers=new Map(accounts?.items?.map(account=>[account.name,account.phone]))
+      const numbers=imported.map(({account})=>{
+        const phone=accountNumbers.get(account)
+        return phone?'+'+phone.replace(/^\+/,''):batch?`${account} (номер не определён)`:'не определён'
+      })
+      const accepted=await confirm({
+        title:batch?`Загружено аккаунтов: ${imported.length}`:'Загружен новый аккаунт',
+        text:<>{batch?'Номера':'Номер'}: {numbers.join(', ')}<br/>
+          {batch?'Перевыпустить сессии для всех загруженных аккаунтов?':'Перевыпустить сессию?'}</>,
+        label:batch?'Да, для всех':'Да',
+        cancelLabel:'Нет',
+      })
+      if (!accepted) return
+      if (batch) {
+        const result=await post('/api/2fa/reissue-imported',{names:imported.map(({account})=>account)})
+        setMessage(`Аккаунтов в очереди на перевыпуск: ${result.queued}.`)
+        if (result.skipped.length) {
+          setUploadErrors([...failures,`Перевыпуск недоступен для аккаунтов: ${result.skipped.join(', ')}.`])
+        }
+      } else {
+        await reissueAccountSession(first.account)
+        setMessage('Перевыпуск сессии запущен. Статус доступен в профиле аккаунта.')
+      }
+    })
+  }
   return <Card title="Дополнительные способы импорта">
     <div className="grid gap-3">
       <details className="rounded-lg border border-divider p-3">
         <summary className="cursor-pointer text-sm font-medium">{zipAllowed?'Файл Telethon .session или ZIP':'Файл Telethon .session'}</summary>
-        {zipAllowed&&<p className="mt-2 text-sm text-muted-foreground">ZIP должен содержать один файл .session. Панель подключит эту сессию с выключенной автоматической защитой.</p>}
+        {zipAllowed&&<p className="mt-2 text-sm text-muted-foreground">Можно выбрать несколько ZIP. В каждом архиве должен быть один файл .session. Панель подключит эти сессии с выключенной автоматической защитой.</p>}
         <div className="mt-3 flex flex-wrap items-end gap-3">
-          <Input label={zipAllowed?'Файл сессии или ZIP':'Файл сессии'} type="file" accept={zipAllowed?'.session,.zip':'.session'} onChange={event=>{
-            const selected=event.target.files[0]
-            const allowed=selected&&(selected.name.endsWith('.session')||zipAllowed&&/\.zip$/i.test(selected.name))
-            if(!allowed)event.target.value=''
-            setFile(allowed?selected:null)
+          <Input label={zipAllowed?'Файл сессии или ZIP':'Файл сессии'} type="file" accept={zipAllowed?'.session,.zip':'.session'}
+            multiple={zipAllowed} disabled={action.busy} onChange={event=>{
+            const selected=Array.from(event.currentTarget.files)
+            event.currentTarget.value=''
+            const allowed=(selected.length===1&&selected[0].name.endsWith('.session'))||
+              (zipAllowed&&selected.every(file=>/\.zip$/i.test(file.name)))
+            action.setError(allowed?'':'Выберите один файл .session или только ZIP-архивы.')
+            setFiles(allowed?selected:[])
           }}/>
-          <Button disabled={!file||action.busy} onClick={()=>action.run(async()=>{
-            const result=await upload('/api/deploy/session',file)
-            setMessage(result.connected?'Сессия добавлена и подключена.':'Сессия добавлена.')
-            setFile(null)
-            const accounts=await reloadAccounts()
-            if (/\.zip$/i.test(file.name)) {
-              const phone=accounts?.items?.find(account=>account.name===result.account)?.phone
-              const number=phone?'+'+phone.replace(/^\+/,''):'не определён'
-              const accepted=await confirm({
-                title:'Загружен новый аккаунт',
-                text:<>Номер: {number}<br/>Перевыпустить сессию?</>,
-                label:'Да',
-                cancelLabel:'Нет',
-              })
-              if (!accepted) return
-              await reissueAccountSession(result.account)
-              setMessage('Перевыпуск сессии запущен. Статус доступен в профиле аккаунта.')
-            }
-          })}><FileUp/>Импортировать</Button>
+          <Button disabled={!files.length||action.busy} onClick={importFiles}><FileUp/>Импортировать</Button>
         </div>
+        {files.length>0&&<p className="mt-2 break-all text-sm text-muted-foreground">{files.map(file=>file.name).join(', ')}</p>}
       </details>
       <details className="rounded-lg border border-divider p-3">
         <summary className="cursor-pointer text-sm font-medium">Архивы по ссылкам</summary>
@@ -178,6 +213,7 @@ function DeployImport({reloadAccounts}) {
         </div>
       </details>
       <Problem message={action.error}/>
+      {uploadErrors.map((error,index)=><Problem key={index} message={error}/>)}
       {message&&<p className="text-sm text-muted-foreground">{message}</p>}
     </div>
   </Card>
