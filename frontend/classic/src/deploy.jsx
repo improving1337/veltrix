@@ -121,17 +121,32 @@ function DeployPhonePrefix({current,reload}) {
   </Card>
 }
 
+const importResultColumns=[
+  {accessorKey:'phone',header:'Аккаунт',enableHiding:false,enableSorting:false},
+  {accessorKey:'session',header:'Новая сессия',enableHiding:false,enableSorting:false},
+  {accessorKey:'password',header:'Пароль 2FA',enableHiding:false,enableSorting:false},
+]
+
 function DeployImport({reloadAccounts}) {
   const viewer=useViewer()
   const confirm=useConfirm()
   const zipAllowed=viewer?.owner&&viewer?.username==='admin'
   const [files,setFiles]=useState([])
   const [uploadErrors,setUploadErrors]=useState([])
+  const [resultJobId,setResultJobId]=useState(null)
   const [links,setLinks]=useState('')
   const [message,setMessage]=useState('')
   const job=useData('/api/upload/job',3000)
   const progress=useData(zipAllowed?'/api/2fa/reissue-imported':null,1000)
   const importJob=progress.data?.job
+  const resultRows=resultJobId&&importJob?.id===resultJobId&&!importJob.running
+    ? Object.entries(importJob.results).map(([name,result])=>({
+      name,
+      phone:result.phone?'+'+result.phone.replace(/^\+/,''):'—',
+      session:result.new_session?'Новая':'Ошибка',
+      password:result.has_password?'Есть':'Нет',
+    }))
+    : []
   const action=useAction()
   const state=job.data?.job
   const running=state?.status==='running'
@@ -140,6 +155,7 @@ function DeployImport({reloadAccounts}) {
     return action.run(async()=>{
       setMessage('')
       setUploadErrors([])
+      setResultJobId(null)
       const imported=[]
       const failures=[]
       for (const file of files) {
@@ -186,7 +202,8 @@ function DeployImport({reloadAccounts}) {
       if (result.skipped.length) {
         setUploadErrors([...failures,`Действие недоступно для аккаунтов: ${result.skipped.join(', ')}.`])
       }
-      if (result.queued) await progress.reload()
+      setResultJobId(result.id)
+      await progress.reload()
     })
   }
   return <Card title="Дополнительные способы импорта">
@@ -227,6 +244,8 @@ function DeployImport({reloadAccounts}) {
           ? `Аккаунтов в очереди ${importJob.reissue?'на перевыпуск':'на включение 2FA'}: ${importJob.remaining}. ${importJob.activity}`
           : `Обработка завершена. Ошибок: ${importJob.errors}. ${importJob.needs_password?'Для продолжения перевыпуска введите текущий пароль 2FA в профиле.':''}`}
       </p>}
+      {resultRows.length>0&&<SortableTable columns={importResultColumns} data={resultRows}
+        getRowId={row=>row.name} pageSizes={[resultRows.length]} footer={false}/>}
     </div>
   </Card>
 }

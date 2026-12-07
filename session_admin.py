@@ -153,6 +153,8 @@ class SessionAdmin:
         self.security.suspended.add(source.name)
         directory = Path(tempfile.mkdtemp(prefix='reissue-', dir=self.root/'temp'))
         item = {'directory': directory, 'source': source, 'expires': time.time()+600}
+        if self.job and self.job.get('imported'):
+            item['result'] = self.job['results'].get(source.name)
         if automatic_2fa is not None:
             item['automatic_2fa'] = automatic_2fa
         try:
@@ -253,6 +255,8 @@ class SessionAdmin:
         # Reset attempts use the new client only, obeying Telegram's fresh-session restriction.
         self.security.state.setdefault('accounts', {}).pop(new.name, None)
         self.security.save()
+        if item.get('result') is not None:
+            item['result']['new_session'] = True
 
     async def run(self, name=None, *, force=False, names=None, imported_job=None, reissue=True, enable_2fa=None):
         self.job = imported_job if imported_job is not None else {
@@ -285,6 +289,8 @@ class SessionAdmin:
                                     self.job['errors'] += 1
                                     record['status'] = '2FA не подтверждена: ' + type(exc).__name__
                                 self.save()
+                                self.job['results'][source.name]['has_password'] = bool(
+                                    self.security.passwords.get(str(source.me.id), {}).get('password'))
                             if reissue:
                                 self.job['activity'] = f'Запрашиваю код для {source.name}.'
                                 await self.replace(source, force=True,
@@ -362,20 +368,27 @@ class SessionAdmin:
             if self.task and not self.task.done():
                 return web.json_response({'error': 'Перевыпуск уже выполняется'}, status=409)
             eligible, skipped = [], []
+            results = {}
             for name in dict.fromkeys(names):
                 account = self.accounts().get(name)
+                me = getattr(account, 'me', None)
+                record = self.records.get(name, {})
+                identity = str(me.id) if me else record.get('telegram_id')
+                results[name] = {'phone': getattr(me, 'phone', None) or record.get('phone') or '',
+                                 'new_session': False,
+                                 'has_password': bool(self.security.passwords.get(identity, {}).get('password'))}
                 if account is None or getattr(account, 'automatic_security', True) or not account.me or name in self.pending:
                     skipped.append(name)
                 else:
                     eligible.append(name)
+            imported_job = {'id': uuid.uuid4().hex, 'imported': True, 'running': bool(eligible),
+                            'remaining': len(eligible), 'activity': '', 'done': 0, 'errors': 0,
+                            'needs_password': 0, 'reissue': reissue, 'account': None, 'results': results}
+            self.job = imported_job
             if eligible:
-                imported_job = {'imported': True, 'running': True, 'remaining': len(eligible),
-                                'activity': '', 'done': 0, 'errors': 0, 'needs_password': 0,
-                                'reissue': reissue, 'account': None}
-                self.job = imported_job
                 self.task = asyncio.create_task(self.run(
                     force=True, names=eligible, imported_job=imported_job, reissue=reissue, enable_2fa=enable_2fa))
-        return web.json_response({'queued': len(eligible), 'skipped': skipped})
+        return web.json_response({'id': imported_job['id'], 'queued': len(eligible), 'skipped': skipped})
 
     async def imported_progress(self, request):
         if not is_builtin_admin(request):
