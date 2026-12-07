@@ -7,12 +7,37 @@ import shutil
 import sqlite3
 import tempfile
 import time
+import zipfile
+import zlib
 from pathlib import Path
 
 from aiohttp import web
 from telethon import TelegramClient, errors
 
 from account_security import private_json
+from panel_users import is_builtin_admin
+
+MAX_SESSION_BYTES = 15 * 1024 * 1024
+SESSION_FILENAME = re.compile(r"[A-Za-z0-9_+\-]{1,100}\.session")
+
+
+def read_session_archive(path):
+    with zipfile.ZipFile(path) as archive:
+        sessions = [entry for entry in archive.infolist()
+                    if not entry.is_dir() and entry.filename.endswith(".session")]
+        if len(sessions) != 1:
+            raise ValueError("В ZIP должен быть ровно один файл .session.")
+        entry = sessions[0]
+        filename = entry.filename.replace("\\", "/").rsplit("/", 1)[-1]
+        if not SESSION_FILENAME.fullmatch(filename):
+            raise ValueError("Недопустимое имя файла .session в ZIP.")
+        if entry.file_size > MAX_SESSION_BYTES:
+            raise OverflowError()
+        with archive.open(entry) as stream:
+            content = stream.read(MAX_SESSION_BYTES + 1)
+        if len(content) > MAX_SESSION_BYTES:
+            raise OverflowError()
+        return filename, content
 
 
 def fail(message, status=400):
@@ -191,25 +216,39 @@ class AccountDeploy:
             reader = await request.multipart()
             part = await reader.next()
             if part is None or not part.filename:
-                return fail("Выберите файл .session.")
+                return fail("Выберите файл .session или .zip.")
             filename = part.filename
-            if not re.fullmatch(r"[A-Za-z0-9_+\-]{1,100}\.session", filename):
+            zipped = filename.lower().endswith(".zip")
+            if zipped and not is_builtin_admin(request):
+                return fail("Импорт ZIP доступен только пользователю admin.", 403)
+            if not zipped and not SESSION_FILENAME.fullmatch(filename):
                 return fail("Имя файла: латинские буквы, цифры, +, - и _, расширение .session.")
-            name = Path(filename).stem
-            session = self.directory / "Session" / filename
-            config = self.directory / "Account" / (name + ".json")
-            if session.exists() or config.exists() or name in self.accounts():
-                return fail("Аккаунт или файл с таким именем уже существует.", 409)
             temporary = Path(tempfile.mkdtemp(prefix="session-", dir=self.directory / "temp"))
-            source = temporary / filename
+            source = temporary / "upload"
             try:
                 total = 0
                 with source.open("xb") as stream:
                     while chunk := await part.read_chunk():
                         total += len(chunk)
-                        if total > 15 * 1024 * 1024:
-                            return fail("Файл .session больше 15 МБ.", 413)
+                        if total > MAX_SESSION_BYTES:
+                            return fail("Файл больше 15 МБ.", 413)
                         stream.write(chunk)
+                if zipped:
+                    try:
+                        filename, content = await asyncio.to_thread(read_session_archive, source)
+                    except OverflowError:
+                        return fail("Файл .session внутри ZIP больше 15 МБ.", 413)
+                    except ValueError as exc:
+                        return fail(str(exc))
+                    except (zipfile.BadZipFile, RuntimeError, OSError, EOFError, zlib.error):
+                        return fail("Не удалось прочитать ZIP. Проверьте формат и отсутствие пароля.")
+                    source = temporary / filename
+                    source.write_bytes(content)
+                name = Path(filename).stem
+                session = self.directory / "Session" / filename
+                config = self.directory / "Account" / (name + ".json")
+                if session.exists() or config.exists() or name in self.accounts():
+                    return fail("Аккаунт или файл с таким именем уже существует.", 409)
                 try:
                     with sqlite3.connect(source.as_uri() + "?mode=ro", uri=True) as db:
                         if db.execute("PRAGMA quick_check").fetchone()[0] != "ok":
@@ -219,7 +258,10 @@ class AccountDeploy:
                             raise ValueError()
                 except (sqlite3.Error, ValueError):
                     return fail("Это не авторизованный файл сессии Telethon (SQLite).")
-                private_json(config, {"app_id": 2040, "app_hash": "b18441a1ff607e10a989891a5462e627"}, exclusive=True)
+                settings = {"app_id": 2040, "app_hash": "b18441a1ff607e10a989891a5462e627"}
+                if zipped:
+                    settings["automatic_security"] = False
+                private_json(config, settings, exclusive=True)
                 try:
                     publish_session(source, session)
                 except Exception:

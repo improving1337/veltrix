@@ -1,7 +1,9 @@
+import io
 import json
 import sqlite3
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock
@@ -11,6 +13,7 @@ from aiohttp.test_utils import TestClient, TestServer
 from telethon import errors
 
 from account_deploy import AccountDeploy
+from panel_users import IDENTITY
 
 
 def session_bytes():
@@ -46,7 +49,14 @@ class DeployTests(unittest.IsolatedAsyncioTestCase):
         self.connect = AsyncMock(return_value=(1, 1))
         self.deploy = AccountDeploy(self.root, lambda: self.accounts, self.connect,
                                     client_factory=FakeClient, clock=lambda: self.now)
-        app = web.Application()
+        self.identity = ("admin", None)
+
+        @web.middleware
+        async def panel_identity(request, handler):
+            request[IDENTITY] = self.identity
+            return await handler(request)
+
+        app = web.Application(middlewares=[panel_identity])
         self.deploy.register(app)
         self.http = TestClient(TestServer(app))
         await self.http.start_server()
@@ -151,6 +161,42 @@ class DeployTests(unittest.IsolatedAsyncioTestCase):
         response, body = await self.upload('bad.session', b'not sqlite')
         self.assertEqual(response.status, 400)
         self.assertEqual(list((self.root / 'Session').iterdir()), [])
+
+    async def test_zip_imports_only_the_session_and_disables_automatic_security(self):
+        content = session_bytes()
+        archive = io.BytesIO()
+        with zipfile.ZipFile(archive, 'w', compression=zipfile.ZIP_DEFLATED) as zipped:
+            zipped.writestr('folder/sample.session', content)
+            zipped.writestr('../ignored.json', '{"automatic_security": true}')
+
+        response, body = await self.upload('backup.zip', archive.getvalue())
+        self.assertEqual(response.status, 200, body)
+        self.assertEqual((self.root / 'Session/sample.session').read_bytes(), content)
+        config = json.loads((self.root / 'Account/sample.json').read_text())
+        self.assertIs(config['automatic_security'], False)
+        self.assertFalse((self.root / 'temp/ignored.json').exists())
+
+    async def test_zip_requires_exactly_one_session(self):
+        for filenames in (('notes.txt',), ('one.session', 'nested/two.session')):
+            with self.subTest(filenames=filenames):
+                archive = io.BytesIO()
+                with zipfile.ZipFile(archive, 'w') as zipped:
+                    for filename in filenames:
+                        zipped.writestr(filename, b'ignored')
+                response, body = await self.upload('backup.zip', archive.getvalue())
+                self.assertEqual(response.status, 400, body)
+        self.assertEqual(list((self.root / 'Session').iterdir()), [])
+
+    async def test_zip_requires_builtin_admin(self):
+        for identity in (None, ("operator", 1), ("admin", 1)):
+            with self.subTest(identity=identity):
+                self.identity = identity
+                response, body = await self.upload('backup.ZIP', b'not parsed')
+                self.assertEqual(response.status, 403, body)
+        self.connect.assert_not_awaited()
+        self.assertEqual(list((self.root / 'Session').iterdir()), [])
+        response, body = await self.upload('sample.session', session_bytes())
+        self.assertEqual(response.status, 200, body)
 
 
 if __name__ == '__main__':

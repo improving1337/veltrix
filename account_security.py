@@ -69,6 +69,8 @@ class AccountSecurity:
             await self._check(account)
 
     async def _check(self, account):
+        if not getattr(account, "automatic_security", True):
+            return
         if account.name in self.suspended or account.me is None or self.accounts().get(account.name) is not account:
             return
         record = self.state.setdefault("accounts", {}).setdefault(account.name, {})

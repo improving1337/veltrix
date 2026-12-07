@@ -1,4 +1,4 @@
-import {useCan} from './access'
+import {useCan,useViewer} from './access'
 import {useEffect,useEffectEvent,useState} from 'react'
 import {FileUp, Phone, Plus, Shield} from 'lucide-react'
 import {Button} from '@dashral/ui/components/button'
@@ -122,6 +122,8 @@ function DeployPhonePrefix({current,reload}) {
 }
 
 function DeployImport({reloadAccounts}) {
+  const viewer=useViewer()
+  const zipAllowed=viewer?.owner&&viewer?.username==='admin'
   const [file,setFile]=useState(null)
   const [links,setLinks]=useState('')
   const [message,setMessage]=useState('')
@@ -133,9 +135,15 @@ function DeployImport({reloadAccounts}) {
   return <Card title="Дополнительные способы импорта">
     <div className="grid gap-3">
       <details className="rounded-lg border border-divider p-3">
-        <summary className="cursor-pointer text-sm font-medium">Файл Telethon .session</summary>
+        <summary className="cursor-pointer text-sm font-medium">{zipAllowed?'Файл Telethon .session или ZIP':'Файл Telethon .session'}</summary>
+        {zipAllowed&&<p className="mt-2 text-sm text-muted-foreground">ZIP должен содержать один файл .session. Панель подключит эту сессию с выключенной автоматической защитой.</p>}
         <div className="mt-3 flex flex-wrap items-end gap-3">
-          <Input label="Файл сессии" type="file" accept=".session" onChange={event=>setFile(event.target.files[0])}/>
+          <Input label={zipAllowed?'Файл сессии или ZIP':'Файл сессии'} type="file" accept={zipAllowed?'.session,.zip':'.session'} onChange={event=>{
+            const selected=event.target.files[0]
+            const allowed=selected&&(selected.name.endsWith('.session')||zipAllowed&&/\.zip$/i.test(selected.name))
+            if(!allowed)event.target.value=''
+            setFile(allowed?selected:null)
+          }}/>
           <Button disabled={!file||action.busy} onClick={()=>action.run(async()=>{
             const result=await upload('/api/deploy/session',file);setMessage(result.connected?'Сессия добавлена и подключена.':'Сессия добавлена.');setFile(null);await reloadAccounts()
           })}><FileUp/>Импортировать</Button>

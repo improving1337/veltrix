@@ -72,7 +72,7 @@ TEMPLATE_ROSTER_FILE = BASE_DIR / "template_roster.json"   # просмотре�
 # PORT оставлен как запасной вариант для обычного запуска вне хостинга.
 HOST = "0.0.0.0"
 PORT = int(os.getenv("SERVER_PORT") or os.getenv("PORT") or os.getenv("P_SERVER_PORT") or "8080")
-PANEL_USER = "admin"
+PANEL_USER = panel_users.OWNER
 PASSWORD_FILE = BASE_DIR / "panel_password.txt"  # создаётся сам при первом запуске
 TEMPLATE_PAGE = 60  # сколько профилей тянем за раз
 # ======================================
@@ -82,8 +82,9 @@ logging.getLogger("telethon.client.updates").setLevel(logging.WARNING)
 
 
 class Account:
-    def __init__(self, name, client):
+    def __init__(self, name, client, automatic_security=True):
         self.name, self.client = name, client
+        self.automatic_security = automatic_security
         self.me = None
         self.status = "не подключён"
         self.avatar_ver = 0
@@ -634,12 +635,14 @@ def place_file(base, data, stats):
         stats["session_names"].add(stem)
 
 
-def process_archive(path, stats, depth=0):
+def process_archive(path, stats, depth=0, *, allow_zip=True):
     """Открывает архив (любая вложенность папок: папка/tdata/сессия и .json, архивы в архивах)
     и раскладывает найденные циферки.session и циферки.json."""
     kind = archive_kind(path)
     if kind is None:
         raise ValueError("не архив или файл повреждён")
+    if kind == "zip" and not allow_zip:
+        raise ValueError("Импорт ZIP доступен только пользователю admin.")
     for name, size, opener in iter_archive(path, kind):
         base = Path(name.replace("\\", "/")).name
         if not base or base.startswith("."):
@@ -656,7 +659,7 @@ def process_archive(path, stats, depth=0):
             try:
                 with opener() as src, open(tmp, "wb") as out:
                     shutil.copyfileobj(src, out)
-                process_archive(tmp, stats, depth + 1)
+                process_archive(tmp, stats, depth + 1, allow_zip=allow_zip)
             except Exception as exc:
                 stats["errors"].append(f"{base}: {type(exc).__name__}: {exc}")
                 print(f"[SORT] вложенный {base}: {type(exc).__name__}: {exc}", flush=True)
@@ -664,13 +667,13 @@ def process_archive(path, stats, depth=0):
                 shutil.rmtree(tmp.parent, ignore_errors=True)
 
 
-def sort_incoming():
+def sort_incoming(*, allow_zip=True):
     """Разбирает папку Sorting. Возвращает статистику. Безопасно вызывать из потока."""
     with SORT_LOCK:
-        return _sort_incoming()
+        return _sort_incoming(allow_zip=allow_zip)
 
 
-def _sort_incoming():
+def _sort_incoming(*, allow_zip=True):
     for d in (SORTING_DIR, ACCOUNT_DIR, SESSION_DIR, TEMP_DIR):
         d.mkdir(exist_ok=True)
     st = new_stats()
@@ -680,7 +683,7 @@ def _sort_incoming():
                 place_file(p.name, p.read_bytes(), st)
                 p.unlink()
             elif archive_kind(p):
-                process_archive(p, st)
+                process_archive(p, st, allow_zip=allow_zip)
                 st["archives"] += 1
                 p.unlink()
             else:
@@ -742,7 +745,7 @@ def load_accounts():
             client.activity = ACCOUNT_ACTIVITY
             client.account_name = name
             client.issue_handler = record_runtime_account_issue
-            acc = Account(name, client)
+            acc = Account(name, client, automatic_security=cfg.get("automatic_security") is not False)
         except Exception as exc:
             ACCOUNT_LOAD_ERRORS[name] = f"ошибка открытия сессии [{type(exc).__name__}]: {exc}"[:240]
             print(f"[LOAD] {name}: {ACCOUNT_LOAD_ERRORS[name]}", flush=True)
@@ -2991,7 +2994,7 @@ async def connect_new_accounts():
     return len(new), ok
 
 
-async def run_upload_job(job):
+async def run_upload_job(job, *, allow_zip):
     try:
         for it in job["items"]:
             if it["state"] != "queue":
@@ -3005,7 +3008,7 @@ async def run_upload_job(job):
                 files = await asyncio.to_thread(download_one, it["url"], tmp)
                 it["note"] = "разбираю архив…"
                 move_to_sorting(files, tmp)
-                st = await asyncio.to_thread(sort_incoming)
+                st = await asyncio.to_thread(sort_incoming, allow_zip=allow_zip)
                 job["totals"]["json"] += st["json"]
                 job["totals"]["session"] += st["session"]
                 if st["errors"]:
@@ -3069,7 +3072,7 @@ async def api_upload_start(request):
     UPLOAD_JOB.clear()
     UPLOAD_JOB.update(status="running", stop=False, error="", items=items,
                       totals={"json": 0, "session": 0, "new": 0, "online": 0})
-    UPLOAD_TASK = asyncio.create_task(run_upload_job(UPLOAD_JOB))
+    UPLOAD_TASK = asyncio.create_task(run_upload_job(UPLOAD_JOB, allow_zip=panel_users.is_builtin_admin(request)))
     return web.json_response({"job": upload_job_view()})
 
 

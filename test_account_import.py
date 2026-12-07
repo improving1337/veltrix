@@ -1,6 +1,8 @@
 import json
+import tarfile
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
@@ -11,6 +13,24 @@ import main
 
 
 class ImportTests(unittest.TestCase):
+    def test_zip_import_policy_applies_to_nested_archives(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            inner = root / 'inner.zip'
+            outer = root / 'outer.tar'
+            with zipfile.ZipFile(inner, 'w') as archive:
+                archive.writestr('sample.session', b'session data')
+            with tarfile.open(outer, 'w') as archive:
+                archive.add(inner, arcname=inner.name)
+
+            with patch.multiple(main, TEMP_DIR=root), patch.object(main, 'place_file') as place_file:
+                stats = main.new_stats()
+                main.process_archive(outer, stats, allow_zip=False)
+                self.assertIn('только пользователю admin', stats['errors'][0])
+                place_file.assert_not_called()
+                main.process_archive(outer, main.new_stats(), allow_zip=True)
+                place_file.assert_called_once()
+
     def test_standalone_session_defaults_and_existing_config_preserved(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

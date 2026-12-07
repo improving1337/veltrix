@@ -13,6 +13,12 @@ from account_security import private_json, read_json
 STORE = web.AppKey("panel_users")
 IDENTITY = "panel_identity"
 OWNER = "admin"
+
+
+def is_builtin_admin(request):
+    return request.get(IDENTITY) == (OWNER, None)
+
+
 SERVICES = {
     "channels": "Подписки", "views": "Просмотры", "reactions": "Реакции", "reposts": "Репосты",
     "polls": "Опросы", "multi": "Уч", "subentry": "Саб+Уч", "starts": "Запуск бота",
