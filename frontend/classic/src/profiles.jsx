@@ -10,7 +10,7 @@ import SortableTable from './tables'
 import {Dialog} from '@dashral/ui/components/dialog'
 import {Input} from '@dashral/ui/components/input'
 import {MetricCard} from '@dashral/ui/components/metric-card'
-import {accountPath,api,del,flags,fullName,moscow,num,post,timestamp,upload,useAction,useData,url} from './api'
+import {accountPath,api,del,flags,fullName,moscow,num,post,reissueAccountSession,timestamp,upload,useAction,useData,url} from './api'
 import {AccountAvatar,AccountState,Check,DownloadButton,Empty,FormActions,Loading,Picker,Problem,useConfirm} from './ui'
 import {PageHeader} from './page-header'
 
@@ -549,7 +549,7 @@ function Security({account,reload}) {
       <FormActions>
         <Button variant="outline" disabled={action.busy||active||!account.connected||item?.needs_password} onClick={()=>action.run(async()=>{
           if(!await confirm({title:'Перевыпустить сессию?',text:'Панель проверит вход в новую сессию перед заменой текущей.'}))return
-          await post('/api/2fa/reissue-one',{name:account.name,confirmed_reissue:true})
+          await reissueAccountSession(account.name)
           setReissuing(true);await inventory.reload()
         })}>Перевыпустить сессию</Button>
         <Button variant="outline" disabled={action.busy} onClick={()=>action.run(async()=>{

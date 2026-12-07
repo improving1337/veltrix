@@ -28,7 +28,7 @@ export function ConfirmProvider({children}) {
     {children}
     <AlertDialog open={!!confirmation} onOpenChange={open => {if (!open) settle(false)}}
       title={confirmation?.title || 'Подтвердите действие'} description={confirmation?.text}
-      confirmLabel={confirmation?.label || 'Подтвердить'} cancelLabel="Отмена"
+      confirmLabel={confirmation?.label || 'Подтвердить'} cancelLabel={confirmation?.cancelLabel || 'Отмена'}
       color={confirmation?.danger ? 'destructive' : 'primary'} onConfirm={() => settle(true)}/>
   </Confirmation.Provider>
 }

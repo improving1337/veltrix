@@ -5,7 +5,7 @@ import {Button} from '@dashral/ui/components/button'
 import {Card} from '@dashral/ui/components/card'
 import {Input} from '@dashral/ui/components/input'
 import SortableTable from './tables'
-import {post,upload,useAction,useData} from './api'
+import {post,reissueAccountSession,upload,useAction,useData} from './api'
 import {Check,FormActions,Problem,TextArea,useConfirm} from './ui'
 import {PageHeader} from './page-header'
 
@@ -123,6 +123,7 @@ function DeployPhonePrefix({current,reload}) {
 
 function DeployImport({reloadAccounts}) {
   const viewer=useViewer()
+  const confirm=useConfirm()
   const zipAllowed=viewer?.owner&&viewer?.username==='admin'
   const [file,setFile]=useState(null)
   const [links,setLinks]=useState('')
@@ -145,7 +146,23 @@ function DeployImport({reloadAccounts}) {
             setFile(allowed?selected:null)
           }}/>
           <Button disabled={!file||action.busy} onClick={()=>action.run(async()=>{
-            const result=await upload('/api/deploy/session',file);setMessage(result.connected?'Сессия добавлена и подключена.':'Сессия добавлена.');setFile(null);await reloadAccounts()
+            const result=await upload('/api/deploy/session',file)
+            setMessage(result.connected?'Сессия добавлена и подключена.':'Сессия добавлена.')
+            setFile(null)
+            const accounts=await reloadAccounts()
+            if (/\.zip$/i.test(file.name)) {
+              const phone=accounts?.items?.find(account=>account.name===result.account)?.phone
+              const number=phone?'+'+phone.replace(/^\+/,''):'не определён'
+              const accepted=await confirm({
+                title:'Загружен новый аккаунт',
+                text:<>Номер: {number}<br/>Перевыпустить сессию?</>,
+                label:'Да',
+                cancelLabel:'Нет',
+              })
+              if (!accepted) return
+              await reissueAccountSession(result.account)
+              setMessage('Перевыпуск сессии запущен. Статус доступен в профиле аккаунта.')
+            }
           })}><FileUp/>Импортировать</Button>
         </div>
       </details>

@@ -19,6 +19,7 @@ export async function api(path, {method = 'GET', data, body, signal} = {}) {
 }
 
 export const post = (path, data = {}) => api(path, {method:'POST', data})
+export const reissueAccountSession = name => post('/api/2fa/reissue-one', {name, confirmed_reissue:true})
 export const del = path => api(path, {method:'DELETE'})
 export const patch = (path, data) => api(path, {method:'PATCH', data})
 export function upload(path, file, fields = {}, field = 'file') {
