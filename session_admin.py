@@ -269,10 +269,12 @@ class SessionAdmin:
             for index, source in enumerate(sources):
                 if imported_job is not None:
                     self.job['remaining'] = len(sources) - index - 1
+                    self.job['current'] = names[index]
                 if (source is None or self.accounts().get(source.name) is not source or not source.me
                         or (self.owned(source) and not force)):
                     if imported_job is not None:
                         self.job['errors'] += 1
+                        self.job['results'][names[index]]['processed'] = True
                     continue
                 try:
                     async with self.security.lock:
@@ -311,11 +313,15 @@ class SessionAdmin:
                 except Exception as exc:
                     self.records.setdefault(source.name, {})['status'] = 'Не перевыпущена: '+type(exc).__name__
                     self.job['errors'] += 1
+                finally:
+                    if imported_job is not None:
+                        self.job['results'][names[index]]['processed'] = True
                 self.save()
         finally:
             self.job['running'] = False
             if imported_job is not None:
                 self.job['activity'] = ''
+                self.job['current'] = None
 
     async def start(self, request, single=False):
         try:
@@ -375,15 +381,17 @@ class SessionAdmin:
                 record = self.records.get(name, {})
                 identity = str(me.id) if me else record.get('telegram_id')
                 results[name] = {'phone': getattr(me, 'phone', None) or record.get('phone') or '',
-                                 'new_session': False,
+                                 'new_session': False, 'processed': False,
                                  'has_password': bool(self.security.passwords.get(identity, {}).get('password'))}
                 if account is None or getattr(account, 'automatic_security', True) or not account.me or name in self.pending:
                     skipped.append(name)
+                    results[name]['processed'] = True
                 else:
                     eligible.append(name)
             imported_job = {'id': uuid.uuid4().hex, 'imported': True, 'running': bool(eligible),
                             'remaining': len(eligible), 'activity': '', 'done': 0, 'errors': 0,
-                            'needs_password': 0, 'reissue': reissue, 'account': None, 'results': results}
+                            'needs_password': 0, 'reissue': reissue, 'enable_2fa': enable_2fa,
+                            'account': None, 'current': None, 'results': results}
             self.job = imported_job
             if eligible:
                 self.task = asyncio.create_task(self.run(

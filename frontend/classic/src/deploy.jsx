@@ -133,35 +133,54 @@ function DeployImport({reloadAccounts}) {
   const zipAllowed=viewer?.owner&&viewer?.username==='admin'
   const [files,setFiles]=useState([])
   const [uploadErrors,setUploadErrors]=useState([])
+  const [importRows,setImportRows]=useState([])
   const [resultJobId,setResultJobId]=useState(null)
+  const [resultJob,setResultJob]=useState(null)
   const [links,setLinks]=useState('')
   const [message,setMessage]=useState('')
   const job=useData('/api/upload/job',3000)
   const progress=useData(zipAllowed?'/api/2fa/reissue-imported':null,1000)
   const importJob=progress.data?.job
-  const resultRows=resultJobId&&importJob?.id===resultJobId&&!importJob.running
-    ? Object.entries(importJob.results).map(([name,result])=>({
-      name,
-      phone:result.phone?'+'+result.phone.replace(/^\+/,''):'—',
-      session:result.new_session?'Новая':'Ошибка',
-      password:result.has_password?'Есть':'Нет',
-    }))
-    : []
+  useEffect(()=>{
+    if(resultJobId&&importJob?.id===resultJobId) setResultJob(importJob)
+  },[resultJobId,importJob])
+  const resultRows=importRows.map(row=>{
+    const result=resultJob?.results?.[row.account]
+    if(!result) return row
+    const active=resultJob.running&&resultJob.current===row.account
+    const finished=result.processed||!resultJob.running
+    return {...row,
+      phone:result.phone?'+'+result.phone.replace(/^\+/,''):row.phone,
+      session:resultJob.reissue
+        ? result.new_session?'Новая':finished?'Ошибка':active?'В работе':'В очереди'
+        : '—',
+      password:result.has_password?'Есть':finished||!resultJob.enable_2fa?'Нет':active?'В работе':'В очереди',
+    }
+  })
   const action=useAction()
   const state=job.data?.job
   const running=state?.status==='running'
   const columns=[{accessorKey:'url',header:'Ссылка'},{accessorKey:'state',header:'Статус'},{accessorKey:'note',header:'Результат'}]
+  function updateImportRow(id,changes) {
+    setImportRows(rows=>rows.map(row=>row.id===id?{...row,...changes}:row))
+  }
   function importFiles() {
     return action.run(async()=>{
       setMessage('')
       setUploadErrors([])
       setResultJobId(null)
+      setResultJob(null)
+      setImportRows(files.map((file,id)=>({id,phone:file.name,session:'В очереди',password:'—'})))
       const imported=[]
       const failures=[]
-      for (const file of files) {
+      for (const [id,file] of files.entries()) {
+        updateImportRow(id,{session:'Загружается'})
         try {
-          imported.push(await upload('/api/deploy/session',file))
+          const result=await upload('/api/deploy/session',file)
+          imported.push({...result,id})
+          updateImportRow(id,{account:result.account,session:'Загружена'})
         } catch (error) {
+          updateImportRow(id,{session:'Ошибка'})
           failures.push(`${file.name} — ${error.message}`)
         }
       }
@@ -173,13 +192,14 @@ function DeployImport({reloadAccounts}) {
       setMessage(batch?`Загружено аккаунтов: ${imported.length} из ${files.length}.`:
         first.connected?'Сессия добавлена и подключена.':'Сессия добавлена.')
       const accounts=await reloadAccounts()
-      if (!/\.zip$/i.test(files[0].name)) return
-
       const accountNumbers=new Map(accounts?.items?.map(account=>[account.name,account.phone]))
-      const numbers=imported.map(({account})=>{
+      const numbers=imported.map(({account,id})=>{
         const phone=accountNumbers.get(account)
-        return phone?'+'+phone.replace(/^\+/,''):batch?`${account} (номер не определён)`:'не определён'
+        const number=phone?'+'+phone.replace(/^\+/,''):null
+        updateImportRow(id,{phone:number||account})
+        return number||(batch?`${account} (номер не определён)`:'не определён')
       })
+      if (!/\.zip$/i.test(files[0].name)) return
       const reissue=await confirm({
         title:batch?`Загружено аккаунтов: ${imported.length}`:'Загружен новый аккаунт',
         text:<>{batch?'Номера':'Номер'}: {numbers.join(', ')}<br/>
@@ -245,7 +265,7 @@ function DeployImport({reloadAccounts}) {
           : `Обработка завершена. Ошибок: ${importJob.errors}. ${importJob.needs_password?'Для продолжения перевыпуска введите текущий пароль 2FA в профиле.':''}`}
       </p>}
       {resultRows.length>0&&<SortableTable columns={importResultColumns} data={resultRows}
-        getRowId={row=>row.name} pageSizes={[resultRows.length]} footer={false}/>}
+        getRowId={row=>String(row.id)} pageSizes={[resultRows.length]} footer={false}/>}
     </div>
   </Card>
 }
