@@ -171,14 +171,40 @@ function DeployImport({reloadAccounts}) {
       setResultJobId(null)
       setResultJob(null)
       setImportRows(files.map((file,id)=>({id,phone:file.name,session:'В очереди',password:'—'})))
+      const archiveImport=files.some(file=>/\.zip$/i.test(file.name))
+      const batch=files.length>1||archiveImport
+      const reissue=zipAllowed&&await confirm({
+        title:batch?'Перевыпустить сессии для всех новых аккаунтов?':'Перевыпустить сессию?',
+        text:'Действие начнётся после успешного импорта.',
+        label:batch?'Да, для всех':'Да',
+        cancelLabel:'Нет',
+      })
+      const enable2fa=zipAllowed&&await confirm({
+        title:batch?'Включить 2FA на новых аккаунтах?':'Включить 2FA на новом аккаунте?',
+        text:'Панель сохранит созданные пароли в профилях. Существующие пароли сохранятся.',
+        label:'Да',
+        cancelLabel:'Нет',
+      })
+      const uploadPath=zipAllowed?'/api/deploy/session?manual_security=1':'/api/deploy/session'
       const imported=[]
       const failures=[]
       for (const [id,file] of files.entries()) {
         updateImportRow(id,{session:'Загружается'})
         try {
-          const result=await upload('/api/deploy/session',file)
-          imported.push({...result,id})
-          updateImportRow(id,{account:result.account,session:'Загружена'})
+          const result=await upload(uploadPath,file)
+          if (result.items) {
+            const archiveRows=result.items.map((item,index)=>{
+              const rowId=`${id}:${index}`
+              if (item.error) failures.push(`${file.name} / ${item.filename} — ${item.error}`)
+              else imported.push({account:item.account,id:rowId})
+              return {id:rowId,phone:item.filename,account:item.account,
+                session:item.error?'Ошибка':'Загружена',password:'—'}
+            })
+            setImportRows(rows=>rows.flatMap(row=>row.id===id?archiveRows:[row]))
+          } else {
+            imported.push({...result,id})
+            updateImportRow(id,{account:result.account,session:'Загружена'})
+          }
         } catch (error) {
           updateImportRow(id,{session:'Ошибка'})
           failures.push(`${file.name} — ${error.message}`)
@@ -188,31 +214,15 @@ function DeployImport({reloadAccounts}) {
       setFiles([])
       if (!imported.length) return
       const first=imported[0]
-      const batch=files.length>1
-      setMessage(batch?`Загружено аккаунтов: ${imported.length} из ${files.length}.`:
+      setMessage(batch?`Загружено аккаунтов: ${imported.length}.`:
         first.connected?'Сессия добавлена и подключена.':'Сессия добавлена.')
       const accounts=await reloadAccounts()
       const accountNumbers=new Map(accounts?.items?.map(account=>[account.name,account.phone]))
-      const numbers=imported.map(({account,id})=>{
+      for (const {account,id} of imported) {
         const phone=accountNumbers.get(account)
         const number=phone?'+'+phone.replace(/^\+/,''):null
         updateImportRow(id,{phone:number||account})
-        return number||(batch?`${account} (номер не определён)`:'не определён')
-      })
-      if (!/\.zip$/i.test(files[0].name)) return
-      const reissue=await confirm({
-        title:batch?`Загружено аккаунтов: ${imported.length}`:'Загружен новый аккаунт',
-        text:<>{batch?'Номера':'Номер'}: {numbers.join(', ')}<br/>
-          {batch?'Перевыпустить сессии для всех загруженных аккаунтов?':'Перевыпустить сессию?'}</>,
-        label:batch?'Да, для всех':'Да',
-        cancelLabel:'Нет',
-      })
-      const enable2fa=await confirm({
-        title:'Включить 2FA на новых аккаунтах?',
-        text:'Панель сохранит созданные пароли в профилях. Существующие пароли сохранятся.',
-        label:'Да',
-        cancelLabel:'Нет',
-      })
+      }
       if (!reissue&&!enable2fa) return
       const result=await post('/api/2fa/reissue-imported',{
         names:imported.map(({account})=>account),
@@ -230,7 +240,7 @@ function DeployImport({reloadAccounts}) {
     <div className="grid gap-3">
       <details className="rounded-lg border border-divider p-3">
         <summary className="cursor-pointer text-sm font-medium">{zipAllowed?'Файл Telethon .session или ZIP':'Файл Telethon .session'}</summary>
-        {zipAllowed&&<p className="mt-2 text-sm text-muted-foreground">Можно выбрать несколько ZIP. В каждом архиве должен быть один файл .session. Панель подключит эти сессии с выключенной автоматической защитой.</p>}
+        {zipAllowed&&<p className="mt-2 text-sm text-muted-foreground">Можно выбрать один или несколько ZIP. Панель импортирует все файлы .session в архивах и пропустит остальные файлы.</p>}
         <div className="mt-3 flex flex-wrap items-end gap-3">
           <Input label={zipAllowed?'Файл сессии или ZIP':'Файл сессии'} type="file" accept={zipAllowed?'.session,.zip':'.session'}
             multiple={zipAllowed} disabled={action.busy} onChange={event=>{
@@ -264,7 +274,7 @@ function DeployImport({reloadAccounts}) {
           ? `Аккаунтов в очереди ${importJob.reissue?'на перевыпуск':'на включение 2FA'}: ${importJob.remaining}. ${importJob.activity}`
           : `Обработка завершена. Ошибок: ${importJob.errors}. ${importJob.needs_password?'Для продолжения перевыпуска введите текущий пароль 2FA в профиле.':''}`}
       </p>}
-      {resultRows.length>0&&<SortableTable columns={importResultColumns} data={resultRows}
+      {resultRows.length>0&&<SortableTable key={resultRows.length} columns={importResultColumns} data={resultRows}
         getRowId={row=>String(row.id)} pageSizes={[resultRows.length]} footer={false}/>}
     </div>
   </Card>

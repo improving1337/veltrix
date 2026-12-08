@@ -143,10 +143,10 @@ class DeployTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status, 200)
         self.assertFalse(self.deploy.pending)
 
-    async def upload(self, filename, content):
+    async def upload(self, filename, content, *, params=None):
         form = FormData()
         form.add_field('file', content, filename=filename, content_type='application/octet-stream')
-        response = await self.http.post('/api/deploy/session', data=form)
+        response = await self.http.post('/api/deploy/session', data=form, params=params)
         return response, await response.json()
 
     async def test_session_upload_and_duplicate_rejected(self):
@@ -162,6 +162,15 @@ class DeployTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status, 400)
         self.assertEqual(list((self.root / 'Session').iterdir()), [])
 
+    async def test_manual_security_for_plain_session_requires_builtin_admin(self):
+        for identity, name in ((('admin', None), 'admin_import'), (('member', None), 'member_import')):
+            self.identity = identity
+            response, body = await self.upload(
+                name + '.session', session_bytes(), params={'manual_security': '1'})
+            self.assertEqual(response.status, 200, body)
+            config = json.loads((self.root / 'Account' / (name + '.json')).read_text())
+            self.assertIs(config.get('automatic_security', True), name == 'member_import')
+
     async def test_zip_imports_only_the_session_and_disables_automatic_security(self):
         content = session_bytes()
         archive = io.BytesIO()
@@ -176,16 +185,28 @@ class DeployTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(config['automatic_security'], False)
         self.assertFalse((self.root / 'temp/ignored.json').exists())
 
-    async def test_zip_requires_exactly_one_session(self):
-        for filenames in (('notes.txt',), ('one.session', 'nested/two.session')):
-            with self.subTest(filenames=filenames):
-                archive = io.BytesIO()
-                with zipfile.ZipFile(archive, 'w') as zipped:
-                    for filename in filenames:
-                        zipped.writestr(filename, b'ignored')
-                response, body = await self.upload('backup.zip', archive.getvalue())
-                self.assertEqual(response.status, 400, body)
+    async def test_zip_requires_at_least_one_session(self):
+        archive = io.BytesIO()
+        with zipfile.ZipFile(archive, 'w') as zipped:
+            zipped.writestr('notes.txt', b'ignored')
+        response, body = await self.upload('backup.zip', archive.getvalue())
+        self.assertEqual(response.status, 400, body)
         self.assertEqual(list((self.root / 'Session').iterdir()), [])
+
+    async def test_zip_imports_multiple_sessions_with_independent_results(self):
+        archive = io.BytesIO()
+        content = session_bytes()
+        with zipfile.ZipFile(archive, 'w') as zipped:
+            zipped.writestr('nested/one.session', content)
+            zipped.writestr('broken.session', b'not SQLite')
+            zipped.writestr('nested/ignored.json', b'ignored')
+            zipped.writestr('two.session', content)
+            zipped.writestr('duplicate/one.session', content)
+        response, body = await self.upload('backup.zip', archive.getvalue())
+        self.assertEqual(response.status, 200, body)
+        self.assertEqual([item.get('account') for item in body['items']], ['one', None, 'two', None])
+        self.assertEqual({path.name for path in (self.root / 'Session').iterdir()}, {'one.session', 'two.session'})
+        self.connect.assert_awaited_once()
 
     async def test_zip_requires_builtin_admin(self):
         for identity in (None, ("operator", 1), ("admin", 1)):

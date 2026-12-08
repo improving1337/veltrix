@@ -18,26 +18,36 @@ from account_security import private_json
 from panel_users import is_builtin_admin
 
 MAX_SESSION_BYTES = 15 * 1024 * 1024
+MAX_ARCHIVE_SESSION_BYTES = 100 * 1024 * 1024
 SESSION_FILENAME = re.compile(r"[A-Za-z0-9_+\-]{1,100}\.session")
 
 
-def read_session_archive(path):
+def extract_session_archive(path, directory):
     with zipfile.ZipFile(path) as archive:
         sessions = [entry for entry in archive.infolist()
                     if not entry.is_dir() and entry.filename.endswith(".session")]
-        if len(sessions) != 1:
-            raise ValueError("В ZIP должен быть ровно один файл .session.")
-        entry = sessions[0]
-        filename = entry.filename.replace("\\", "/").rsplit("/", 1)[-1]
-        if not SESSION_FILENAME.fullmatch(filename):
-            raise ValueError("Недопустимое имя файла .session в ZIP.")
-        if entry.file_size > MAX_SESSION_BYTES:
+        if not sessions:
+            raise ValueError("В ZIP нет файлов .session.")
+        if sum(entry.file_size for entry in sessions if entry.file_size <= MAX_SESSION_BYTES) > MAX_ARCHIVE_SESSION_BYTES:
             raise OverflowError()
-        with archive.open(entry) as stream:
-            content = stream.read(MAX_SESSION_BYTES + 1)
-        if len(content) > MAX_SESSION_BYTES:
-            raise OverflowError()
-        return filename, content
+
+        extracted = []
+        for index, entry in enumerate(sessions):
+            filename = entry.filename.replace("\\", "/").rsplit("/", 1)[-1]
+            source = directory / f"entry-{index}"
+            problem = None
+            if not SESSION_FILENAME.fullmatch(filename):
+                problem = ("Недопустимое имя файла .session в ZIP.", 400)
+            elif entry.file_size > MAX_SESSION_BYTES:
+                problem = ("Файл .session внутри ZIP больше 15 МБ.", 413)
+            else:
+                try:
+                    with archive.open(entry) as stream, source.open("xb") as destination:
+                        shutil.copyfileobj(stream, destination)
+                except (zipfile.BadZipFile, RuntimeError, EOFError, zlib.error, NotImplementedError):
+                    problem = ("Не удалось прочитать файл .session внутри ZIP.", 400)
+            extracted.append((filename, source, problem))
+        return extracted
 
 
 def fail(message, status=400):
@@ -219,6 +229,7 @@ class AccountDeploy:
                 return fail("Выберите файл .session или .zip.")
             filename = part.filename
             zipped = filename.lower().endswith(".zip")
+            manual_security = request.query.get("manual_security") == "1" and is_builtin_admin(request)
             if zipped and not is_builtin_admin(request):
                 return fail("Импорт ZIP доступен только пользователю admin.", 403)
             if not zipped and not SESSION_FILENAME.fullmatch(filename):
@@ -235,42 +246,67 @@ class AccountDeploy:
                         stream.write(chunk)
                 if zipped:
                     try:
-                        filename, content = await asyncio.to_thread(read_session_archive, source)
+                        entries = await asyncio.to_thread(extract_session_archive, source, temporary)
                     except OverflowError:
-                        return fail("Файл .session внутри ZIP больше 15 МБ.", 413)
+                        return fail("Общий размер файлов .session внутри ZIP больше 100 МБ.", 413)
                     except ValueError as exc:
                         return fail(str(exc))
                     except (zipfile.BadZipFile, RuntimeError, OSError, EOFError, zlib.error):
                         return fail("Не удалось прочитать ZIP. Проверьте формат и отсутствие пароля.")
-                    source = temporary / filename
-                    source.write_bytes(content)
-                name = Path(filename).stem
-                session = self.directory / "Session" / filename
-                config = self.directory / "Account" / (name + ".json")
-                if session.exists() or config.exists() or name in self.accounts():
-                    return fail("Аккаунт или файл с таким именем уже существует.", 409)
-                try:
-                    with sqlite3.connect(source.as_uri() + "?mode=ro", uri=True) as db:
-                        if db.execute("PRAGMA quick_check").fetchone()[0] != "ok":
-                            raise ValueError()
-                        row = db.execute("SELECT auth_key FROM sessions").fetchone()
-                        if not row or not row[0]:
-                            raise ValueError()
-                except (sqlite3.Error, ValueError):
-                    return fail("Это не авторизованный файл сессии Telethon (SQLite).")
-                settings = {"app_id": 2040, "app_hash": "b18441a1ff607e10a989891a5462e627"}
+                else:
+                    entries = [(filename, source, None)]
+
+                items = []
+                accounts = []
+                for entry_name, entry_source, problem in entries:
+                    if problem is None:
+                        problem = self.save_uploaded_session(
+                            entry_source, entry_name, manual_security=zipped or manual_security)
+                    if problem:
+                        message, status = problem
+                        if len(entries) == 1:
+                            return fail(message, status)
+                        items.append({"filename": entry_name, "error": message})
+                    else:
+                        name = Path(entry_name).stem
+                        accounts.append(name)
+                        items.append({"filename": entry_name, "account": name})
+
+                added, connected = await self.connect_new() if accounts else (0, 0)
+                result = {"added": added, "connected": connected}
+                if len(accounts) == 1:
+                    result["account"] = accounts[0]
                 if zipped:
-                    settings["automatic_security"] = False
-                private_json(config, settings, exclusive=True)
-                try:
-                    publish_session(source, session)
-                except Exception:
-                    config.unlink(missing_ok=True)
-                    raise
-                added, connected = await self.connect_new()
-                return web.json_response({"account": name, "added": added, "connected": connected})
+                    result["items"] = items
+                return web.json_response(result)
             finally:
                 shutil.rmtree(temporary, ignore_errors=True)
+
+    def save_uploaded_session(self, source, filename, *, manual_security):
+        name = Path(filename).stem
+        session = self.directory / "Session" / filename
+        config = self.directory / "Account" / (name + ".json")
+        if session.exists() or config.exists() or name in self.accounts():
+            return "Аккаунт или файл с таким именем уже существует.", 409
+        try:
+            with sqlite3.connect(source.as_uri() + "?mode=ro", uri=True) as db:
+                if db.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+                    raise ValueError()
+                row = db.execute("SELECT auth_key FROM sessions").fetchone()
+                if not row or not row[0]:
+                    raise ValueError()
+        except (sqlite3.Error, ValueError):
+            return "Это не авторизованный файл сессии Telethon (SQLite).", 400
+        settings = {"app_id": 2040, "app_hash": "b18441a1ff607e10a989891a5462e627"}
+        if manual_security:
+            settings["automatic_security"] = False
+        private_json(config, settings, exclusive=True)
+        try:
+            publish_session(source, session)
+        except Exception:
+            config.unlink(missing_ok=True)
+            raise
+        return None
 
     def register(self, app):
         app.router.add_post("/api/deploy/phone", self.send_code)
