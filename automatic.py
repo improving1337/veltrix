@@ -548,14 +548,15 @@ def view_day_totals(total, day2_pct):
     return apportion(total, [100 - day2_pct, day2_pct])
 
 
-def hybrid_view_profile(published, morning_peak):
+def hybrid_view_profile(published, morning_peak, rng=random):
     """Reserve the first hour and weight the rest with a decaying morning wave."""
     local = published.astimezone(MOSCOW)
     hour = local.hour + local.minute / 60 + local.second / 3600
     # Ease down from 22:00 to midnight and back up from 05:00 to 07:00.
     night_hour = hour - 24 if hour >= 22 else hour
     night = max(0, min(1, (night_hour + 2) / 2, (7 - night_hour) / 2))
-    opening = round(40 - 10 * night * night * (3 - 2 * night))
+    baseline = round(40 - 10 * night * night * (3 - 2 * night))
+    opening = rng.randint(max(30, baseline - 2), baseline + 2)
     peak_age = (morning_peak - hour) % 24
 
     def weight(age):

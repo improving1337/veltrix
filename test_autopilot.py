@@ -16,10 +16,15 @@ from automatic_multi import Hub, _JsonRequest, channel_key
 
 class ViewCurveTests(unittest.TestCase):
     def test_hybrid_opening_matches_scheduled_views_and_keeps_a_morning_rise(self):
-        for hour, share in ((0, 30), (6, 35), (14, 40), (23, 35)):
+        for hour, bounds in ((0, (30, 32)), (6, (33, 37)), (14, (38, 42)), (23, (33, 37))):
             with self.subTest(hour=hour):
                 published = datetime(2026, 12, 8, hour, tzinfo=automatic.MOSCOW)
-                weights, opening = automatic.hybrid_view_profile(published, 8.5)
+                rng = MagicMock()
+                rng.randint.side_effect = bounds
+                weights, opening = automatic.hybrid_view_profile(published, 8.5, rng)
+                _, upper = automatic.hybrid_view_profile(published, 8.5, rng)
+                rng.randint.assert_called_with(*bounds)
+                self.assertEqual((opening, upper), bounds)
                 counts = automatic.view_counts(10000, weights, None, opening)
                 slots = automatic.timed_slots(10000, weights, published, published,
                                               opening_pct=opening, opening_burst=False)
@@ -27,7 +32,7 @@ class ViewCurveTests(unittest.TestCase):
                 for slot in slots:
                     age = automatic.parse_timestamp(slot) - published
                     by_hour[int(age.total_seconds() // 3600)] += 1
-                self.assertEqual((opening, counts[0], sum(counts)), (share, 100 * share, 10000))
+                self.assertEqual((counts[0], sum(counts)), (100 * opening, 10000))
                 self.assertEqual(counts, by_hour)
                 self.assertGreater(counts[23], counts[24])
                 if hour == 0:

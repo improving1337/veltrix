@@ -254,7 +254,7 @@ function ChannelSchedule({channel,path,refresh}) {
           value={value} placeholder="Авто" onChange={event=>update('opening',form.opening.map((item,i)=>i===hour?event.target.value:item))}/></td>
       </tr>)}</tbody>
     </table>}
-    {hybrid?<p className="text-sm text-muted-foreground">Первый час: 40% днём, до 30% ночью по МСК. Остальные просмотры распределяются на 48 часов с плавным спадом и небольшим утренним подъёмом.</p>:
+    {hybrid?<p className="text-sm text-muted-foreground">Первый час: 38–42% днём и 30–32% глубокой ночью по МСК. Далее плавный спад с небольшим утренним подъёмом в пределах 48 часов.</p>:
       <ScheduleBars key={hourField} values={form[hourField]} realistic={realistic}
         onChange={values=>update(hourField,values)}/>}
     <FormActions>
