@@ -21,6 +21,7 @@ class ViewCurveTests(unittest.TestCase):
                 published = datetime(2026, 12, 8, hour, tzinfo=automatic.MOSCOW)
                 rng = MagicMock()
                 rng.randint.side_effect = bounds
+                rng.uniform.return_value = 0
                 weights, opening = automatic.hybrid_view_profile(published, 8.5, rng)
                 _, upper = automatic.hybrid_view_profile(published, 8.5, rng)
                 rng.randint.assert_called_with(*bounds)
@@ -43,7 +44,8 @@ class ViewCurveTests(unittest.TestCase):
 
     def test_late_evening_hybrid_has_an_early_tail_and_visible_morning_rise(self):
         published = datetime(2026, 12, 8, 22, 1, tzinfo=automatic.MOSCOW)
-        weights, opening = automatic.hybrid_view_profile(published, 8.5, MagicMock(randint=lambda *_: 40))
+        rng = MagicMock(randint=lambda *_: 40, uniform=lambda *_: 0)
+        weights, opening = automatic.hybrid_view_profile(published, 8.5, rng)
         counts = automatic.view_counts(250, weights, None, opening)
         self.assertEqual((counts[0], sum(counts)), (100, 250))
         self.assertGreaterEqual(counts[1], 20)
@@ -52,6 +54,20 @@ class ViewCurveTests(unittest.TestCase):
         self.assertGreater(counts[9], counts[8])
         self.assertGreater(counts[10], counts[9])
         self.assertGreater(counts[10], counts[11])
+
+    def test_hybrid_hourly_variation_preserves_opening_and_total(self):
+        published = datetime(2026, 12, 8, 22, 1, tzinfo=automatic.MOSCOW)
+        plans = []
+        for seed in (4, 11):
+            rng = random.Random(seed)
+            rng.randint = lambda *_: 40
+            weights, opening = automatic.hybrid_view_profile(published, 8.5, rng)
+            counts = automatic.view_counts(300, weights, None, opening)
+            self.assertEqual((counts[0], sum(counts)), (120, 300))
+            self.assertGreater(max(counts[9:11]), counts[7])
+            plans.append(counts)
+        self.assertNotEqual(plans[0][2:8], plans[1][2:8])
+        self.assertNotEqual(plans[0][16:24], plans[1][16:24])
 
     def test_fixed_opening_share_matches_chart_and_schedule(self):
         published = datetime(2026, 11, 27, 5, tzinfo=automatic.MOSCOW)

@@ -562,12 +562,14 @@ def hybrid_view_profile(published, morning_peak, rng=random):
     # Late evening posts also carry into the next morning, even at the daytime opening share.
     overnight = max(0, min(1, (night_hour + 6) / 4, (7 - night_hour) / 2))
     overnight *= overnight * (3 - 2 * overnight)
+    hourly_variation = [rng.uniform(-.18, .18) for _ in range(VIEW_HOURS)]
 
     def weight(age):
         decay = math.exp(-age / 8)
         early_tail = .9 * math.exp(-max(0, age - 1) / 2)
         wave = math.exp(-.5 * ((age - peak_age) / 1.3) ** 2)
-        return early_tail + decay * (1 + (.65 + 1.75 * overnight) * wave)
+        baseline = early_tail + decay * (1 + (.65 + 1.75 * overnight) * wave)
+        return baseline * (1 + hourly_variation[int(age)] * (1 - .65 * wave))
 
     return [sum(weight(h + (part + .5) / 4) for part in range(4)) / 4
             for h in range(VIEW_HOURS)], opening
