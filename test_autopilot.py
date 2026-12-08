@@ -36,8 +36,10 @@ class ViewCurveTests(unittest.TestCase):
                 self.assertEqual(counts, by_hour)
                 self.assertGreater(counts[23], counts[24])
                 if hour == 0:
-                    self.assertGreater(counts[7], counts[5])
-                    self.assertGreater(counts[7], counts[10])
+                    rounded = automatic.view_counts(250, weights, None, opening)
+                    morning_peak = max(rounded[7:9])
+                    self.assertGreaterEqual(morning_peak - rounded[5], 3)
+                    self.assertGreaterEqual(morning_peak - rounded[10], 3)
 
     def test_fixed_opening_share_matches_chart_and_schedule(self):
         published = datetime(2026, 11, 27, 5, tzinfo=automatic.MOSCOW)
