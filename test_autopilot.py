@@ -41,6 +41,18 @@ class ViewCurveTests(unittest.TestCase):
                     self.assertGreaterEqual(morning_peak - rounded[5], 3)
                     self.assertGreaterEqual(morning_peak - rounded[10], 3)
 
+    def test_late_evening_hybrid_has_an_early_tail_and_visible_morning_rise(self):
+        published = datetime(2026, 12, 8, 22, 1, tzinfo=automatic.MOSCOW)
+        weights, opening = automatic.hybrid_view_profile(published, 8.5, MagicMock(randint=lambda *_: 40))
+        counts = automatic.view_counts(250, weights, None, opening)
+        self.assertEqual((counts[0], sum(counts)), (100, 250))
+        self.assertGreaterEqual(counts[1], 20)
+        self.assertGreater(counts[1], counts[2])
+        self.assertGreater(counts[2], counts[3])
+        self.assertGreater(counts[9], counts[8])
+        self.assertGreater(counts[10], counts[9])
+        self.assertGreater(counts[10], counts[11])
+
     def test_fixed_opening_share_matches_chart_and_schedule(self):
         published = datetime(2026, 11, 27, 5, tzinfo=automatic.MOSCOW)
         curve = automatic.view_curve(published, automatic.DEFAULT_VIEW_ACTIVITY, random.Random(1), morning_peak=9)

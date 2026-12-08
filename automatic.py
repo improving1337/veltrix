@@ -553,17 +553,21 @@ def hybrid_view_profile(published, morning_peak, rng=random):
     local = published.astimezone(MOSCOW)
     hour = local.hour + local.minute / 60 + local.second / 3600
     # Ease down from 22:00 to midnight and back up from 05:00 to 07:00.
-    night_hour = hour - 24 if hour >= 22 else hour
+    night_hour = hour - 24 if hour >= 18 else hour
     night = max(0, min(1, (night_hour + 2) / 2, (7 - night_hour) / 2))
     night *= night * (3 - 2 * night)
     baseline = round(40 - 10 * night)
     opening = rng.randint(max(30, baseline - 2), baseline + 2)
     peak_age = (morning_peak - hour) % 24
+    # Late evening posts also carry into the next morning, even at the daytime opening share.
+    overnight = max(0, min(1, (night_hour + 6) / 4, (7 - night_hour) / 2))
+    overnight *= overnight * (3 - 2 * overnight)
 
     def weight(age):
         decay = math.exp(-age / 8)
+        early_tail = .9 * math.exp(-max(0, age - 1) / 2)
         wave = math.exp(-.5 * ((age - peak_age) / 1.3) ** 2)
-        return decay * (1 + (.65 + .75 * night) * wave)
+        return early_tail + decay * (1 + (.65 + 1.75 * overnight) * wave)
 
     return [sum(weight(h + (part + .5) / 4) for part in range(4)) / 4
             for h in range(VIEW_HOURS)], opening
