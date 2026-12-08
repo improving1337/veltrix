@@ -15,6 +15,25 @@ from automatic_multi import Hub, _JsonRequest, channel_key
 
 
 class ViewCurveTests(unittest.TestCase):
+    def test_hybrid_opening_matches_scheduled_views_and_keeps_a_morning_rise(self):
+        for hour, share in ((0, 30), (6, 35), (14, 40), (23, 35)):
+            with self.subTest(hour=hour):
+                published = datetime(2026, 12, 8, hour, tzinfo=automatic.MOSCOW)
+                weights, opening = automatic.hybrid_view_profile(published, 8.5)
+                counts = automatic.view_counts(10000, weights, None, opening)
+                slots = automatic.timed_slots(10000, weights, published, published,
+                                              opening_pct=opening, opening_burst=False)
+                by_hour = [0] * 48
+                for slot in slots:
+                    age = automatic.parse_timestamp(slot) - published
+                    by_hour[int(age.total_seconds() // 3600)] += 1
+                self.assertEqual((opening, counts[0], sum(counts)), (share, 100 * share, 10000))
+                self.assertEqual(counts, by_hour)
+                self.assertGreater(counts[23], counts[24])
+                if hour == 0:
+                    self.assertGreater(counts[7], counts[5])
+                    self.assertGreater(counts[7], counts[10])
+
     def test_fixed_opening_share_matches_chart_and_schedule(self):
         published = datetime(2026, 11, 27, 5, tzinfo=automatic.MOSCOW)
         curve = automatic.view_curve(published, automatic.DEFAULT_VIEW_ACTIVITY, random.Random(1), morning_peak=9)

@@ -51,7 +51,7 @@ POST_SETTINGS = ('hours', 'max_views', 'max_reactions', 'execute_plan', 'views_e
                  'view_mode', 'morning_peak', 'opening_views_pct', 'next_hours_pct', 'giveaway_entries', 'giveaway_limit')
 EMOJI_PATTERN = r'[\U0001f000-\U0001faff\u2600-\u27bf]\ufe0f?'
 REACTION_POLICY_VERSION = 3
-VIEW_MODES = ('legacy', 'realistic')
+VIEW_MODES = ('legacy', 'realistic', 'hybrid')
 REPOST_RANGES = {'routine': (2, 3), 'notable': (4, 6), 'major': (7, 8), 'exceptional': (9, 10)}
 REPOST_GIVEAWAY = re.compile(r'\b(?:розыгрыш\w*|giveaway|разыгра\w+|призов(?:ой|ого) фонд\w*)\b', re.I)
 REPOST_MAJOR = re.compile(
@@ -548,6 +548,25 @@ def view_day_totals(total, day2_pct):
     return apportion(total, [100 - day2_pct, day2_pct])
 
 
+def hybrid_view_profile(published, morning_peak):
+    """Reserve the first hour and weight the rest with a decaying morning wave."""
+    local = published.astimezone(MOSCOW)
+    hour = local.hour + local.minute / 60 + local.second / 3600
+    # Ease down from 22:00 to midnight and back up from 05:00 to 07:00.
+    night_hour = hour - 24 if hour >= 22 else hour
+    night = max(0, min(1, (night_hour + 2) / 2, (7 - night_hour) / 2))
+    opening = round(40 - 10 * night * night * (3 - 2 * night))
+    peak_age = (morning_peak - hour) % 24
+
+    def weight(age):
+        decay = math.exp(-age / 8)
+        wave = math.exp(-.5 * ((age - peak_age) / 1.3) ** 2)
+        return decay * (1 + .65 * wave)
+
+    return [sum(weight(h + (part + .5) / 4) for part in range(4)) / 4
+            for h in range(VIEW_HOURS)], opening
+
+
 def validate_view_profile(activity, percent, morning_peak=DEFAULT_MORNING_PEAK, opening=None, next_hours=(None, None)):
     if (not isinstance(activity, list) or len(activity) != 24 or any(
             type(value) not in (int, float) or not 0 <= value <= 100 for value in activity)
@@ -594,6 +613,8 @@ def opening_distribution(total, first, weights, shares, retained_counts=None, av
 
 
 def view_counts(total, weights, day2_pct, opening_pct=None, next_hours=(None, None)):
+    if day2_pct is None:
+        return opening_distribution(total, total, weights, (opening_pct, *next_hours))
     first, second = view_day_totals(total, day2_pct)
     day_one = opening_distribution(total, first, weights[:24], (opening_pct, *next_hours))
     return day_one + apportion(second, weights[24:])
@@ -654,7 +675,8 @@ MAX_ACTIONS_PER_TICK = 4
 MAX_PARALLEL_ACTIONS = 3
 
 
-def timed_slots(total, weights, published, now, *, day2_pct=None, retained=(), deadline=None, opening_pct=None, next_hours=(None, None)):
+def timed_slots(total, weights, published, now, *, day2_pct=None, retained=(), deadline=None, opening_pct=None,
+                next_hours=(None, None), opening_burst=True):
     """Spread new actions through the future part of the publication window."""
     published = parse_timestamp(published)
     window = len(weights)
@@ -671,7 +693,15 @@ def timed_slots(total, weights, published, now, *, day2_pct=None, retained=(), d
     ]
     remaining = [max(0., float(weight)) * frac for weight, frac in zip(weights, fractions)]
     if day2_pct is None:
-        by_hour = apportion(total, remaining if any(remaining) else fractions)
+        available_weights = remaining if any(remaining) else fractions
+        if opening_pct is None:
+            by_hour = apportion(total, available_weights)
+        else:
+            end_first_hour = published + timedelta(hours=1)
+            reserved_first = sum(published <= due < end_first_hour for action in retained
+                                 if (due := parse_timestamp(action.get('due'))) is not None)
+            by_hour = opening_distribution(total + len(retained), total, available_weights,
+                                             (opening_pct,), [reserved_first], fractions)
     else:
         _, second = view_day_totals(total + len(retained), day2_pct)
         split = published + timedelta(hours=24)
@@ -707,7 +737,7 @@ def timed_slots(total, weights, published, now, *, day2_pct=None, retained=(), d
         stop = min(end, published + timedelta(hours=h + 1))
         seconds = max(0., (stop - start).total_seconds())
         burst_end = min(stop, published + timedelta(seconds=30))
-        if h == 0 and now < burst_end < stop:
+        if opening_burst and h == 0 and now < burst_end < stop:
             early = (count + 1) // 2
             slots.extend((start + (burst_end - start) * ((j + random.uniform(.1, .9)) / early)).isoformat()
                          for j in range(early))
@@ -1108,6 +1138,8 @@ class Monitor:
             percent = settings['view_day2_pct']
             opening = settings.get('opening_views_pct')
             next_hours = settings.get('next_hours_pct', (None, None))
+            if 'hybrid_opening_pct' in post:
+                percent, opening, next_hours = None, post['hybrid_opening_pct'], (None, None)
             result['model_view_hours'] = view_counts(result['view_target'], curve, percent, opening, next_hours)
             result['model_view_shares'] = view_counts(1000, curve, percent, opening, next_hours)
         else:
@@ -1144,7 +1176,8 @@ class Monitor:
                 'options': [{'text': option['text'], 'planned': planned.get(option['id'], 0),
                              'done': done.get(option['id'], 0)} for option in poll['options']],
             }
-        result['view_mode'] = 'realistic' if window == VIEW_HOURS else 'legacy'
+        result['view_mode'] = ('hybrid' if 'hybrid_opening_pct' in post else
+                               'realistic' if window == VIEW_HOURS else 'legacy')
         result.pop('execution', None)  # Don't send account identities or action logs to browser.
         return result
 
@@ -1362,6 +1395,8 @@ class Monitor:
         if settings['view_mode'] == 'realistic':
             post['view_curve'] = view_curve(published, settings['view_activity'], morning_peak=settings['morning_peak'])
             post['reaction_timing'] = 'realistic'
+        elif settings['view_mode'] == 'hybrid':
+            post['view_curve'], post['hybrid_opening_pct'] = hybrid_view_profile(published, settings['morning_peak'])
         self.sample_message(post, message, now)
         return post
 
@@ -1742,6 +1777,9 @@ class Monitor:
             hours = settings['hours']
         weights = post['view_curve'] if new_view_timing else hours
         day2_pct = settings['view_day2_pct'] if new_view_timing else None
+        hybrid_views = service == 'views' and 'hybrid_opening_pct' in post
+        if hybrid_views:
+            day2_pct = None
         if service in ('views', 'reposts', 'votes'):
             # Accounts reconnect gradually after startup. A temporary drop in
             # availability should not delete the saved view plan or its tail.
@@ -1791,10 +1829,12 @@ class Monitor:
         needed = min(max(0, target - len(fixed) - len(pending)), len(candidates))
         opening_pct = settings.get('opening_views_pct') if service == 'views' and new_view_timing else None
         next_hours = settings.get('next_hours_pct', (None, None)) if service == 'views' and new_view_timing else (None, None)
+        if hybrid_views:
+            opening_pct, next_hours = post['hybrid_opening_pct'], (None, None)
         custom_opening = any(share is not None for share in (opening_pct, *next_hours))
         slots = timed_slots(needed, weights, post['post_date'], now, day2_pct=day2_pct,
                             retained=fixed + pending, deadline=deadline, opening_pct=opening_pct,
-                            next_hours=next_hours)
+                            next_hours=next_hours, opening_burst=not hybrid_views)
         if (slots and service in ('views', 'reactions', 'reposts') and not (fixed or pending)
                 and not (service == 'views' and day2_pct == 100)
                 and (not custom_opening or parse_timestamp(slots[0]) < parse_timestamp(post['post_date']) + timedelta(hours=1))):
@@ -2081,7 +2121,7 @@ class Monitor:
         values = {key: payload.get(key, self.state[key]) for key in
                   ('view_mode', 'hours', 'view_activity', 'view_day2_pct', 'morning_peak', 'opening_views_pct', 'next_hours_pct')}
         if values['view_mode'] not in VIEW_MODES:
-            raise ValueError('Выбери «Легаси» или «Реалистик»')
+            raise ValueError('Выбери график просмотров')
         validate_view_profile(values['view_activity'], values['view_day2_pct'], values['morning_peak'],
                               values['opening_views_pct'], values['next_hours_pct'])
         validate_legacy_hours(values['hours'])
@@ -2265,14 +2305,14 @@ class Monitor:
                 raise ValueError('Укажи параметры предпросмотра')
             mode = payload.get('view_mode', self.state['view_mode'])
             if mode not in VIEW_MODES:
-                raise ValueError('Выбери «Легаси» или «Реалистик»')
+                raise ValueError('Выбери график просмотров')
             activity = payload.get('view_activity', self.state['view_activity'])
             day2_pct = payload.get('view_day2_pct', self.state['view_day2_pct'])
             morning_peak = payload.get('morning_peak', self.state['morning_peak'])
             opening = payload.get('opening_views_pct', self.state['opening_views_pct'])
             next_hours = payload.get('next_hours_pct', self.state['next_hours_pct'])
             hours = payload.get('hours', self.state['hours'])
-            if mode == 'realistic':
+            if mode in ('realistic', 'hybrid'):
                 validate_view_profile(activity, day2_pct, morning_peak, opening, next_hours)
             else:
                 validate_legacy_hours(hours)
@@ -2288,6 +2328,9 @@ class Monitor:
         if mode == 'realistic':
             curve = view_curve(published, activity, morning_peak=morning_peak)
             counts = view_counts(total, curve, day2_pct, opening, next_hours)
+        elif mode == 'hybrid':
+            curve, opening = hybrid_view_profile(published, morning_peak)
+            counts = view_counts(total, curve, None, opening)
         else:
             counts = apportion(total, hours)
         return web.json_response({'counts': counts, 'view_mode': mode, 'published': published.isoformat()},

@@ -62,7 +62,7 @@ export function Autopilot() {
         {row.original.post_text&&<span className="truncate text-xs text-muted-foreground">{row.original.post_text}</span>}
       </button>},
     {id:'date',header:'Дата (МСК)',accessorFn:item=>item.post_date,cell:({getValue})=>moscow(getValue())},
-    {id:'mode',header:'График',accessorFn:item=>item.view_mode==='realistic'?'Реалистик':'Легаси'},
+    {id:'mode',header:'График',accessorFn:item=>viewModeLabel(item.view_mode)},
     {id:'status',header:'Статус',accessorFn:item=>statuses[item.status]?.[0],cell:({row,getValue})=><Badge variant="soft" color={statuses[row.original.status]?.[1]}>{getValue()}</Badge>},
     ...actions.map(([key,label])=>({id:key,header:label,accessorFn:item=>progress(item,key).done,cell:({row})=>{
       const result=progress(row.original,key)
@@ -99,7 +99,7 @@ export function Autopilot() {
         <MetricCard label="Доступные аккаунты" value={(channel||monitor.data)?.connected_accounts??null} icon={<Users/>}/>
         <MetricCard label={channel?'Последние просмотры':'Каналы'} value={channel?channel.views??null:monitor.data?.channel_count??null} icon={<Activity/>}/>
       </div>
-      {channel&&<Card title={name(channel.channel)} description={channel.view_mode==='realistic'?'Режим «Реалистик»':'Режим «Легаси»'} action={activeBadge(channel.active)}>
+      {channel&&<Card title={name(channel.channel)} description={`Режим «${viewModeLabel(channel.view_mode)}»`} action={activeBadge(channel.active)}>
         <div className="flex flex-wrap gap-2">
           <Badge variant="soft" color={channel.execute_plan?'success':'neutral'}>{channel.execute_plan?'Автовыполнение':'Наблюдение'}</Badge>
           {channel.subscribers_only&&<Badge variant="soft" color="info">Только подписчики{channel.subscriber_count!=null?' · '+channel.subscriber_count:''}</Badge>}
@@ -130,6 +130,9 @@ export function Autopilot() {
     {canManageAgents&&agents&&<CommentAgents close={()=>setAgents(false)}/>}
   </>
 }
+
+const viewModes=[['legacy','Легаси'],['realistic','Реалистик'],['hybrid','Легаси + Реалистик']]
+const viewModeLabel=mode=>viewModes.find(([id])=>id===mode)?.[1]||viewModes[0][1]
 
 function editLegacyShare(values, index, value) {
   const chosen=Math.round(value*100)
@@ -222,6 +225,7 @@ function ChannelSchedule({channel,path,refresh}) {
   const [saved,setSaved]=useState(false)
   const action=useAction()
   const realistic=form.view_mode==='realistic'
+  const hybrid=form.view_mode==='hybrid'
   const hourField=realistic?'view_activity':'hours'
   const update=(key,value)=>{setForm(current=>({...current,[key]:value}));setPreview(null);setSaved(false)}
   const payload=()=>({...form,view_day2_pct:Number(form.view_day2_pct),
@@ -234,12 +238,12 @@ function ChannelSchedule({channel,path,refresh}) {
     action.run(async()=>{await post(path+'/schedule',payload());await refresh();setSaved(true)})
   }}>
     <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
-      <Picker label="График" items={[[ 'legacy','Легаси'],['realistic','Реалистик']]} value={form.view_mode} onValueChange={value=>update('view_mode',value)}/>
-      {realistic&&<>
-        <Input label="Утренний пик (МСК)" type="time" value={form.morning_peak} onChange={event=>update('morning_peak',event.target.value)} required/>
+      <Picker label="График" items={viewModes} value={form.view_mode} onValueChange={value=>update('view_mode',value)}/>
+      {(realistic||hybrid)&&<Input label="Утренний пик (МСК)" type="time" value={form.morning_peak}
+        onChange={event=>update('morning_peak',event.target.value)} required/>}
+      {realistic&&
         <Input label="Доля второго дня, %" type="number" min={0} max={100} step={1} value={form.view_day2_pct}
-          onChange={event=>update('view_day2_pct',event.target.value)} required/>
-      </>}
+          onChange={event=>update('view_day2_pct',event.target.value)} required/>}
     </div>
     {realistic&&<table className="w-full max-w-lg text-left text-sm">
       <caption className="mb-2 text-left text-muted-foreground">Доли от цели просмотров. Пустое поле — автоматически.</caption>
@@ -250,8 +254,9 @@ function ChannelSchedule({channel,path,refresh}) {
           value={value} placeholder="Авто" onChange={event=>update('opening',form.opening.map((item,i)=>i===hour?event.target.value:item))}/></td>
       </tr>)}</tbody>
     </table>}
-    <ScheduleBars key={hourField} values={form[hourField]} realistic={realistic}
-      onChange={values=>update(hourField,values)}/>
+    {hybrid?<p className="text-sm text-muted-foreground">Первый час: 40% днём, до 30% ночью по МСК. Остальные просмотры распределяются на 48 часов с плавным спадом и небольшим утренним подъёмом.</p>:
+      <ScheduleBars key={hourField} values={form[hourField]} realistic={realistic}
+        onChange={values=>update(hourField,values)}/>}
     <FormActions>
       <Button type="submit" disabled={action.busy}>Сохранить расписание</Button>
       <Input type="datetime-local" label="Время тестовой публикации (МСК)" value={testAt} onChange={event=>{setTestAt(event.target.value);setPreview(null)}}/>
