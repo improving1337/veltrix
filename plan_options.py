@@ -47,7 +47,8 @@ def after_quiet(timestamp, quiet):
 
 
 def includes_autopilot(extra):
-    return any((rule.get('field'), rule.get('op'), rule.get('value')) == ('flag', '=', 'autopilot')
+    return any(rule.get('field') == 'flag' and rule.get('op') == '='
+               and rule.get('value') in ('autopilot', 'any')
                for rule in (extra or {}).get('account_filters') or [] if isinstance(rule, dict))
 
 
@@ -62,6 +63,8 @@ def account_filter(extra, metadata):
         if not isinstance(rule, dict) or not isinstance(rule.get('op'), str) or rule['op'] not in ops:
             raise ValueError('Проверь оператор фильтра')
         field, value, compare = rule.get('field'), rule.get('value'), ops[rule['op']]
+        if field == 'flag' and value == 'any' and rule['op'] == '=':
+            continue
         if field == 'flag' and value in ('general', 'public', 'autopilot') and rule['op'] == '=':
             tests.append((field, compare, value))
         elif field in ('avatar_count', 'music_count') and type(value) is int and value >= 0:

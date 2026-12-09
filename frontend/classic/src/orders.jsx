@@ -259,7 +259,7 @@ function OrderForm({cancel,started,choices}) {
             {form.filters.map((rule,index)=><div key={index} className="grid items-end gap-2 sm:grid-cols-[2fr_1fr_2fr_auto]">
               <Picker label="Поле" items={[[ 'avatar_count','Аватарки'],['music_count','Музыка'],['flag','Метка']]} value={rule.field} onValueChange={field=>ruleChange(index,{field,op:field==='flag'?'=':'>=',value:field==='flag'?'public':1})}/>
               <Picker label="Оператор" items={(rule.field==='flag'?['=']:['>','>=','=','<','<=']).map(item=>[item,item])} value={rule.op} onValueChange={op=>ruleChange(index,{op})}/>
-              {rule.field==='flag'?<Picker label="Значение" items={Object.entries(flags)} value={rule.value} onValueChange={value=>ruleChange(index,{value})}/>:
+              {rule.field==='flag'?<Picker label="Значение" items={[[ 'any','Не важно'],...Object.entries(flags)]} value={rule.value} onValueChange={value=>ruleChange(index,{value})}/>:
                 <Input label="Значение" type="number" min={0} required value={rule.value} onChange={event=>ruleChange(index,{value:event.target.value})}/>}
               <Button type="button" variant="outline" size="icon" aria-label="Удалить условие" onClick={()=>update('filters',form.filters.filter((_,i)=>i!==index))}><Trash2/></Button>
             </div>)}

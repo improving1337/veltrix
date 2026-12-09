@@ -88,6 +88,8 @@ function PanelSettings({data,reload,editable}) {
       </div>
       <Check checked={form.inbox_russian_only} onChange={value=>set('inbox_russian_only',value)}>Показывать диалоги с русскими словами в последнем сообщении и сообщения Telegram (777000)</Check>
       <Check checked={form.autopilot_for_new_accounts} onChange={value=>set('autopilot_for_new_accounts',value)}>Назначать «Автопилот» новым аккаунтам</Check>
+      <Check checked={form.force_russian_sessions} onChange={value=>set('force_russian_sessions',value)}>Запускать все сессии Telegram с русским языком</Check>
+      <p className="text-sm text-muted-foreground">Для уже загруженных аккаунтов настройка применяется после перезапуска панели.</p>
       <Problem message={action.error}/>
       {saved&&<p className="text-sm text-success-text" role="status">Настройки сохранены.</p>}
       {editable&&<div><Button type="submit" disabled={action.busy}><Save/>Сохранить</Button></div>}

@@ -739,6 +739,8 @@ def load_accounts():
                        ("lang_code", "lang_code"), ("system_lang_code", "system_lang_code")):
             if cfg.get(jk):
                 extra[tk] = str(cfg[jk])
+        if PANEL_PREFERENCES is not None:
+            extra.update(PANEL_PREFERENCES.telegram_language_options())
         try:
             client = account_activity.TrackedTelegramClient(str(SESSION_DIR / name), app_id, app_hash,
                                                             flood_sleep_threshold=0, entity_cache_limit=1000, **extra)
@@ -3366,7 +3368,12 @@ async def main():
     app.router.add_post('/api/login', login_submit)
     app.router.add_post('/api/logout', login_logout)
     app.router.add_static('/assets', WEB_DIR / 'assets')
-    deploy = account_deploy.AccountDeploy(BASE_DIR, lambda: ACCOUNTS, connect_new_accounts)
+    def new_login_client(*args, **kwargs):
+        kwargs.update(preferences.telegram_language_options())
+        return TelegramClient(*args, **kwargs)
+
+    deploy = account_deploy.AccountDeploy(BASE_DIR, lambda: ACCOUNTS, connect_new_accounts,
+                                         client_factory=new_login_client)
     deploy.register(app)
     SECURITY.register(app)
 
@@ -3388,7 +3395,8 @@ async def main():
             INDEX.pop(key, None)
         invalidate_account_profile(source)
 
-    sessions = session_admin.SessionAdmin(BASE_DIR, lambda: ACCOUNTS, SECURITY, connect_new_accounts, retire_session)
+    sessions = session_admin.SessionAdmin(BASE_DIR, lambda: ACCOUNTS, SECURITY, connect_new_accounts,
+                                          retire_session, factory=new_login_client)
     SESSION_ADMIN = sessions
     sessions.register(app)
     deploy.on_created = lambda name: sessions.mark_owned(ACCOUNTS[name]) if name in ACCOUNTS else None
