@@ -3,10 +3,13 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+from aiohttp import web
+from aiohttp.test_utils import TestClient, TestServer
 from telethon.errors import FloodWaitError
 from telethon.tl import functions, types
 
 import channels
+import dashboard
 
 
 def channel(identity, title, **fields):
@@ -15,6 +18,38 @@ def channel(identity, title, **fields):
 
 
 class JoinViewsTests(unittest.IsolatedAsyncioTestCase):
+    async def test_maximum_reuses_membership_for_plan_with_explicit_autopilot_filter(self):
+        clients = {name: SimpleNamespace(is_connected=lambda: True)
+                   for name in ('general', 'pilot_free', 'pilot_subscribed')}
+        app = web.Application()
+        app[dashboard.ORDER_SERVICES] = {}
+        app[channels.ORDER_ACCOUNT_ALLOWED] = lambda name: name == 'general'
+        app[channels.ORDER_ACCOUNT_METADATA] = lambda name: {
+            'flag': 'general' if name == 'general' else 'autopilot'}
+        channels.register(app, lambda: clients)
+        joiner = app[dashboard.ORDER_SERVICES]['channels']
+        joiner._title = AsyncMock(return_value='Channel')
+        joiner._subscribed = AsyncMock(return_value=({'pilot_subscribed'}, 0))
+        default = await joiner.eligible({})
+        self.assertEqual(list(default), ['general'])
+        extra = {'account_filters': [{'field': 'flag', 'op': '=', 'value': 'autopilot'}]}
+
+        async with TestClient(TestServer(app)) as http:
+            data = {'link': 'https://t.me/example', 'extra': extra}
+            response = await http.post('/api/channels/available', json=data)
+            self.assertEqual(await response.json(), {'count': 1})
+            data.update(count=1, delay_from=5, delay_to=5)
+            response = await http.post('/api/channels/plan', json=data)
+            self.assertEqual(response.status, 200)
+            plan = await response.json()
+            self.assertEqual([item['account'] for item in plan['items']], ['pilot_free'])
+            joiner._subscribed.assert_awaited_once()
+
+            data['link'] = 'https://t.me/another'
+            response = await http.post('/api/channels/plan', json=data)
+            self.assertEqual(response.status, 200)
+            self.assertEqual(joiner._subscribed.await_count, 2)
+
     async def test_join_records_latest_post_and_optionally_previous(self):
         peer = channel(10, 'Новости', broadcast=True, access_hash=100)
         replies = [

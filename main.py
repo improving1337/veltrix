@@ -3530,9 +3530,9 @@ async def main():
     app[channels.ORDER_ACCOUNT_ALLOWED] = general_account
     app[channels.ORDER_ACCOUNT_METADATA] = lambda name: {
         **(_cached_profile_meta(ACCOUNTS[name]) or {}), 'flag': flag_for(name)}
-    channels.register(app, general_clients)
-    multi.register_all(app, general_clients)
-    unsub.register_all(app, general_clients)
+    channels.register(app, service_clients)
+    multi.register_all(app, service_clients)
+    unsub.register_all(app, service_clients)
     sync_cs3bet = cs3bet.register_all(app, service_clients, account_ids=lambda: {n: a.me.id for n, a in ACCOUNTS.items() if a.me is not None},
                         account_names=lambda: ACCOUNTS, enabled=lambda: preferences.values["cs3bet_enabled"])
 

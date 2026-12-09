@@ -164,7 +164,7 @@ class MultiJoiner(ChannelJoiner):
         if unique:
             common = None
             for c in chans:
-                sub, err = await self._subscribed(alive, c["kind"], c["key"])
+                sub, err = await self.checked_membership(alive, c["kind"], c["key"])
                 check_errors = max(check_errors, err)
                 common = sub if common is None else common & sub
             already = sorted(common or ())

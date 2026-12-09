@@ -2,7 +2,6 @@ import {useCan} from './access'
 import {useEffect,useMemo,useRef,useState} from 'react'
 import {ArrowLeft, CirclePlay, ClipboardList, Clock3, Plus, Trash2} from 'lucide-react'
 import {Badge} from '@dashral/ui/components/badge'
-import {BarChart} from '@dashral/ui/components/bar-chart'
 import {Button} from '@dashral/ui/components/button'
 import {Card} from '@dashral/ui/components/card'
 import SortableTable from './tables'
@@ -93,10 +92,18 @@ function JobDetails({order,back,reload}) {
   const buckets=Array.from(hours.keys()).sort((a,b)=>a-b)
   const span=buckets.length?(buckets.at(-1)-buckets[0])/3600+1:0
   const timestamps=span<=168?Array.from({length:span},(_,index)=>buckets[0]+index*3600):buckets
-  const timeline=timestamps.map(at=>({
-    planned:0,done:0,...hours.get(at),
-    label:moscow(at,{day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'}),
-  }))
+  const currentHour=Math.floor(Date.now()/3600000)*3600
+  let plannedProgress=0, actualProgress=0
+  const timeline=timestamps.map(at=>{
+    const bucket=hours.get(at)
+    plannedProgress+=bucket?.planned||0
+    actualProgress+=bucket?.done||0
+    return {
+      label:moscow(at,{day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'}),
+      planned:Math.round(100*plannedProgress/(total||1)),
+      done:at<=currentHour?Math.round(100*actualProgress/(total||1)):null,
+    }
+  })
   function command(verb) {
     action.run(async()=>{
       if(verb==='stop'&&!await confirm({title:'Остановить заказ?',text:'Оставшиеся аккаунты будут сняты с очереди.',danger:true}))return
@@ -120,10 +127,9 @@ function JobDetails({order,back,reload}) {
       {running&&can('orders.'+order.service+'.manage')&&<div className="mt-4"><FormActions><Button variant="outline" disabled={action.busy} onClick={()=>command('skip')}>Ускорить текущий шаг</Button><Button variant="outline" color="destructive" disabled={action.busy} onClick={()=>command('stop')}>Остановить</Button></FormActions></div>}
     </Card>
     <Problem message={action.error}/>
-    {timeline.length>0&&<Card title="Выполнение по часам" description={span>168?
-      'Часы с запланированными или успешно выполненными действиями (МСК)':'Запланированные и успешно выполненные действия (МСК)'}>
-      <BarChart data={timeline} index="label" height={230} showLegend aria-label="План и выполнение заказа по часам"
-        series={[{key:'planned',label:'По плану',color:'var(--primary)'},{key:'done',label:'Выполнено',color:'var(--success)'}]}/>
+    {timeline.length>0&&<Card title="Прогресс заказа" description="Накопительная доля от плана, % · МСК">
+      <LineChart data={timeline} index="label" height={230} curve="step" showLegend aria-label="Прогресс заказа по часам"
+        series={[{key:'planned',label:'По плану, %',color:'var(--primary)'},{key:'done',label:'Выполнено, %',color:'var(--success)'}]}/>
     </Card>}
     <Card title="Аккаунты заказа"><SortableTable columns={columns} data={order.items} getRowId={item=>item.account} autoResetPage={false}/></Card>
   </>
@@ -253,7 +259,7 @@ function OrderForm({cancel,started,choices}) {
             {form.filters.map((rule,index)=><div key={index} className="grid items-end gap-2 sm:grid-cols-[2fr_1fr_2fr_auto]">
               <Picker label="Поле" items={[[ 'avatar_count','Аватарки'],['music_count','Музыка'],['flag','Метка']]} value={rule.field} onValueChange={field=>ruleChange(index,{field,op:field==='flag'?'=':'>=',value:field==='flag'?'public':1})}/>
               <Picker label="Оператор" items={(rule.field==='flag'?['=']:['>','>=','=','<','<=']).map(item=>[item,item])} value={rule.op} onValueChange={op=>ruleChange(index,{op})}/>
-              {rule.field==='flag'?<Picker label="Значение" items={Object.entries(flags).filter(([key])=>key!=='autopilot')} value={rule.value} onValueChange={value=>ruleChange(index,{value})}/>:
+              {rule.field==='flag'?<Picker label="Значение" items={Object.entries(flags)} value={rule.value} onValueChange={value=>ruleChange(index,{value})}/>:
                 <Input label="Значение" type="number" min={0} required value={rule.value} onChange={event=>ruleChange(index,{value:event.target.value})}/>}
               <Button type="button" variant="outline" size="icon" aria-label="Удалить условие" onClick={()=>update('filters',form.filters.filter((_,i)=>i!==index))}><Trash2/></Button>
             </div>)}
@@ -301,7 +307,8 @@ function OrderPlan({plan,exclude,submit,cancel,disabled}) {
     return Array.from({length:91},(_,index)=>{
       const seconds=duration*index/90
       while(count<plan.items.length&&plan.items[count].at<=seconds+1e-9)++count
-      return {label:moscow(plan.at+seconds,{hour:'2-digit',minute:'2-digit',second:duration<600?'2-digit':undefined}),count}
+      return {label:moscow(plan.at+seconds,{hour:'2-digit',minute:'2-digit',second:duration<600?'2-digit':undefined}),
+        progress:Math.round(100*count/plan.items.length)}
     })
   },[plan,duration])
   const hasReactions = plan.reaction_count != null
@@ -319,7 +326,7 @@ function OrderPlan({plan,exclude,submit,cancel,disabled}) {
       <Button variant="ghost" onClick={cancel} disabled={disabled}>Отмена</Button></FormActions>}>
     <div className="grid gap-4">
       <label className="flex items-center gap-3 text-sm">Масштаб <input type="range" min={1} max={8} value={zoom} onChange={event=>setZoom(+event.target.value)}/></label>
-      <div className="overflow-x-auto"><div style={{width:100*zoom+'%'}}><LineChart index="label" data={timeline} series={[{key:'count',label:'Аккаунтов',color:'var(--primary)'}]} height={260} curve="step" aria-label="Аккаунты по времени"/></div></div>
+      <div className="overflow-x-auto"><div style={{width:100*zoom+'%'}}><LineChart index="label" data={timeline} series={[{key:'progress',label:'Прогресс, %',color:'var(--primary)'}]} height={260} curve="step" aria-label="Прогресс плана по времени"/></div></div>
       {hasReactions&&<p className="text-sm text-muted-foreground">
         Реакция по плану у {plan.reaction_count} из {plan.items.length} аккаунтов · задано {plan.reaction_percent}%
       </p>}

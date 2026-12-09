@@ -109,6 +109,7 @@ class ChannelJoiner:
         self.storage = None
         self.account_connecting = lambda name: False
         self.account_allowed = None
+        self.membership_checks = {}
         self.account_metadata = lambda name: {}
         self.archive_job = lambda service, job: None
         self.account_ids = lambda: {}
@@ -157,7 +158,28 @@ class ChannelJoiner:
 
     async def eligible(self, extra):
         matches = plan_options.account_filter(extra, self.account_metadata)
-        return await plan_options.eligible({name: client for name, client in self._alive().items() if matches(name)}, extra)
+        return await plan_options.eligible({
+            name: client for name, client in self._alive().items()
+            if matches(name) and self._allows_account(extra, name)
+        }, extra)
+
+    def _allows_account(self, extra, name):
+        return (self.account_allowed is None or self.account_allowed(name)
+                or plan_options.includes_autopilot(extra) and self.account_metadata(name).get('flag') == 'autopilot')
+
+    async def checked_membership(self, alive, kind, key):
+        now = time.monotonic()
+        self.membership_checks = {target: cached for target, cached in self.membership_checks.items()
+                                  if now - cached[0] < 60}
+        target = (kind, key)
+        cached = self.membership_checks.get(target)
+        if cached and cached[1] == alive:
+            return cached[2], cached[3]
+        subscribed, errors = await self._subscribed(alive, kind, key)
+        if len(self.membership_checks) >= 64:
+            self.membership_checks.pop(next(iter(self.membership_checks)))
+        self.membership_checks[target] = (time.monotonic(), alive.copy(), frozenset(subscribed), errors)
+        return subscribed, errors
 
     def store_plan(self, plan, extra):
         if not plan["items"]:
@@ -193,7 +215,7 @@ class ChannelJoiner:
         title = await self._title(next(iter(alive.values())), kind, key)
 
         # смотрим, кто уже подписан: такие аккаунты в план не попадают, распределяем только остальных
-        subscribed, check_errors = await self._subscribed(alive, kind, key)
+        subscribed, check_errors = await self.checked_membership(alive, kind, key)
         free, already = self._candidates(alive, subscribed)
         requested = count
         count = min(count, len(free))   # просят больше, чем есть свободных — берём всех свободных
@@ -285,7 +307,7 @@ class ChannelJoiner:
         plan = self.plans.get(plan_id)
         if not plan:
             raise ValueError("План устарел — построй его заново")
-        if self.account_allowed and any(not self.account_allowed(item["account"]) for item in plan["items"]):
+        if any(not self._allows_account(plan.get("extra"), item["account"]) for item in plan["items"]):
             raise ValueError("Метки аккаунтов изменились. Построй план заново.")
         finish = plan_options.deadline(plan["finish_at"])
         started = time.time()
@@ -314,6 +336,7 @@ class ChannelJoiner:
             raise
         _NEXT_SEQ += 1
         self.plans.pop(plan_id)
+        self.membership_checks.clear()
         job["task"] = asyncio.ensure_future(self._run(job, plan["kind"], plan["key"]))
         return {"job": self._pub(job)}
 
@@ -353,7 +376,7 @@ class ChannelJoiner:
     async def _ready_client(self, job, item):
         name = item["account"]
         while not job["stop"].is_set():
-            if self.account_allowed and not self.account_allowed(name):
+            if not self._allows_account(job.get("extra"), name):
                 item["note"] = "аккаунт зарезервирован для Автопилота"
                 return None
             client = self.get_clients().get(name)
@@ -385,7 +408,7 @@ class ChannelJoiner:
         async def wait_before_action():
             if await self._wait_out_quiet(job, item):
                 return True
-            return self.account_allowed is not None and not self.account_allowed(item["account"])
+            return not self._allows_account(extra, item["account"])
 
         return {**(extra or {}), "wait_before_action": wait_before_action}
 
