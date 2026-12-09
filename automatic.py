@@ -909,7 +909,9 @@ class Monitor:
     def save(self):
         self.storage.parent.mkdir(parents=True, exist_ok=True)
         temp = self.storage.with_suffix('.tmp')
-        temp.write_text(json.dumps(self.state, ensure_ascii=False, indent=2), encoding='utf-8')
+        # Stream the snapshot instead of allocating a copy of the entire JSON in memory.
+        with temp.open('w', encoding='utf-8') as stream:
+            json.dump(self.state, stream, ensure_ascii=False, separators=(',', ':'))
         temp.replace(self.storage)
 
     def account_identity(self, name, client=None, recorded_id=None):
