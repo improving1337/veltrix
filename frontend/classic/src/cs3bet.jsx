@@ -199,7 +199,7 @@ function Promo({users,balances,back}) {
   const [code,setCode]=useState('')
   const [parallel,setParallel]=useState('2')
   const [repeatSaved,setRepeatSaved]=useState(false)
-  const [minimumBalance,setMinimumBalance]=useState('')
+  const [maximumBalance,setMaximumBalance]=useState('')
   const [rows,setRows]=useState([])
   const [pending,setPending]=useState(0)
   const [paused,setPaused]=useState(false)
@@ -208,9 +208,9 @@ function Promo({users,balances,back}) {
   const confirm=useConfirm()
   const action=useAction()
   const busy=pending>0
-  const eligible=minimumBalance===''?users:users.filter(user=>{
+  const eligible=maximumBalance===''?users:users.filter(user=>{
     const balance=balances?.[user.name]?.balance
-    return balance!=null&&Number.isFinite(Number(balance))&&Number(balance)>Number(minimumBalance)
+    return balance!=null&&Number.isFinite(Number(balance))&&Number(balance)<Number(maximumBalance)
   })
   const selected=all?eligible:eligible.filter(item=>item.name===account)
 
@@ -320,9 +320,9 @@ function Promo({users,balances,back}) {
         {!all&&<AccountPicker items={eligible} value={selected[0]?.name||''} onChange={setAccount}/>}
         <Input label="Промокод" value={code} onChange={event=>setCode(event.target.value)} maxLength={64} required disabled={busy||action.busy}/>
         <Check checked={repeatSaved} onChange={setRepeatSaved} disabled={busy||action.busy}>Повторно отправлять код для аккаунтов из истории</Check>
-        {balances&&<Input label="Баланс больше" type="number" min={0} step="any" placeholder="Например, 2000"
+        {balances&&<Input label="Баланс меньше" type="number" min={0} step="any" placeholder="Например, 2000"
           description="Используется последний сохранённый баланс. Пустое поле оставляет все аккаунты."
-          value={minimumBalance} onChange={event=>setMinimumBalance(event.target.value)} disabled={busy||action.busy}/>}
+          value={maximumBalance} onChange={event=>setMaximumBalance(event.target.value)} disabled={busy||action.busy}/>}
         <Picker label="Одновременных активаций" value={parallel} items={['1','2','3','4','5'].map(value=>[value,value])}
           disabled={action.busy} onValueChange={value=>{
             setParallel(value)
