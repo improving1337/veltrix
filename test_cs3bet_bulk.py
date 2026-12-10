@@ -368,6 +368,41 @@ class LiveLimitValidationTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(second['skipped'])
             remote.assert_awaited_once()
 
+    async def test_promo_parallel_accounts_save_both_results(self):
+        reached_remote = asyncio.Event()
+        release_remote = asyncio.Event()
+        accounts = []
+
+        async def redeem(name, *args):
+            accounts.append(name)
+            if len(accounts) == 2:
+                reached_remote.set()
+            await release_remote.wait()
+            details = {'amount': 26000, 'new_balance': 26500}
+            return 200, details if name == 'test' else {'data': details}
+
+        with tempfile.TemporaryDirectory() as folder, patch.object(cs3bet, 'PROMO_FILE', Path(folder)/'promos.json'), \
+                patch.object(cs3bet, 'call', new=redeem), patch.object(cs3bet, 'STATE', {}), \
+                patch.object(cs3bet, 'STATE_FILE', Path(folder)/'state.json'):
+            handler = cs3bet.make_handlers(lambda: {'test': object(), 'other': object()})[6]
+            first = Request({'code': 'WIN'})
+            second = Request({'code': 'WIN'})
+            second.match_info = {'acc': 'other'}
+            tasks = [asyncio.create_task(handler(request)) for request in (first, second)]
+            try:
+                await asyncio.wait_for(reached_remote.wait(), 1)
+                duplicate = json.loads((await handler(first)).text)
+                self.assertFalse(duplicate['ok'])
+            finally:
+                release_remote.set()
+                replies = await asyncio.gather(*tasks)
+            for reply in replies:
+                result = json.loads(reply.text)
+                self.assertEqual((result['ok'], result['amount'], result['new_balance']), (True, 26000, 26500))
+            self.assertEqual(set(cs3bet.read_json(cs3bet.PROMO_FILE)), {'test', 'other'})
+            balances = cs3bet.read_json(cs3bet.STATE_FILE)
+            self.assertEqual({name: row['balance'] for name, row in balances.items()}, {'test': 26500, 'other': 26500})
+
     async def test_bulk_refreshes_over_cap_before_shortening(self):
         async def operation(name, client, method, path, payload=None):
             if path == '/api/profile':

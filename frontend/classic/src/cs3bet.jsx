@@ -1,11 +1,10 @@
 import {useCan} from './access'
-import {useEffect,useState} from 'react'
+import {useEffect,useRef,useState} from 'react'
 import {ArrowLeft, CircleDollarSign, Coins, ExternalLink, GitBranch, RefreshCw, Trophy} from 'lucide-react'
 import {Badge} from '@dashral/ui/components/badge'
 import {Button} from '@dashral/ui/components/button'
 import {Card} from '@dashral/ui/components/card'
 import SortableTable from './tables'
-import {Dialog} from '@dashral/ui/components/dialog'
 import {Input} from '@dashral/ui/components/input'
 import {MetricCard} from '@dashral/ui/components/metric-card'
 import {api,connected,fullName,moscow,num,post,useAction,useData,url} from './api'
@@ -22,7 +21,6 @@ export function Cs3bet({accounts}) {
   const [view,setView]=useState('accounts')
   const [target,setTarget]=useState('')
   const [hideEmpty,setHideEmpty]=useState(false)
-  const [promo,setPromo]=useState(false)
   const overview=useData(can('cs3bet.view')?'/api/overview':null,30000)
   const state=useData(can('cs3bet.view')?root+'/state':null,5000)
   const template=useData(can('cs3bet.bet')?root+'/template':null)
@@ -59,12 +57,13 @@ export function Cs3bet({accounts}) {
     {id:'actions',header:'Действия',cell:({row})=>eligible.has(row.original.name)?<FormActions>{can('cs3bet.bet')&&<Button variant="outline" size="sm" onClick={()=>open('bet',row.original.name)}>Ставка</Button>}
       {can('cs3bet.miniapp')&&<Button variant="outline" size="sm" disabled={action.busy} title="Открыть Mini App" onClick={()=>miniApp(row.original)}><ExternalLink/>Mini App</Button>}</FormActions>:null},
   ]
+  if(view==='promo'&&can('cs3bet.promo'))return <Promo users={users} back={()=>{setView('accounts');state.reload()}}/>
   if(view==='bulk'&&can('cs3bet.bulk'))return <BulkBets users={users} selected={target} setSelected={setTarget} back={()=>setView('accounts')}/>
   if(view==='bet'&&(can('cs3bet.view')||can('cs3bet.bet')||can('cs3bet.rewards'))||view==='template'&&can('cs3bet.bet'))return <BetDesk key={view+target} view={view} users={users} selected={user} template={template} change={setTarget}
     back={()=>setView('accounts')} refresh={state.reload}/>
   return <>
     <PageHeader title="CS3BET" description="Виртуальные монеты, счета и ставки аккаунтов.">
-      {can('cs3bet.promo')&&<Button variant="outline" disabled={!users.length} onClick={()=>setPromo(true)}>Промокод</Button>}
+      {can('cs3bet.promo')&&<Button variant="outline" disabled={!users.length} onClick={()=>open('promo')}>Промокод</Button>}
       {can('cs3bet.bet')&&<Button variant="outline" disabled={!users.length} onClick={()=>open('template')}>Шаблон</Button>}
       {can('cs3bet.bulk')&&<Button disabled={!users.length} onClick={()=>open('bulk')}><GitBranch/>Вилка</Button>}
     </PageHeader>
@@ -78,7 +77,6 @@ export function Cs3bet({accounts}) {
       <div className="mb-3"><Check checked={hideEmpty} onChange={setHideEmpty}>Скрыть нулевой баланс</Check></div>
       <SortableTable columns={columns} data={rows} getRowId={account=>account.name} autoResetPage={false} emptyMessage="Нет аккаунтов"/>
     </Card>
-    {promo&&can('cs3bet.promo')&&<Promo users={users} close={()=>setPromo(false)}/>}
   </>
 }
 
@@ -188,41 +186,152 @@ function Rewards({path,data,refresh}) {
   </div>
 }
 
-function Promo({users,close}) {
+function promoTime(seconds) {
+  const remaining=Math.ceil(seconds)
+  return [Math.floor(remaining/3600),Math.floor(remaining/60)%60,remaining%60]
+    .map(part=>String(part).padStart(2,'0')).join(':')
+}
+
+function Promo({users,back}) {
   const [account,setAccount]=useState('')
   const [all,setAll]=useState(true)
   const [code,setCode]=useState('')
-  const [result,setResult]=useState([])
-  const action=useAction()
+  const [parallel,setParallel]=useState('2')
+  const [rows,setRows]=useState([])
+  const [pending,setPending]=useState(0)
+  const [paused,setPaused]=useState(false)
+  const [rate,setRate]=useState(0)
+  const jobRef=useRef(null)
   const confirm=useConfirm()
-  return <Dialog open title="Промокод CS3BET" onOpenChange={open=>{if(!open&&!action.busy)close()}}
-    form={{onSubmit:event=>{
-      event.preventDefault()
-      action.run(async()=>{
-        const selected=all?users:users.filter(item=>item.name===account)
-        if(!selected.length)throw new Error('Выберите аккаунт')
-        if(!await confirm({title:'Активировать промокод?',text:`Аккаунтов: ${selected.length}`}))return
-        setResult([])
-        for(const user of selected) {
-          try {
-            const result=await post(root+'/promo/'+url(user.name),{code:code.trim()})
-            setResult(rows=>[...rows,fullName(user)+' · '+(result.message||(result.ok?'Принят':'Отклонён'))])
-            if(result.rate_limited) {
-              action.setError('Достигнут лимит. После паузы повторите запуск с тем же кодом: уже активированные аккаунты будут пропущены.')
-              break
-            }
-          }catch(error){setResult(rows=>[...rows,fullName(user)+' · '+error.message])}
-        }
-      })
-    }}} footer={<Button type="submit" disabled={action.busy||(!all&&!account)||!code.trim()}>Активировать</Button>}>
-    <div className="grid gap-3">
-      <Check checked={all} onChange={setAll} disabled={action.busy}>На все доступные аккаунты ({users.length})</Check>
-      {!all&&<AccountPicker items={users} value={account} onChange={setAccount}/>}
-      <Input label="Промокод" value={code} onChange={event=>setCode(event.target.value)} maxLength={64} required/>
-      <Problem message={action.error}/>
-      {!!result.length&&<ul className="max-h-40 overflow-auto text-sm">{result.map((text,i)=><li key={i}>{text}</li>)}</ul>}
-    </div>
-  </Dialog>
+  const action=useAction()
+  const busy=pending>0
+
+  useEffect(()=>()=>{jobRef.current=null},[])
+  useEffect(()=>{
+    if(!busy||paused)return
+    const timer=setInterval(()=>updateRate(jobRef.current),1000)
+    return ()=>clearInterval(timer)
+  },[busy,paused])
+
+  function updateRate(job) {
+    if(!job)return
+    const now=performance.now()
+    const windowStart=Math.max(job.startedAt,now-60000)
+    job.finishedAt=job.finishedAt.filter(time=>time>windowStart)
+    setRate(job.paused?0:job.finishedAt.length*60000/Math.max(1000,now-windowStart))
+  }
+
+  function pump(job) {
+    if(jobRef.current!==job)return
+    while(!job.paused&&job.active.size<job.parallel&&job.queue.length) {
+      const row=job.queue.shift()
+      job.active.add(row.name)
+      redeem(job,row)
+    }
+    setPending(job.active.size+job.queue.length)
+    updateRate(job)
+  }
+
+  async function redeem(job,row) {
+    let changes
+    try {
+      const result=await post(root+'/promo/'+url(row.name),{code:job.code})
+      changes={status:result.ok?'Принят':'Ошибка',amount:result.amount,balance:result.new_balance,message:result.message}
+      if(result.rate_limited&&jobRef.current===job) {
+        job.paused=true
+        setPaused(true)
+      }
+    } catch(error) {
+      changes={status:'Ошибка',message:error.message}
+    } finally {
+      job.active.delete(row.name)
+      if(jobRef.current===job) {
+        job.finishedAt.push(performance.now())
+        setRows(current=>current.map(item=>item.name===row.name?{...item,...changes}:item))
+        pump(job)
+      }
+    }
+  }
+
+  function start(event) {
+    event.preventDefault()
+    action.run(async()=>{
+      const selected=all?users:users.filter(item=>item.name===account)
+      const promoCode=code.trim()
+      if(!selected.length||!promoCode)return
+      if(!await confirm({title:'Активировать промокод?',text:`Аккаунтов: ${selected.length}`}))return
+      const targets=selected.map(user=>({name:user.name,label:fullName(user),status:'Ожидание'}))
+      const job={code:promoCode,queue:[...targets],active:new Set(),parallel:Number(parallel),
+        paused:false,startedAt:performance.now(),finishedAt:[]}
+      jobRef.current=job
+      setRows(targets)
+      setPaused(false)
+      pump(job)
+    })
+  }
+
+  function retry(row) {
+    const job=jobRef.current
+    if(!job||job.active.has(row.name)||job.queue.some(item=>item.name===row.name)||row.status!=='Ошибка')return
+    if(!job.active.size&&!job.queue.length&&!job.paused) {
+      job.startedAt=performance.now()
+      job.finishedAt=[]
+    }
+    setRows(current=>current.map(item=>item.name===row.name?{...item,status:'Ожидание',message:''}:item))
+    job.queue.push(row)
+    pump(job)
+  }
+
+  function resume() {
+    const job=jobRef.current
+    job.paused=false
+    job.startedAt=performance.now()
+    job.finishedAt=[]
+    setPaused(false)
+    pump(job)
+  }
+
+  const columns=[
+    {accessorKey:'label',header:'Аккаунт'},
+    {accessorKey:'amount',header:'Получено',cell:({getValue})=>num(getValue())},
+    {accessorKey:'balance',header:'Баланс',cell:({getValue})=>num(getValue())},
+    {accessorKey:'status',header:'Статус',cell:({row})=><div>
+      <Badge variant="soft" color={row.original.status==='Принят'?'success':row.original.status==='Ошибка'?'destructive':'neutral'}>{row.original.status}</Badge>
+      {row.original.message&&(row.original.status==='Ошибка'||row.original.amount==null)&&
+        <p className="mt-1 text-xs text-muted-foreground">{row.original.message}</p>}
+    </div>},
+    {id:'retry',header:'Действие',cell:({row})=>row.original.status==='Ошибка'&&
+      <Button variant="outline" size="sm" onClick={()=>retry(row.original)}>Повторить</Button>},
+  ]
+  return <>
+    <PageHeader title="Промокоды CS3BET">
+      <Button variant="outline" disabled={busy||action.busy} onClick={back}><ArrowLeft/>CS3BET</Button>
+    </PageHeader>
+    <Card title="Активация промокода">
+      <form className="grid gap-3" onSubmit={start}>
+        <Check checked={all} onChange={setAll} disabled={busy||action.busy}>На все доступные аккаунты ({users.length})</Check>
+        {!all&&<AccountPicker items={users} value={account} onChange={setAccount}/>}
+        <Input label="Промокод" value={code} onChange={event=>setCode(event.target.value)} maxLength={64} required disabled={busy||action.busy}/>
+        <Picker label="Одновременных активаций" value={parallel} items={['1','2','3','4','5'].map(value=>[value,value])}
+          disabled={action.busy} onValueChange={value=>{
+            setParallel(value)
+            const job=jobRef.current
+            if(job){job.parallel=Number(value);pump(job)}
+          }}/>
+        <FormActions>
+          <Button type="submit" disabled={busy||action.busy||(!all&&!account)||!code.trim()}>Подтвердить</Button>
+          {paused&&<Button type="button" variant="outline" onClick={resume}>Продолжить очередь</Button>}
+        </FormActions>
+        <Problem message={action.error||(paused?'CS3BET ограничил частоту запросов. Очередь приостановлена.':'')}/>
+      </form>
+    </Card>
+    {rows.length>0&&<Card title="Результаты" description={`Обработано: ${rows.length-pending} из ${rows.length}`}>
+      <p className="mb-3 text-sm text-muted-foreground tabular-nums" role="timer">
+        Осталось {busy?(rate>0?promoTime(60*pending/rate):'--:--:--'):'00:00:00'} ({num(rate)} акк./мин)
+      </p>
+      <SortableTable columns={columns} data={rows} getRowId={row=>row.name} autoResetPage={false}/>
+    </Card>}
+  </>
 }
 
 function BulkBets({users,selected,setSelected,back}) {

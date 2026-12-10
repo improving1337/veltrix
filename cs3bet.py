@@ -57,7 +57,8 @@ RATE_WINDOW = 60.0
 REFERRAL_PARAM = 'ref_6J74EAKP'
 REFERRALS_FILE = Path(__file__).resolve().parent / 'cs3bet_referrals.json'
 PROMO_FILE = Path(__file__).resolve().parent / 'security' / 'cs3bet_promos.json'
-_promo_lock = asyncio.Lock()
+_promo_slots = asyncio.Semaphore(5)
+_promos_inflight = set()
 TOKEN_TTL = 20 * 60          # сек, потом логинимся заново
 STATE_FILE = Path(__file__).resolve().parent / "cs3bet_state.json"
 PAUSE_429 = 10               # сек паузы при 429 в фоновом обходе (повторяется, пока не пройдёт)
@@ -847,13 +848,16 @@ def make_handlers(get_clients, app=None, account_ids=None, account_names=None):
             fail("Введи промокод (до 64 символов)")
         identity = str((account_ids() if account_ids else {}).get(name) or name)
         digest = hashlib.sha256(code.encode()).hexdigest()
-        async with _promo_lock:
+        if identity in _promos_inflight:
+            return web.json_response({"ok": False, "message": "Для аккаунта уже выполняется активация."})
+        _promos_inflight.add(identity)
+        try:
             records = read_json(PROMO_FILE)
             used = records.setdefault(identity, [])
             if digest in used:
                 return web.json_response({"ok": True, "skipped": True, "message": "Уже активирован, пропущен"})
             try:
-                async with priority():
+                async with _promo_slots, priority():
                     status, result = await call(name, client, "POST", "/api/promocodes/redeem", {"code": code})
             except RateLimited as e:
                 return web.json_response({"ok": False, "rate_limited": True, "retry_after": e.retry_after, "message": "лимит запросов"})
@@ -870,10 +874,23 @@ def make_handlers(get_clients, app=None, account_ids=None, account_names=None):
                          'already_redeemed' in text or 'already_activated' in text or
                          ('уже' in text and ('активирован' in text or 'использовал' in text)))
             if ok or used_here:
-                used.append(digest)
+                # Another account may have completed while this request was in flight.
+                records = read_json(PROMO_FILE)
+                records.setdefault(identity, []).append(digest)
                 private_json(PROMO_FILE, records)
+            amount = result.get("amount")
+            if amount is None:
+                amount = nested(result, "data", "amount")
+            new_balance = result.get("new_balance")
+            if new_balance is None:
+                new_balance = nested(result, "data", "new_balance")
+            if ok and not used_here and type(new_balance) in (int, float):
+                set_balance(name, new_balance)
             return web.json_response({"ok": ok or used_here, "skipped": used_here, "status": status,
+                                      "amount": amount, "new_balance": new_balance,
                                       "message": "Уже активирован, пропущен" if used_here else msg[:300]})
+        finally:
+            _promos_inflight.discard(identity)
 
     async def rewards_state(request):
         name, client = client_for(request)
