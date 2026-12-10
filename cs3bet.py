@@ -854,7 +854,7 @@ def make_handlers(get_clients, app=None, account_ids=None, account_names=None):
         try:
             records = read_json(PROMO_FILE)
             used = records.setdefault(identity, [])
-            if digest in used:
+            if digest in used and data.get("repeat_saved") is not True:
                 return web.json_response({"ok": True, "skipped": True, "message": "Уже активирован, пропущен"})
             try:
                 async with _promo_slots, priority():
@@ -876,8 +876,10 @@ def make_handlers(get_clients, app=None, account_ids=None, account_names=None):
             if ok or used_here:
                 # Another account may have completed while this request was in flight.
                 records = read_json(PROMO_FILE)
-                records.setdefault(identity, []).append(digest)
-                private_json(PROMO_FILE, records)
+                used = records.setdefault(identity, [])
+                if digest not in used:
+                    used.append(digest)
+                    private_json(PROMO_FILE, records)
             amount = result.get("amount")
             if amount is None:
                 amount = nested(result, "data", "amount")

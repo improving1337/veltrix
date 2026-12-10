@@ -57,7 +57,8 @@ export function Cs3bet({accounts}) {
     {id:'actions',header:'Действия',cell:({row})=>eligible.has(row.original.name)?<FormActions>{can('cs3bet.bet')&&<Button variant="outline" size="sm" onClick={()=>open('bet',row.original.name)}>Ставка</Button>}
       {can('cs3bet.miniapp')&&<Button variant="outline" size="sm" disabled={action.busy} title="Открыть Mini App" onClick={()=>miniApp(row.original)}><ExternalLink/>Mini App</Button>}</FormActions>:null},
   ]
-  if(view==='promo'&&can('cs3bet.promo'))return <Promo users={users} back={()=>{setView('accounts');state.reload()}}/>
+  if(view==='promo'&&can('cs3bet.promo'))return <Promo users={users} balances={state.data?.items}
+    back={()=>{setView('accounts');state.reload()}}/>
   if(view==='bulk'&&can('cs3bet.bulk'))return <BulkBets users={users} selected={target} setSelected={setTarget} back={()=>setView('accounts')}/>
   if(view==='bet'&&(can('cs3bet.view')||can('cs3bet.bet')||can('cs3bet.rewards'))||view==='template'&&can('cs3bet.bet'))return <BetDesk key={view+target} view={view} users={users} selected={user} template={template} change={setTarget}
     back={()=>setView('accounts')} refresh={state.reload}/>
@@ -192,11 +193,13 @@ function promoTime(seconds) {
     .map(part=>String(part).padStart(2,'0')).join(':')
 }
 
-function Promo({users,back}) {
+function Promo({users,balances,back}) {
   const [account,setAccount]=useState('')
   const [all,setAll]=useState(true)
   const [code,setCode]=useState('')
   const [parallel,setParallel]=useState('2')
+  const [repeatSaved,setRepeatSaved]=useState(false)
+  const [minimumBalance,setMinimumBalance]=useState('')
   const [rows,setRows]=useState([])
   const [pending,setPending]=useState(0)
   const [paused,setPaused]=useState(false)
@@ -205,6 +208,11 @@ function Promo({users,back}) {
   const confirm=useConfirm()
   const action=useAction()
   const busy=pending>0
+  const eligible=minimumBalance===''?users:users.filter(user=>{
+    const balance=balances?.[user.name]?.balance
+    return balance!=null&&Number.isFinite(Number(balance))&&Number(balance)>Number(minimumBalance)
+  })
+  const selected=all?eligible:eligible.filter(item=>item.name===account)
 
   useEffect(()=>()=>{jobRef.current=null},[])
   useEffect(()=>{
@@ -235,7 +243,7 @@ function Promo({users,back}) {
   async function redeem(job,row) {
     let changes
     try {
-      const result=await post(root+'/promo/'+url(row.name),{code:job.code})
+      const result=await post(root+'/promo/'+url(row.name),{code:job.code,repeat_saved:job.repeatSaved})
       changes={status:result.ok?'Принят':'Ошибка',amount:result.amount,balance:result.new_balance,message:result.message}
       if(result.rate_limited&&jobRef.current===job) {
         job.paused=true
@@ -256,12 +264,11 @@ function Promo({users,back}) {
   function start(event) {
     event.preventDefault()
     action.run(async()=>{
-      const selected=all?users:users.filter(item=>item.name===account)
       const promoCode=code.trim()
       if(!selected.length||!promoCode)return
       if(!await confirm({title:'Активировать промокод?',text:`Аккаунтов: ${selected.length}`}))return
       const targets=selected.map(user=>({name:user.name,label:fullName(user),status:'Ожидание'}))
-      const job={code:promoCode,queue:[...targets],active:new Set(),parallel:Number(parallel),
+      const job={code:promoCode,repeatSaved,queue:[...targets],active:new Set(),parallel:Number(parallel),
         paused:false,startedAt:performance.now(),finishedAt:[]}
       jobRef.current=job
       setRows(targets)
@@ -309,9 +316,13 @@ function Promo({users,back}) {
     </PageHeader>
     <Card title="Активация промокода">
       <form className="grid gap-3" onSubmit={start}>
-        <Check checked={all} onChange={setAll} disabled={busy||action.busy}>На все доступные аккаунты ({users.length})</Check>
-        {!all&&<AccountPicker items={users} value={account} onChange={setAccount}/>}
+        <Check checked={all} onChange={setAll} disabled={busy||action.busy}>На все подходящие аккаунты ({eligible.length})</Check>
+        {!all&&<AccountPicker items={eligible} value={selected[0]?.name||''} onChange={setAccount}/>}
         <Input label="Промокод" value={code} onChange={event=>setCode(event.target.value)} maxLength={64} required disabled={busy||action.busy}/>
+        <Check checked={repeatSaved} onChange={setRepeatSaved} disabled={busy||action.busy}>Повторно отправлять код для аккаунтов из истории</Check>
+        {balances&&<Input label="Баланс больше" type="number" min={0} step="any" placeholder="Например, 2000"
+          description="Используется последний сохранённый баланс. Пустое поле оставляет все аккаунты."
+          value={minimumBalance} onChange={event=>setMinimumBalance(event.target.value)} disabled={busy||action.busy}/>}
         <Picker label="Одновременных активаций" value={parallel} items={['1','2','3','4','5'].map(value=>[value,value])}
           disabled={action.busy} onValueChange={value=>{
             setParallel(value)
@@ -319,7 +330,7 @@ function Promo({users,back}) {
             if(job){job.parallel=Number(value);pump(job)}
           }}/>
         <FormActions>
-          <Button type="submit" disabled={busy||action.busy||(!all&&!account)||!code.trim()}>Подтвердить</Button>
+          <Button type="submit" disabled={busy||action.busy||!selected.length||!code.trim()}>Подтвердить</Button>
           {paused&&<Button type="button" variant="outline" onClick={resume}>Продолжить очередь</Button>}
         </FormActions>
         <Problem message={action.error||(paused?'CS3BET ограничил частоту запросов. Очередь приостановлена.':'')}/>

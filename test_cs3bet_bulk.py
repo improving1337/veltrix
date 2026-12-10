@@ -364,9 +364,13 @@ class LiveLimitValidationTests(unittest.IsolatedAsyncioTestCase):
                 first = json.loads((await handler(Request({'code':'WIN'}))).text)
                 handler = cs3bet.make_handlers(clients, account_ids=lambda:{'test':123})[6]
                 second = json.loads((await handler(Request({'code':'WIN'}))).text)
+                remote.assert_awaited_once()
+                repeated = json.loads((await handler(Request({'code':'WIN', 'repeat_saved':True}))).text)
             self.assertTrue(first['ok'])
             self.assertTrue(second['skipped'])
-            remote.assert_awaited_once()
+            self.assertTrue(repeated['ok'])
+            self.assertEqual(remote.await_count, 2)
+            self.assertEqual(len(cs3bet.read_json(cs3bet.PROMO_FILE)['123']), 1)
 
     async def test_promo_parallel_accounts_save_both_results(self):
         reached_remote = asyncio.Event()
