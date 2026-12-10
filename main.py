@@ -127,7 +127,7 @@ ACCOUNT_PROFILE_TTL = 15 * 60
 ACCOUNT_MUSIC_LOCKS: dict[str, asyncio.Lock] = {}
 ACCOUNT_PHOTO_TTL = 4 * 60
 # Shared bound for startup, automatic retries, and newly imported accounts.
-ACCOUNT_CONNECT_SEMAPHORE = asyncio.Semaphore(4)
+ACCOUNT_CONNECT_SEMAPHORE = asyncio.Semaphore(5)
 ACCOUNT_RETRY_DELAYS = (10, 25, 60, 120, 300)
 SESSION_ADMIN = None
 SECURITY = account_security.AccountSecurity(BASE_DIR, lambda: ACCOUNTS)
@@ -2986,9 +2986,9 @@ def move_to_sorting(files, root):
         shutil.move(str(p), str(dst))
 
 
-async def connect_new_accounts():
+async def connect_new_accounts(*, max_parallel=4):
     new = load_accounts()
-    sem = asyncio.Semaphore(10)
+    sem = asyncio.Semaphore(max_parallel)
 
     async def one(a):
         async with sem:

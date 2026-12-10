@@ -6,7 +6,7 @@ import {Card} from '@dashral/ui/components/card'
 import {Input} from '@dashral/ui/components/input'
 import SortableTable from './tables'
 import {post,upload,useAction,useData} from './api'
-import {Check,FormActions,Problem,TextArea,useConfirm} from './ui'
+import {Check,FormActions,Picker,Problem,TextArea,useConfirm} from './ui'
 import {PageHeader} from './page-header'
 
 export function Deploy({settings,reloadSettings,reloadAccounts}) {
@@ -132,6 +132,7 @@ function DeployImport({reloadAccounts}) {
   const confirm=useConfirm()
   const zipAllowed=viewer?.owner&&viewer?.username==='admin'
   const [files,setFiles]=useState([])
+  const [parallel,setParallel]=useState('2')
   const [uploadErrors,setUploadErrors]=useState([])
   const [importRows,setImportRows]=useState([])
   const [resultJobId,setResultJobId]=useState(null)
@@ -185,7 +186,7 @@ function DeployImport({reloadAccounts}) {
         label:'Да',
         cancelLabel:'Нет',
       })
-      const uploadPath=zipAllowed?'/api/deploy/session?manual_security=1':'/api/deploy/session'
+      const uploadPath=zipAllowed?`/api/deploy/session?manual_security=1&parallel=${parallel}`:'/api/deploy/session'
       const imported=[]
       const failures=[]
       for (const [id,file] of files.entries()) {
@@ -242,6 +243,8 @@ function DeployImport({reloadAccounts}) {
         <summary className="cursor-pointer text-sm font-medium">{zipAllowed?'Файл Telethon .session или ZIP':'Файл Telethon .session'}</summary>
         {zipAllowed&&<p className="mt-2 text-sm text-muted-foreground">Можно выбрать один или несколько ZIP. Панель импортирует все файлы .session в архивах и пропустит остальные файлы.</p>}
         <div className="mt-3 flex flex-wrap items-end gap-3">
+          {zipAllowed&&<Picker label="Подключений одновременно в одном ZIP" value={parallel}
+            items={['2','3','4','5'].map(value=>[value,value])} disabled={action.busy} onValueChange={setParallel}/>}
           <Input label={zipAllowed?'Файл сессии или ZIP':'Файл сессии'} type="file" accept={zipAllowed?'.session,.zip':'.session'}
             multiple={zipAllowed} disabled={action.busy} onChange={event=>{
             const selected=Array.from(event.currentTarget.files)

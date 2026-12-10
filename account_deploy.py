@@ -234,6 +234,9 @@ class AccountDeploy:
                 return fail("Импорт ZIP доступен только пользователю admin.", 403)
             if not zipped and not SESSION_FILENAME.fullmatch(filename):
                 return fail("Имя файла: латинские буквы, цифры, +, - и _, расширение .session.")
+            parallel = request.query.get("parallel")
+            if parallel is not None and parallel not in ("2", "3", "4", "5"):
+                return fail("Выберите от 2 до 5 одновременных подключений.")
             temporary = Path(tempfile.mkdtemp(prefix="session-", dir=self.directory / "temp"))
             source = temporary / "upload"
             try:
@@ -272,7 +275,10 @@ class AccountDeploy:
                         accounts.append(name)
                         items.append({"filename": entry_name, "account": name})
 
-                added, connected = await self.connect_new() if accounts else (0, 0)
+                added, connected = (0, 0)
+                if accounts:
+                    options = {"max_parallel": int(parallel)} if parallel is not None else {}
+                    added, connected = await self.connect_new(**options)
                 result = {"added": added, "connected": connected}
                 if len(accounts) == 1:
                     result["account"] = accounts[0]
