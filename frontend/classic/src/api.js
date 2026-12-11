@@ -73,6 +73,11 @@ export const accountPath = name => '/api/accounts/' + url(name)
 export const connected = items => items.filter(account => account.connected && !account.frozen)
 const numbers = new Intl.NumberFormat('ru-RU', {maximumFractionDigits:2})
 export const num = n => n == null || !Number.isFinite(+n) ? '—' : numbers.format(+n)
+export function durationClock(seconds) {
+  const remaining=Math.ceil(seconds)
+  return [Math.floor(remaining/3600),Math.floor(remaining/60)%60,remaining%60]
+    .map(part=>String(part).padStart(2,'0')).join(':')
+}
 export function timestamp(value) {
   const time = typeof value === 'number' ? new Date(value * 1000) : new Date(value)
   return value && Number.isFinite(time.getTime()) ? time : null

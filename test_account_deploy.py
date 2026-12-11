@@ -166,9 +166,11 @@ class DeployTests(unittest.IsolatedAsyncioTestCase):
     async def test_background_import_returns_saved_accounts_before_connection_finishes(self):
         release = asyncio.Event()
 
-        async def connect(**options):
-            self.assertEqual(options, {'max_parallel': 2})
+        async def connect(*, max_parallel, on_attempt):
+            self.assertEqual(max_parallel, 2)
+            on_attempt('unrelated', True)
             await release.wait()
+            on_attempt('sample', True)
             return 1, 1
 
         self.connect.side_effect = connect
@@ -179,11 +181,15 @@ class DeployTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue((self.root / 'Session/sample.session').is_file())
         path = '/api/deploy/session/progress/' + body['connection_id']
         progress = await self.http.get(path)
-        self.assertEqual(await progress.json(), {'running': True})
+        before = await progress.json()
+        self.assertGreaterEqual(before.pop('elapsed'), 0)
+        self.assertEqual(before, {'running': True, 'total': 1, 'checked': 0, 'connected': 0})
         release.set()
         await self.deploy.upload_connection_task
         progress = await self.http.get(path)
-        self.assertEqual(await progress.json(), {'running': False, 'connected': 1})
+        after = await progress.json()
+        self.assertGreaterEqual(after.pop('elapsed'), 0)
+        self.assertEqual(after, {'running': False, 'total': 1, 'checked': 1, 'connected': 1})
 
     async def test_manual_security_for_plain_session_requires_builtin_admin(self):
         for identity, name in ((('admin', None), 'admin_import'), (('member', None), 'member_import')):

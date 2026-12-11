@@ -7,7 +7,7 @@ import {Card} from '@dashral/ui/components/card'
 import SortableTable from './tables'
 import {Input} from '@dashral/ui/components/input'
 import {MetricCard} from '@dashral/ui/components/metric-card'
-import {api,connected,fullName,moscow,num,post,useAction,useData,url} from './api'
+import {api,connected,durationClock,fullName,moscow,num,post,useAction,useData,url} from './api'
 import {AccountAvatar,AccountPicker,Check,Empty,FormActions,Loading,Picker,Problem,useConfirm} from './ui'
 import {PageHeader} from './page-header'
 import {History} from './overview'
@@ -41,7 +41,9 @@ export function Cs3bet({accounts}) {
     })
   }
   const eligible=new Set(users.map(account=>account.name))
-  const rows=accounts.map(account=>({...account,game:state.data?.items?.[account.name]||{}})).filter(account=>!hideEmpty||account.game.balance==null||Number(account.game.balance)!==0)
+  const accountRows=accounts.map(account=>({...account,game:state.data?.items?.[account.name]||{}}))
+  const knownBalances=accountRows.filter(account=>account.game.balance!=null).length
+  const rows=accountRows.filter(account=>!hideEmpty||account.game.balance==null||Number(account.game.balance)!==0)
   const columns=[
     {id:'account',header:'Аккаунт',accessorFn:fullName,cell:({row})=>{
       const account=row.original
@@ -53,7 +55,7 @@ export function Cs3bet({accounts}) {
     {id:'username',header:'Username',accessorFn:account=>account.username?'@'+account.username:'—'},
     {id:'balance',header:'Баланс',accessorFn:account=>account.game.balance==null?undefined:Number(account.game.balance),sortUndefined:'last',cell:({getValue})=>num(getValue())},
     {id:'access',header:'Статус',accessorFn:account=>account.frozen?'Заморожен':!account.connected?'Отключён':'Доступен'},
-    {id:'checked',header:'Проверено (МСК)',accessorFn:account=>account.game.ts,cell:({getValue})=>moscow(getValue())},
+    {id:'checked',header:'Проверено (МСК)',accessorFn:account=>account.game.balance_ts??account.game.ts,cell:({getValue})=>moscow(getValue())},
     {id:'actions',header:'Действия',cell:({row})=>eligible.has(row.original.name)?<FormActions>{can('cs3bet.bet')&&<Button variant="outline" size="sm" onClick={()=>open('bet',row.original.name)}>Ставка</Button>}
       {can('cs3bet.miniapp')&&<Button variant="outline" size="sm" disabled={action.busy} title="Открыть Mini App" onClick={()=>miniApp(row.original)}><ExternalLink/>Mini App</Button>}</FormActions>:null},
   ]
@@ -74,7 +76,7 @@ export function Cs3bet({accounts}) {
       <MetricCard label="Наибольший баланс" value={overview.data?.largest??null} icon={<Trophy/>} locale="ru-RU"/>
     </div>
     <History data={overview.data} type="balance"/></>}
-    <Card title="Аккаунты CS3BET" description={`Всего: ${accounts.length} · доступны для действий: ${users.length}`} action={<Button variant="outline" size="sm" onClick={state.reload}><RefreshCw/>Обновить</Button>}>
+    <Card title="Аккаунты CS3BET" description={`Всего: ${accounts.length} · доступны для действий: ${users.length}${state.data? ` · баланс известен: ${knownBalances} из ${accounts.length}`:''}`} action={<Button variant="outline" size="sm" onClick={state.reload}><RefreshCw/>Обновить</Button>}>
       <div className="mb-3"><Check checked={hideEmpty} onChange={setHideEmpty}>Скрыть нулевой баланс</Check></div>
       <SortableTable columns={columns} data={rows} getRowId={account=>account.name} autoResetPage={false} emptyMessage="Нет аккаунтов"/>
     </Card>
@@ -185,12 +187,6 @@ function Rewards({path,data,refresh}) {
     </div>)}
     <Problem message={action.error||data.error}/>{note&&<p className="text-xs text-muted-foreground">{note}</p>}
   </div>
-}
-
-function promoTime(seconds) {
-  const remaining=Math.ceil(seconds)
-  return [Math.floor(remaining/3600),Math.floor(remaining/60)%60,remaining%60]
-    .map(part=>String(part).padStart(2,'0')).join(':')
 }
 
 function Promo({users,balances,back}) {
@@ -338,7 +334,7 @@ function Promo({users,balances,back}) {
     </Card>
     {rows.length>0&&<Card title="Результаты" description={`Обработано: ${rows.length-pending} из ${rows.length}`}>
       <p className="mb-3 text-sm text-muted-foreground tabular-nums" role="timer">
-        Осталось {busy?(rate>0?promoTime(60*pending/rate):'--:--:--'):'00:00:00'} ({num(rate)} акк./мин)
+        Осталось {busy?(rate>0?durationClock(60*pending/rate):'--:--:--'):'00:00:00'} ({num(rate)} акк./мин)
       </p>
       <SortableTable columns={columns} data={rows} getRowId={row=>row.name} autoResetPage={false}/>
     </Card>}

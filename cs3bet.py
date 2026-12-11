@@ -490,18 +490,22 @@ def rw_pack(raw, now):
     return out
 
 
-async def refresh_account(name, client):
+async def refresh_balance(name, client):
+    status, body = await patient(lambda: call(name, client, "GET", "/api/profile"))
+    balance = nested(body, "data", "user", "balance")
+    if status != 200 or not body.get("success") or balance is None:
+        raise RuntimeError(f"баланс: HTTP {status}")
+    return balance
+
+
+async def refresh_account(name, client, *, balance_checked=False):
     """Один аккаунт: баланс, ставки, ежедневная, колесо. Всё успешное сразу пишется в файл."""
     rec = STATE.setdefault(name, {})
     now = time.time()
     try:
         # 1. баланс
-        st, body = await patient(lambda: call(name, client, "GET", "/api/profile"))
-        user = nested(body, "data", "user") or {}
-        if st == 200 and body.get("success") and user.get("balance") is not None:
-            rec["balance"], rec["balance_ts"] = user["balance"], time.time()
-        else:
-            raise RuntimeError(f"баланс: HTTP {st}")
+        if not balance_checked:
+            rec["balance"], rec["balance_ts"] = await refresh_balance(name, client), time.time()
         # 2. активные ставки
         st, body = await patient(lambda: call(name, client, "GET", "/api/bets/express/my?limit=100&offset=0"))
         if st == 200 and body.get("success") and isinstance(body.get("data"), list):
@@ -579,12 +583,26 @@ async def poller_loop(get_clients):
                 continue
             names = list(clients)
             _cycle.update(running=True, total=len(names), round=_cycle["round"] + 1)
+            primed, failed = set(), set()
             for i, name in enumerate(names, 1):
-                client = get_clients().get(name)
-                if client is None:
+                current = get_clients()
+                for missing, client in current.items():
+                    if missing in failed or STATE.get(missing, {}).get("balance") is not None:
+                        continue
+                    _cycle.update(current=missing)
+                    try:
+                        set_balance(missing, await refresh_balance(missing, client))
+                        primed.add(missing)
+                    except Exception as exc:
+                        failed.add(missing)
+                        rec = STATE.setdefault(missing, {})
+                        rec.update(error=(str(exc) or type(exc).__name__)[:200], error_ts=time.time(), ts=time.time())
+                        state_save()
+                client = current.get(name)
+                if client is None or name in failed:
                     continue
                 _cycle.update(current=name, index=i)
-                await refresh_account(name, client)
+                await refresh_account(name, client, balance_checked=name in primed)
                 await asyncio.sleep(0.5)
             _cycle.update(current=None)
             await asyncio.sleep(CYCLE_GAP)
@@ -933,7 +951,7 @@ def make_handlers(get_clients, app=None, account_ids=None, account_names=None):
         items = {}
         for name in (account_names() if account_names is not None else get_clients()):
             rec = STATE.get(name) or {}
-            items[name] = {k: rec.get(k) for k in ("balance", "bets", "rw", "msg", "msg_ok", "msg_ts", "error", "ts")}
+            items[name] = {k: rec.get(k) for k in ("balance", "balance_ts", "bets", "rw", "msg", "msg_ok", "msg_ts", "error", "ts")}
         return web.json_response({"now": time.time(), "items": items,
                                   "cycle": {"current": _cycle["current"], "index": _cycle["index"],
                                             "total": _cycle["total"], "round": _cycle["round"]}})

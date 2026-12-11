@@ -2986,13 +2986,16 @@ def move_to_sorting(files, root):
         shutil.move(str(p), str(dst))
 
 
-async def connect_new_accounts(*, max_parallel=4):
+async def connect_new_accounts(*, max_parallel=4, on_attempt=None):
     new = load_accounts()
     sem = asyncio.Semaphore(max_parallel)
 
     async def one(a):
         async with sem:
-            return await connect_account(a)
+            connected = await connect_account(a)
+            if on_attempt is not None:
+                on_attempt(a.name, connected)
+            return connected
     ok = sum(1 for r in await asyncio.gather(*(one(a) for a in new)) if r)
     return len(new), ok
 

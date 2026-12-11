@@ -5,7 +5,7 @@ import {Button} from '@dashral/ui/components/button'
 import {Card} from '@dashral/ui/components/card'
 import {Input} from '@dashral/ui/components/input'
 import SortableTable from './tables'
-import {api,post,upload,useAction,useData,url} from './api'
+import {api,durationClock,num,post,upload,useAction,useData,url} from './api'
 import {Check,FormActions,Picker,Problem,TextArea,useConfirm} from './ui'
 import {PageHeader} from './page-header'
 
@@ -135,6 +135,8 @@ function DeployImport({reloadAccounts}) {
   const [parallel,setParallel]=useState('2')
   const [uploadErrors,setUploadErrors]=useState([])
   const [importRows,setImportRows]=useState([])
+  const [connectionProgress,setConnectionProgress]=useState(null)
+  const connectionRate=connectionProgress?60*connectionProgress.checked/Math.max(1,connectionProgress.elapsed):0
   const [resultJobId,setResultJobId]=useState(null)
   const [resultJob,setResultJob]=useState(null)
   const [links,setLinks]=useState('')
@@ -169,6 +171,7 @@ function DeployImport({reloadAccounts}) {
     return action.run(async()=>{
       setMessage('')
       setUploadErrors([])
+      setConnectionProgress(null)
       setResultJobId(null)
       setResultJob(null)
       setImportRows(files.map((file,id)=>({id,phone:file.name,session:'В очереди',password:'—'})))
@@ -209,12 +212,15 @@ function DeployImport({reloadAccounts}) {
             updateImportRow(id,{account:result.account,session:savedStatus})
           }
           if (result.connection_id) {
+            setConnectionProgress({running:true,total:result.added,checked:0,connected:0,elapsed:0})
             try {
               const path='/api/deploy/session/progress/'+url(result.connection_id)
               let connection=await api(path)
+              setConnectionProgress(connection)
               while (connection.running) {
                 await new Promise(resolve=>setTimeout(resolve,2000))
                 connection=await api(path)
+                setConnectionProgress(connection)
               }
               if (connection.error) throw new Error(connection.error)
               for (const item of imported.slice(firstImported)) {
@@ -222,6 +228,7 @@ function DeployImport({reloadAccounts}) {
                 updateImportRow(item.id,{session:'Загружена'})
               }
             } catch (error) {
+              setConnectionProgress(null)
               failures.push(`${file.name} — сессии сохранены. ${error.message}`)
             }
           }
@@ -289,6 +296,11 @@ function DeployImport({reloadAccounts}) {
         </div>
       </details>
       <Problem message={action.error}/>
+      {connectionProgress&&!connectionProgress.error&&<p role="timer" className="text-sm text-muted-foreground tabular-nums">
+        Проверено {connectionProgress.checked} из {connectionProgress.total} · онлайн {connectionProgress.connected} · Осталось {' '}
+        {connectionProgress.running?(connectionRate>0?durationClock(60*Math.max(0,connectionProgress.total-connectionProgress.checked)/connectionRate):'--:--:--'):'00:00:00'}
+        {' '}({num(connectionRate)} акк./мин)
+      </p>}
       {uploadErrors.map((error,index)=><Problem key={index} message={error}/>)}
       {message&&<p className="text-sm text-muted-foreground">{message}</p>}
       {importJob&&<p role="status" className="text-sm text-muted-foreground">

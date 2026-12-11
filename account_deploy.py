@@ -291,11 +291,13 @@ class AccountDeploy:
                     options = {"max_parallel": int(parallel)} if parallel is not None else {}
                     if request.query.get("background_connect") == "1" and is_builtin_admin(request):
                         token = secrets.token_urlsafe(24)
-                        connection = {"running": True}
+                        connection = {"running": True, "total": len(accounts), "checked": 0,
+                                      "connected": 0, "started": time.monotonic()}
                         if len(self.upload_connections) >= 16:
                             self.upload_connections.pop(next(iter(self.upload_connections)))
                         self.upload_connections[token] = connection
-                        self.upload_connection_task = asyncio.create_task(self.connect_upload(connection, options))
+                        self.upload_connection_task = asyncio.create_task(
+                            self.connect_upload(connection, set(accounts), options))
                         result.update(added=len(accounts), connection_id=token)
                     else:
                         result["added"], result["connected"] = await self.connect_new(**options)
@@ -303,9 +305,14 @@ class AccountDeploy:
             finally:
                 shutil.rmtree(temporary, ignore_errors=True)
 
-    async def connect_upload(self, connection, options):
+    async def connect_upload(self, connection, accounts, options):
+        def attempted(name, connected):
+            if name in accounts:
+                connection["checked"] += 1
+                connection["connected"] += int(connected)
+
         try:
-            _, connection["connected"] = await self.connect_new(**options)
+            await self.connect_new(on_attempt=attempted, **options)
         except Exception:
             connection["error"] = "Аккаунты сохранены, но проверка подключения прервалась."
         finally:
@@ -317,7 +324,10 @@ class AccountDeploy:
         connection = self.upload_connections.get(request.match_info["token"])
         if connection is None:
             return fail("Нет данных о подключении. Проверьте сохранённые аккаунты в «Профилях».", 404)
-        return web.json_response(connection, headers={"Cache-Control": "no-store"})
+        return web.json_response({
+            **{key: value for key, value in connection.items() if key != "started"},
+            "elapsed": time.monotonic() - connection["started"],
+        }, headers={"Cache-Control": "no-store"})
 
     def save_uploaded_session(self, source, filename, *, manual_security):
         name = Path(filename).stem
