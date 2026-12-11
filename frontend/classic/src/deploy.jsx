@@ -5,7 +5,7 @@ import {Button} from '@dashral/ui/components/button'
 import {Card} from '@dashral/ui/components/card'
 import {Input} from '@dashral/ui/components/input'
 import SortableTable from './tables'
-import {post,upload,useAction,useData} from './api'
+import {api,post,upload,useAction,useData,url} from './api'
 import {Check,FormActions,Picker,Problem,TextArea,useConfirm} from './ui'
 import {PageHeader} from './page-header'
 
@@ -186,25 +186,44 @@ function DeployImport({reloadAccounts}) {
         label:'Да',
         cancelLabel:'Нет',
       })
-      const uploadPath=zipAllowed?`/api/deploy/session?manual_security=1&parallel=${parallel}`:'/api/deploy/session'
+      const uploadPath=zipAllowed?`/api/deploy/session?manual_security=1&background_connect=1&parallel=${parallel}`:'/api/deploy/session'
       const imported=[]
       const failures=[]
       for (const [id,file] of files.entries()) {
         updateImportRow(id,{session:'Загружается'})
         try {
           const result=await upload(uploadPath,file)
+          const savedStatus=result.connection_id?'Сохранена, ждёт проверки':'Загружена'
+          const firstImported=imported.length
           if (result.items) {
             const archiveRows=result.items.map((item,index)=>{
               const rowId=`${id}:${index}`
               if (item.error) failures.push(`${file.name} / ${item.filename} — ${item.error}`)
               else imported.push({account:item.account,id:rowId})
               return {id:rowId,phone:item.filename,account:item.account,
-                session:item.error?'Ошибка':'Загружена',password:'—'}
+                session:item.error?'Ошибка':savedStatus,password:'—'}
             })
             setImportRows(rows=>rows.flatMap(row=>row.id===id?archiveRows:[row]))
           } else {
             imported.push({...result,id})
-            updateImportRow(id,{account:result.account,session:'Загружена'})
+            updateImportRow(id,{account:result.account,session:savedStatus})
+          }
+          if (result.connection_id) {
+            try {
+              const path='/api/deploy/session/progress/'+url(result.connection_id)
+              let connection=await api(path)
+              while (connection.running) {
+                await new Promise(resolve=>setTimeout(resolve,2000))
+                connection=await api(path)
+              }
+              if (connection.error) throw new Error(connection.error)
+              for (const item of imported.slice(firstImported)) {
+                item.connected=connection.connected
+                updateImportRow(item.id,{session:'Загружена'})
+              }
+            } catch (error) {
+              failures.push(`${file.name} — сессии сохранены. ${error.message}`)
+            }
           }
         } catch (error) {
           updateImportRow(id,{session:'Ошибка'})

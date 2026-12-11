@@ -1,3 +1,4 @@
+import asyncio
 import io
 import json
 import sqlite3
@@ -161,6 +162,28 @@ class DeployTests(unittest.IsolatedAsyncioTestCase):
         response, body = await self.upload('bad.session', b'not sqlite')
         self.assertEqual(response.status, 400)
         self.assertEqual(list((self.root / 'Session').iterdir()), [])
+
+    async def test_background_import_returns_saved_accounts_before_connection_finishes(self):
+        release = asyncio.Event()
+
+        async def connect(**options):
+            self.assertEqual(options, {'max_parallel': 2})
+            await release.wait()
+            return 1, 1
+
+        self.connect.side_effect = connect
+        response, body = await self.upload('sample.session', session_bytes(), params={
+            'background_connect': '1', 'parallel': '2'})
+        self.assertEqual(response.status, 200, body)
+        self.assertEqual(body['account'], 'sample')
+        self.assertTrue((self.root / 'Session/sample.session').is_file())
+        path = '/api/deploy/session/progress/' + body['connection_id']
+        progress = await self.http.get(path)
+        self.assertEqual(await progress.json(), {'running': True})
+        release.set()
+        await self.deploy.upload_connection_task
+        progress = await self.http.get(path)
+        self.assertEqual(await progress.json(), {'running': False, 'connected': 1})
 
     async def test_manual_security_for_plain_session_requires_builtin_admin(self):
         for identity, name in ((('admin', None), 'admin_import'), (('member', None), 'member_import')):

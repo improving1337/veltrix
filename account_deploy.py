@@ -77,6 +77,8 @@ class AccountDeploy:
         self.on_created = None
         self.pending = {}
         self.lock = asyncio.Lock()
+        self.upload_connections = {}
+        self.upload_connection_task = None
 
     async def request(self, operation):
         return await asyncio.wait_for(operation, 45)
@@ -100,6 +102,9 @@ class AccountDeploy:
                         pass
 
     async def shutdown(self):
+        if self.upload_connection_task and not self.upload_connection_task.done():
+            self.upload_connection_task.cancel()
+            await asyncio.gather(self.upload_connection_task, return_exceptions=True)
         for token in list(self.pending):
             try:
                 await self.discard(token)
@@ -223,6 +228,8 @@ class AccountDeploy:
 
     async def upload(self, request):
         async with self.lock:
+            if self.upload_connection_task and not self.upload_connection_task.done():
+                return fail("Предыдущий импорт ещё подключает аккаунты.", 409)
             reader = await request.multipart()
             part = await reader.next()
             if part is None or not part.filename:
@@ -275,18 +282,42 @@ class AccountDeploy:
                         accounts.append(name)
                         items.append({"filename": entry_name, "account": name})
 
-                added, connected = (0, 0)
-                if accounts:
-                    options = {"max_parallel": int(parallel)} if parallel is not None else {}
-                    added, connected = await self.connect_new(**options)
-                result = {"added": added, "connected": connected}
+                result = {"added": 0, "connected": 0}
                 if len(accounts) == 1:
                     result["account"] = accounts[0]
                 if zipped:
                     result["items"] = items
+                if accounts:
+                    options = {"max_parallel": int(parallel)} if parallel is not None else {}
+                    if request.query.get("background_connect") == "1" and is_builtin_admin(request):
+                        token = secrets.token_urlsafe(24)
+                        connection = {"running": True}
+                        if len(self.upload_connections) >= 16:
+                            self.upload_connections.pop(next(iter(self.upload_connections)))
+                        self.upload_connections[token] = connection
+                        self.upload_connection_task = asyncio.create_task(self.connect_upload(connection, options))
+                        result.update(added=len(accounts), connection_id=token)
+                    else:
+                        result["added"], result["connected"] = await self.connect_new(**options)
                 return web.json_response(result)
             finally:
                 shutil.rmtree(temporary, ignore_errors=True)
+
+    async def connect_upload(self, connection, options):
+        try:
+            _, connection["connected"] = await self.connect_new(**options)
+        except Exception:
+            connection["error"] = "Аккаунты сохранены, но проверка подключения прервалась."
+        finally:
+            connection["running"] = False
+
+    async def upload_progress(self, request):
+        if not is_builtin_admin(request):
+            return fail("Доступно только пользователю admin.", 403)
+        connection = self.upload_connections.get(request.match_info["token"])
+        if connection is None:
+            return fail("Нет данных о подключении. Проверьте сохранённые аккаунты в «Профилях».", 404)
+        return web.json_response(connection, headers={"Cache-Control": "no-store"})
 
     def save_uploaded_session(self, source, filename, *, manual_security):
         name = Path(filename).stem
@@ -319,3 +350,4 @@ class AccountDeploy:
         app.router.add_post("/api/deploy/verify", self.verify)
         app.router.add_post("/api/deploy/cancel", self.cancel)
         app.router.add_post("/api/deploy/session", self.upload)
+        app.router.add_get("/api/deploy/session/progress/{token}", self.upload_progress)
