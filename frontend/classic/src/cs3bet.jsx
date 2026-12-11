@@ -206,7 +206,7 @@ function Promo({users,balances,back}) {
   const busy=pending>0
   const eligible=maximumBalance===''?users:users.filter(user=>{
     const balance=balances?.[user.name]?.balance
-    return balance!=null&&Number.isFinite(Number(balance))&&Number(balance)<Number(maximumBalance)
+    return balance==null||!Number.isFinite(Number(balance))||Number(balance)<Number(maximumBalance)
   })
   const selected=all?eligible:eligible.filter(item=>item.name===account)
 
@@ -317,7 +317,7 @@ function Promo({users,balances,back}) {
         <Input label="Промокод" value={code} onChange={event=>setCode(event.target.value)} maxLength={64} required disabled={busy||action.busy}/>
         <Check checked={repeatSaved} onChange={setRepeatSaved} disabled={busy||action.busy}>Повторно отправлять код для аккаунтов из истории</Check>
         {balances&&<Input label="Баланс меньше" type="number" min={0} step="any" placeholder="Например, 2000"
-          description="Используется последний сохранённый баланс. Пустое поле оставляет все аккаунты."
+          description="Включаются аккаунты с балансом ниже порога и аккаунты без известного баланса. Пустое поле отключает фильтр."
           value={maximumBalance} onChange={event=>setMaximumBalance(event.target.value)} disabled={busy||action.busy}/>}
         <Picker label="Одновременных активаций" value={parallel} items={['1','2','3','4','5'].map(value=>[value,value])}
           disabled={action.busy} onValueChange={value=>{
