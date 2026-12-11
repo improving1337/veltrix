@@ -24,7 +24,7 @@ from datetime import datetime
 from pathlib import Path
 
 from aiohttp import web
-from telethon import events, functions, types, utils
+from telethon import TelegramClient, events, functions, types, utils
 from telethon.errors import (BotResponseTimeoutError, ChannelPrivateError, FloodWaitError,
                              FrozenMethodInvalidError, FrozenParticipantMissingError, RPCError,
                              UserNotParticipantError)
