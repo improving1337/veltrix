@@ -351,10 +351,15 @@ function BulkBets({users,selected,setSelected,back}) {
   const [tiered,setTiered]=useState(false)
   const [shorter,setShorter]=useState(false)
   const [targetBalance,setTargetBalance]=useState(1500000)
+  const [strictRange,setStrictRange]=useState(false)
+  const [minCoefficient,setMinCoefficient]=useState('27')
+  const [maxCoefficient,setMaxCoefficient]=useState('30')
+  const [parallel,setParallel]=useState('1')
   const [balanceOp,setBalanceOp]=useState('all')
   const [balanceValue,setBalanceValue]=useState('')
   const validBalance=balanceOp==='all'||(balanceValue!==''&&Number.isFinite(Number(balanceValue))&&Number(balanceValue)>=0)
   const single=format==='single'
+  const validRange=single||!strictRange||(Number(minCoefficient)>=1&&Number(maxCoefficient)<=30&&Number(minCoefficient)<=Number(maxCoefficient))
   const [plan,setPlan]=useState(null)
   const [quote,setQuote]=useState(null)
   const action=useAction()
@@ -412,6 +417,17 @@ function BulkBets({users,selected,setSelected,back}) {
           {!single&&<Input label="Максимум вариантов" type="number" min={2} max={256} value={limit} onChange={event=>{setLimit(event.target.value);setPlan(null)}}/>}
           <Input label="Целевой баланс аккаунта" type="number" min={1} value={targetBalance} onChange={event=>{setTargetBalance(event.target.value);setPlan(null)}}/>
         </div>
+        <Picker label="Одновременных ставок" value={parallel} items={['1','2','3','4','5'].map(value=>[value,value])}
+          onValueChange={setParallel} disabled={action.busy||job?.running}/>
+        {!single&&<div className="grid gap-3">
+          <Check checked={strictRange} onChange={value=>{setStrictRange(value);setPlan(null)}}>Строгий диапазон коэффициентов</Check>
+          {strictRange&&<div className="grid gap-3 sm:grid-cols-2">
+            <Input label="Коэффициент от" type="number" min={1} max={30} step="any" value={minCoefficient}
+              onChange={event=>{setMinCoefficient(event.target.value);setPlan(null)}}/>
+            <Input label="Коэффициент до" type="number" min={1} max={30} step="any" value={maxCoefficient}
+              onChange={event=>{setMaxCoefficient(event.target.value);setPlan(null)}}/>
+          </div>}
+        </div>}
         <div className="grid items-start gap-3 sm:grid-cols-2">
           <Picker label="Аккаунты по балансу" items={[[ 'all','Все доступные'],['>','Больше (>)'],['>=','Не меньше (≥)'],['<','Меньше (<)'],['<=','Не больше (≤)'],['=','Ровно (=)']]}
             value={balanceOp} disabled={action.busy} onValueChange={value=>{setBalanceOp(value);setPlan(null)}}/>
@@ -436,14 +452,15 @@ function BulkBets({users,selected,setSelected,back}) {
           <input type="checkbox" className="size-4 accent-primary" checked={!!picks[match.id]} onChange={event=>chooseMatch(match.id,event.target.checked)}/>
           <span className="flex-1">{match.team_a} — {match.team_b}</span><span className="text-muted-foreground">{num(match.odds_a)} / {num(match.odds_b)}</span>
         </label>)}</div>}
-        <div><Button disabled={action.busy||job?.running||!validMatches||!validBalance||!(Number(targetBalance)>0)||(!single&&(Number(limit)<2||Number(limit)>256))}
+        <div><Button disabled={action.busy||job?.running||!validMatches||!validBalance||!validRange||!(Number(targetBalance)>0)||(!single&&(Number(limit)<2||Number(limit)>256))}
           onClick={()=>request('plan',{match_ids:selectedMatches,max_variants:single?2:Number(limit),single,
             lengths:single?null:lengths,tiered,allow_shorter:!single&&shorter,target_balance:Number(targetBalance),
-            balance_filter:balanceOp==='all'?null:{op:balanceOp,value:balanceValue}})}><GitBranch/>Рассчитать распределение</Button></div>
+            balance_filter:balanceOp==='all'?null:{op:balanceOp,value:balanceValue},
+            coefficient_range:!single&&strictRange?{min:minCoefficient,max:maxCoefficient}:null})}><GitBranch/>Рассчитать распределение</Button></div>
       </div>
     </Card>
     {plan&&<Card title="Предпросмотр вариантов" description="Покрытие считается для выбранных бинарных исходов. Общий банк может уменьшиться."
-      action={<Button disabled={action.busy||job?.running} onClick={()=>request('start',{plan_id:plan.id})}><CircleDollarSign/>Подтвердить отправку</Button>}>
+      action={<Button disabled={action.busy||job?.running} onClick={()=>request('start',{plan_id:plan.id,parallel:Number(parallel)})}><CircleDollarSign/>Подтвердить отправку</Button>}>
       <p className="mb-3 text-lg font-semibold">
         Баланс лидера от {num(plan.worst_largest_balance)} до {num(plan.best_largest_balance)}
       </p>

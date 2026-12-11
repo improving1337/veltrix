@@ -790,19 +790,23 @@ def make_handlers(get_clients, app=None, account_ids=None, account_names=None):
                 quoted_odds_decimal[mid] = now
                 legs.append({"match_id": mid, "type_id": 1, "specifiers": {}, "outcome_external_id": side})
 
-            if combined > MAX_ODDS and state.get('allow_shorter'):
+            lower = Decimal(state.get('min_coefficient', '1'))
+            upper = Decimal(state.get('max_coefficient', str(MAX_ODDS)))
+            if combined > upper and state.get('allow_shorter'):
                 alternatives = (
                     (math.prod(quoted_odds_decimal[leg['match_id']] for leg in subset), subset)
                     for size in range(2, len(legs))
                     for subset in itertools.combinations(legs, size)
                 )
-                best = max(((coefficient, subset) for coefficient, subset in alternatives if coefficient <= MAX_ODDS),
+                best = max(((coefficient, subset) for coefficient, subset in alternatives if lower <= coefficient <= upper),
                            key=lambda candidate: (candidate[0],len(candidate[1])), default=None)
                 if best:
                     combined, selected = best
                     legs = list(selected)
             if combined > MAX_ODDS:
                 fail(f"Общий коэффициент {combined} превышает максимум 30")
+            if not lower <= combined <= upper:
+                fail(f"Текущий коэффициент ×{combined} вне диапазона ×{lower}–×{upper}. Ставка не отправлена.")
             state['selected_matches'] = [leg['match_id'] for leg in legs]
             await login(name, client)        # токен/связь с Telegram — до отправки, ставка ещё не ушла
             state["coefficient"] = str(combined)

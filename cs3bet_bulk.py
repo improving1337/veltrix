@@ -65,7 +65,7 @@ def stake_parts(balance, tiered):
 
 
 def build_plan(matches, accounts, max_variants=20, *, lengths=None, single=False,
-               tiered=False, allow_shorter=False, target_balance=1500000):
+               tiered=False, allow_shorter=False, target_balance=1500000, coefficient_range=None):
     modern = lengths is not None or single
     if any(type(value) is not bool for value in (single, tiered, allow_shorter)):
         raise ValueError('Некорректные параметры плана')
@@ -76,6 +76,14 @@ def build_plan(matches, accounts, max_variants=20, *, lengths=None, single=False
     if type(max_variants) is not int or not minimum <= max_variants <= maximum:
         raise ValueError(f'Число вариантов: целое от {minimum} до {maximum}')
     target_balance = amount(target_balance)
+    lower, upper = Decimal(1), MAX_ODDS
+    if coefficient_range is not None:
+        if single or not isinstance(coefficient_range, dict):
+            raise ValueError('Диапазон коэффициентов доступен для экспрессов')
+        lower = amount(coefficient_range.get('min'))
+        upper = amount(coefficient_range.get('max'))
+        if not 1 <= lower <= upper <= MAX_ODDS:
+            raise ValueError('Диапазон коэффициентов должен быть от ×1 до ×30')
     if target_balance <= 0:
         raise ValueError('Целевой баланс должен быть положительным')
     allowed = {1} if single else set(lengths if lengths is not None else range(2, 13))
@@ -136,7 +144,7 @@ def build_plan(matches, accounts, max_variants=20, *, lengths=None, single=False
         if len(legs) + n - index < min(allowed):
             return
         if index == n or len(legs) == max_length:
-            if len(legs) in allowed:
+            if len(legs) in allowed and coefficient >= lower:
                 candidates.append((coefficient, tuple(legs), coverage))
                 if len(candidates) > 100000:
                     raise ValueError('Более 100000 допустимых купонов: выберите меньше матчей')
@@ -144,13 +152,13 @@ def build_plan(matches, accounts, max_variants=20, *, lengths=None, single=False
         enumerate_coupons(index+1, coefficient, legs, coverage)
         for side in (0,1):
             value = coefficient * eligible[index]['odds'][side]
-            if value <= MAX_ODDS:
+            if value <= upper:
                 legs.append((index,side))
                 enumerate_coupons(index+1, value, legs, coverage & masks[index][side])
                 legs.pop()
     enumerate_coupons(0, Decimal(1), [], universe)
     if not candidates:
-        raise ValueError('Нет допустимых экспрессов при лимите ×30')
+        raise ValueError(f'Нет допустимых экспрессов в диапазоне ×{lower}–×{upper}')
     candidates.sort(key=lambda c:(c[0], c[2].bit_count()), reverse=True)
     capacity = min(len(pool), max_variants, len(candidates))
 
@@ -203,6 +211,8 @@ def build_plan(matches, accounts, max_variants=20, *, lengths=None, single=False
                 'winner_balance':str(account['balance']-account['stake']+win),'legs':legs}
         if modern:
             item.update(allow_shorter=allow_shorter and not single, tranches=[str(part) for part in account['parts']])
+        if coefficient_range is not None:
+            item.update(min_coefficient=str(lower), max_coefficient=str(upper))
         items.append(item)
     reserve = sum((amount(i['remaining']) for i in items), Decimal(0))
     largest_reserve = max(amount(i['remaining']) for i in items)
@@ -346,6 +356,8 @@ def error_message(exc):
 
 
 def requote_item(item, matches):
+    lower = amount(item.get('min_coefficient', 1))
+    upper = amount(item.get('max_coefficient', MAX_ODDS))
     current = {m['id']:m for m in matches}
     available = []
     for original in item['legs']:
@@ -362,7 +374,7 @@ def requote_item(item, matches):
         for subset in itertools.combinations(available,size):
             coef = Decimal(1)
             for leg in subset:coef *= amount(leg['odds'])
-            if coef <= MAX_ODDS and (best is None or coef > best[0]):best=(coef,list(subset))
+            if lower <= coef <= upper and (best is None or coef > best[0]):best=(coef,list(subset))
     if best is None:
         raise ValueError('Исходный купон недоступен при текущих коэффициентах и выбранной длине')
     coef,legs=best
@@ -475,7 +487,8 @@ class BulkGame:
             plan=await asyncio.to_thread(build_plan,matches,accounts,data.get('max_variants',20),
                                          lengths=data.get('lengths'),single=data.get('single',False),
                                          tiered=data.get('tiered',False),allow_shorter=data.get('allow_shorter',False),
-                                         target_balance=data.get('target_balance',1500000))
+                                         target_balance=data.get('target_balance',1500000),
+                                         coefficient_range=data.get('coefficient_range'))
         except (ValueError,RuntimeError) as exc:
             return web.json_response({'error':str(exc)},status=400)
         self.plans={k:p for k,p in self.plans.items() if time.time()<p['expires_at']}
@@ -490,10 +503,15 @@ class BulkGame:
             plan=self.plans.get(data.get('plan_id'))
             if not plan or plan['used'] or time.time()>=plan['expires_at']:
                 return web.json_response({'error':'План устарел или уже запускался'},status=409)
+            parallel = data.get('parallel')
+            if parallel is not None and (type(parallel) is not int or not 1 <= parallel <= 5):
+                return web.json_response({'error':'Выберите от 1 до 5 одновременных ставок'},status=400)
             plan['used']=True
             self.job={'id':plan['id'],'running':True,'stop_requested':False,'created_at':time.time(),
                       'coverage_matches':plan['coverage_matches'],'target_balance':plan['target_balance'],
                       'items':[{**i,'state':'queue','note':''} for i in plan['items']]}
+            if parallel is not None:
+                self.job['parallel'] = parallel
             self.save();self.task=asyncio.create_task(self.run())
         return web.json_response(self.job)
 
@@ -514,7 +532,7 @@ class BulkGame:
                 await self.run_item(item, client)
                 if item['state'] not in ('ok', 'partial') and not self.continue_on_error:
                     halt.set()
-        tasks=[asyncio.create_task(worker()) for _ in range(1 if express else self.parallelism)]
+        tasks=[asyncio.create_task(worker()) for _ in range(self.job.get('parallel', 1 if express else self.parallelism))]
         try:
             await asyncio.gather(*tasks)
         finally:
@@ -537,6 +555,9 @@ class BulkGame:
             item['state'] = 'checking'
             self.save()
             state, ticket = {'sent':False, 'allow_shorter':item.get('allow_shorter', False) and not accepted}, None
+            for key in ('min_coefficient', 'max_coefficient'):
+                if key in item:
+                    state[key] = item[key]
 
             def on_send():
                 nonlocal ticket
