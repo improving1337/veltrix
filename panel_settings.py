@@ -11,7 +11,7 @@ TABS = {'accounts', 'examples', 'upload', 'twofa', 'messages', 'orders', 'miniap
 DEFAULTS = {'hidden_tabs': [], 'view_spread': 10, 'reaction_spread': 20, 'search_workers': 5,
             'history_periods_days': [1, 7, 14], 'deploy_phone_prefix': '',
             'profile_group': 'https://t.me/minecraft_beseda764',
-            'autopilot_for_new_accounts': False, 'inbox_russian_only': False, 'cs3bet_enabled': True,
+            'autopilot_for_new_accounts': False, 'inbox_enabled': True, 'inbox_russian_only': False, 'cs3bet_enabled': True,
             'force_russian_sessions': True}
 
 
@@ -64,7 +64,7 @@ class PanelSettings:
             return web.json_response({'error': 'Число аккаунтов для поиска должно быть целым и не меньше 1'},
                                      status=400)
         values['search_workers'] = workers
-        for key in ('autopilot_for_new_accounts', 'inbox_russian_only', 'cs3bet_enabled', 'force_russian_sessions'):
+        for key in ('autopilot_for_new_accounts', 'inbox_enabled', 'inbox_russian_only', 'cs3bet_enabled', 'force_russian_sessions'):
             value = payload.get(key, values[key])
             if type(value) is not bool:
                 return web.json_response({'error': 'Некорректное значение переключателя'}, status=400)

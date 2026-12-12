@@ -1011,15 +1011,21 @@ def publish(ev):
             pass
 
 
+def inbox_enabled():
+    return PANEL_PREFERENCES is None or PANEL_PREFERENCES.values["inbox_enabled"]
+
+
 def register_handler(acc):
     @acc.client.on(events.NewMessage())
     async def on_message(event):
         try:
             m, chat_id = event.message, event.chat_id
             # во «Входящие» попадают только личные сообщения — группы и каналы игнорируем
-            if not event.is_private:
+            if not inbox_enabled() or not event.is_private:
                 return
             chat = await event.get_chat()
+            if not inbox_enabled():
+                return
             if chat_id != 777000 and getattr(chat, "bot", False):
                 # сообщения от ботов не попадают во «Входящие»: без карточки, счётчика, уведомления и звука.
                 # Событие шлём только для того, чтобы ответы бота появлялись в уже открытом чате (+ Написать)
@@ -1031,6 +1037,8 @@ def register_handler(acc):
             card = INBOX.get(key)
             if not m.out:
                 sender = await event.get_sender()
+                if not inbox_enabled():
+                    return
                 text, media = m.message or "", media_type(m)
                 stamp = datetime.now().astimezone().strftime("%H:%M:%S")
                 print(f'\n[{stamp}] На аккаунт {acc.label} пришло сообщение от [{event.sender_id or "?"}]: '
@@ -1049,7 +1057,7 @@ def register_handler(acc):
     @acc.client.on(events.MessageEdited())
     async def on_edit(event):
         try:
-            if event.is_private:
+            if inbox_enabled() and event.is_private:
                 message = event.message
                 payload = {"type": "edit", "account": acc.name, "chat_id": event.chat_id, "message": ser_message(message)}
                 card = INBOX.get(f"{acc.name}:{event.chat_id}")
@@ -1138,7 +1146,7 @@ async def api_me(request):
     return web.json_response({"username": request[panel_users.IDENTITY][0], "owner": user.owner,
                               "tabs": sorted(user.tabs), "permissions": sorted(user.permissions),
                               "all_channels": user.all_channels,
-                              "navigation": {key: settings[key] for key in ("hidden_tabs", "cs3bet_enabled", "inbox_russian_only",
+                              "navigation": {key: settings[key] for key in ("hidden_tabs", "cs3bet_enabled", "inbox_enabled", "inbox_russian_only",
                                               "deploy_phone_prefix", "autopilot_for_new_accounts") if key in settings}},
                              headers={"Cache-Control": "no-store"})
 
@@ -1182,6 +1190,17 @@ async def auth_mw(request, handler):
     if request.method != "GET" and request.headers.get("X-Panel") != "1":
         print(f"[AUTH] 403 {request.method} {request.path}: нет заголовка X-Panel: 1", flush=True)
         return web.Response(status=403, text="Forbidden")
+    return await handler(request)
+
+
+@web.middleware
+async def inbox_mw(request, handler):
+    path = request.path
+    if not inbox_enabled() and (
+        path == "/api/inbox" or path.startswith("/api/inbox/")
+        or re.match(r"^/api/accounts/[^/]+/(?:chats/|resolve$)", path)
+    ):
+        return web.json_response({"error": "Inbox отключён в настройках панели"}, status=403)
     return await handler(request)
 
 
@@ -1412,6 +1431,8 @@ async def api_chat_media(request):
 
     # Keep whole attachments on disk, including inline previews above the cache limit.
     async with MEDIA_DOWNLOADS:
+        if not inbox_enabled():
+            fail("Inbox отключён в настройках панели", web.HTTPForbidden)
         msg = await acc.client.get_messages(await resolve(acc, cid), ids=mid)
         meta = media_file_info(msg) if msg else None
         if not meta:
@@ -2623,8 +2644,12 @@ async def api_inbox_read_all(request):
         if not acc or not acc.me or not acc.client.is_connected():
             return False
         async with sem:
+            if not inbox_enabled():
+                return False
             try:
                 entity = await asyncio.wait_for(resolve(acc, card['chat_id']), 15)
+                if not inbox_enabled():
+                    return False
                 await asyncio.wait_for(acc.client.send_read_acknowledge(entity, max_id=card.get('message_id')), 15)
             except (RPCError, OSError, ValueError, asyncio.TimeoutError):
                 return False
@@ -2643,7 +2668,7 @@ async def load_recent_dialogs(acc, want, generation):
     """Берёт последние диалоги аккаунта (личные, не боты) и добавляет/обновляет их карточки во «Входящих»."""
     added = 0
     async for d in acc.client.iter_dialogs(limit=max(want * 3, want + 20)):
-        if added >= want or generation != INBOX_GENERATION:
+        if not inbox_enabled() or added >= want or generation != INBOX_GENERATION:
             break
         ent = d.entity
         if not isinstance(ent, types.User) or (ent.bot and ent.id != 777000) or ent.is_self or getattr(ent, "deleted", False):
@@ -2675,7 +2700,7 @@ async def api_inbox_load(request):
     total, errors = 0, []
     generation = INBOX_GENERATION
     for acc in accs:
-        if generation != INBOX_GENERATION:
+        if not inbox_enabled() or generation != INBOX_GENERATION:
             break
         try:
             total += await load_recent_dialogs(acc, count, generation)
@@ -3374,7 +3399,7 @@ async def main():
     PASSWORD_FILE.chmod(0o600)
     tunnel_token = env_value("CLOUDFLARED_TOKEN", BASE_DIR)
     tunnel_only = bool(tunnel_token) and env_value("CLOUDFLARED_LOCAL_ONLY", BASE_DIR) != "0"
-    app = web.Application(middlewares=[cloudflare_tunnel.origin_scheme, auth_mw, error_mw],
+    app = web.Application(middlewares=[cloudflare_tunnel.origin_scheme, auth_mw, error_mw, inbox_mw],
                           client_max_size=15 * 1024 * 1024)
     app[cloudflare_tunnel.TRUST_LOCAL_PROXY] = bool(tunnel_token)
     updater = panel_update.PanelUpdate(BASE_DIR, stop)

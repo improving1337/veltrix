@@ -86,7 +86,8 @@ function PanelSettings({data,reload,editable}) {
           <Input key={key} label={label} type={min==null?'text':'number'} min={min} max={max} value={form[key]} onChange={event=>set(key,event.target.value)} required={min!=null}/>)}
         <Input label="Периоды статистики в днях" description="Через точку с запятой. Например, 0,5; 1; 7; 30." value={form.periods} onChange={event=>set('periods',event.target.value)} required/>
       </div>
-      <Check checked={form.inbox_russian_only} onChange={value=>set('inbox_russian_only',value)}>Показывать диалоги с русскими словами в последнем сообщении и сообщения Telegram (777000)</Check>
+      <Check checked={form.inbox_enabled!==false} onChange={value=>set('inbox_enabled',value)}>Включить Inbox</Check>
+      <Check disabled={form.inbox_enabled===false} checked={form.inbox_russian_only} onChange={value=>set('inbox_russian_only',value)}>Показывать диалоги с русскими словами в последнем сообщении и сообщения Telegram (777000)</Check>
       <Check checked={form.autopilot_for_new_accounts} onChange={value=>set('autopilot_for_new_accounts',value)}>Назначать «Автопилот» новым аккаунтам</Check>
       <Check checked={form.force_russian_sessions} onChange={value=>set('force_russian_sessions',value)}>Запускать все сессии Telegram с русским языком</Check>
       <p className="text-sm text-muted-foreground">Для уже загруженных аккаунтов настройка применяется после перезапуска панели.</p>

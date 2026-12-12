@@ -52,10 +52,11 @@ function App() {
     can(right)&&(/^(cs3bet|messages|scenarios)\./.test(right)||['vpn.miniapp','vpn.transfer'].includes(right))))
   const preferences=useData((can('settings.view')||can('settings.edit'))?'/api/panel-settings':null,15000)
   const accounts=useData(needsAccounts?'/api/accounts':null,30000)
-  const inbox=useData(can('messages.view')?'/api/inbox':null,45000)
+  const settings=preferences.data||who?.navigation
+  const inboxEnabled=settings?.inbox_enabled!==false
+  const inbox=useData(inboxEnabled&&can('messages.view')?'/api/inbox':null,45000)
   const reloadInbox=inbox.reload
   const reloadPreferences=preferences.reload
-  const settings=preferences.data||who?.navigation
   const hasStream=can('messages.view')
   useEffect(()=>{
     const listener=()=>setRoute(route())
@@ -87,7 +88,7 @@ function App() {
     window.scrollTo({top:0,behavior:'instant'})
   }
   const available=Object.keys(labels).filter(id=>hasTab(id)&&
-    !(id==='users'&&!who?.owner)&&!(id==='cs3bet'&&settings?.cs3bet_enabled!==true)&&
+    !(id==='messages'&&!inboxEnabled)&&!(id==='users'&&!who?.owner)&&!(id==='cs3bet'&&settings?.cs3bet_enabled!==true)&&
     (['users','settings','overview','cs3bet'].includes(id)||!settings?.hidden_tabs?.includes(id)))
   const current=available.includes(page)?page:available[0]
   useEffect(()=>{document.title=current?labels[current]+' — Veltrix':'Veltrix'},[current])
@@ -115,7 +116,7 @@ function App() {
   }
   if(!who)return viewer.error?<Problem message={viewer.error}/>:<Loading/>
   return <AccessContext.Provider value={who}>
-    <Shell page={current} navigate={navigate} unread={inbox.data?.unread||0} available={available} username={who.username}>
+    <Shell page={current} navigate={navigate} unread={inboxEnabled?inbox.data?.unread||0:0} available={available} username={who.username}>
       <Suspense fallback={<Loading/>}>{current&&readable[current]?screens[current]:<Empty>В этом разделе нет доступных действий.</Empty>}</Suspense>
       {can('accounts.edit')&&<AccountNotices query={accounts}/>}
     </Shell>
