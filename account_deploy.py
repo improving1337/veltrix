@@ -1,5 +1,6 @@
 """Phone/code/password login and individual .session imports for the panel."""
 import asyncio
+import json
 import os
 import re
 import secrets
@@ -22,6 +23,32 @@ MAX_ARCHIVE_SESSION_BYTES = 100 * 1024 * 1024
 SESSION_FILENAME = re.compile(r"[A-Za-z0-9_+\-]{1,100}\.session")
 
 
+MAX_DEVICE_JSON_BYTES = 16 * 1024
+DEVICE_FIELDS = {"device_model": ("device_model", "device"),
+                 "system_version": ("system_version", "sdk"),
+                 "app_version": ("app_version",)}
+
+
+def device_options(config):
+    if not isinstance(config, dict):
+        return {}
+    options = {}
+    for key, aliases in DEVICE_FIELDS.items():
+        for alias in aliases:
+            value = config.get(alias)
+            if isinstance(value, str) and value.strip() and len(value) <= 128:
+                options[key] = value.strip()
+                break
+    return options
+
+
+def parse_device_json(content):
+    try:
+        return device_options(json.loads(content.decode("utf-8-sig")))
+    except (ValueError, RecursionError):
+        return {}
+
+
 def extract_session_archive(path, directory):
     with zipfile.ZipFile(path) as archive:
         sessions = [entry for entry in archive.infolist()
@@ -31,6 +58,9 @@ def extract_session_archive(path, directory):
         if sum(entry.file_size for entry in sessions if entry.file_size <= MAX_SESSION_BYTES) > MAX_ARCHIVE_SESSION_BYTES:
             raise OverflowError()
 
+        companions = {entry.filename.replace("\\", "/"): entry for entry in archive.infolist()
+                      if not entry.is_dir() and entry.filename.endswith(".json")
+                      and entry.file_size <= MAX_DEVICE_JSON_BYTES}
         extracted = []
         for index, entry in enumerate(sessions):
             filename = entry.filename.replace("\\", "/").rsplit("/", 1)[-1]
@@ -46,7 +76,15 @@ def extract_session_archive(path, directory):
                         shutil.copyfileobj(stream, destination)
                 except (zipfile.BadZipFile, RuntimeError, EOFError, zlib.error, NotImplementedError):
                     problem = ("Не удалось прочитать файл .session внутри ZIP.", 400)
-            extracted.append((filename, source, problem))
+            device = {}
+            companion = companions.get(entry.filename.replace("\\", "/").removesuffix(".session") + ".json")
+            if problem is None and companion:
+                try:
+                    with archive.open(companion) as stream:
+                        device = parse_device_json(stream.read(MAX_DEVICE_JSON_BYTES))
+                except (zipfile.BadZipFile, RuntimeError, EOFError, zlib.error, NotImplementedError):
+                    pass
+            extracted.append((filename, source, problem, device))
         return extracted
 
 
@@ -134,7 +172,8 @@ class AccountDeploy:
                 shutil.rmtree(temporary, ignore_errors=True)
                 return self.error(exc)
             self.pending[token] = {"client": client, "directory": temporary, "phone": phone,
-                                   "expires": self.clock() + 600, "stage": "code"}
+                                   "expires": self.clock() + 600, "stage": "code",
+                                   "import_source": str(data.get("source") or "").strip()[:160]}
             try:
                 await self.request(client.connect())
                 sent = await self.request(client.send_code_request(phone))
@@ -207,7 +246,8 @@ class AccountDeploy:
         item["me"] = me
         await self.request(client.disconnect())
         client.session.close()
-        private_json(config, {"app_id": 2040, "app_hash": "b18441a1ff607e10a989891a5462e627", "phone": item["phone"]}, exclusive=True)
+        private_json(config, {"app_id": 2040, "app_hash": "b18441a1ff607e10a989891a5462e627", "phone": item["phone"],
+                              "import_source": item["import_source"], "added_at": time.time()}, exclusive=True)
         try:
             publish_session(item["directory"] / "account.session", session)
         except Exception:
@@ -264,14 +304,26 @@ class AccountDeploy:
                     except (zipfile.BadZipFile, RuntimeError, OSError, EOFError, zlib.error):
                         return fail("Не удалось прочитать ZIP. Проверьте формат и отсутствие пароля.")
                 else:
-                    entries = [(filename, source, None)]
+                    device = {}
+                    companion = await reader.next()
+                    if companion is not None and companion.name == "device":
+                        if companion.filename != Path(filename).with_suffix(".json").name:
+                            return fail("Имя JSON должно совпадать с именем файла .session.")
+                        content = bytearray()
+                        while chunk := await companion.read_chunk():
+                            content.extend(chunk)
+                            if len(content) > MAX_DEVICE_JSON_BYTES:
+                                return fail("Файл JSON больше 16 КБ.", 413)
+                        device = parse_device_json(content)
+                    entries = [(filename, source, None, device)]
 
                 items = []
                 accounts = []
-                for entry_name, entry_source, problem in entries:
+                for entry_name, entry_source, problem, device in entries:
                     if problem is None:
                         problem = self.save_uploaded_session(
-                            entry_source, entry_name, manual_security=zipped or manual_security)
+                            entry_source, entry_name, manual_security=zipped or manual_security,
+                            import_source=request.query.get("source", "").strip()[:160], device=device)
                     if problem:
                         message, status = problem
                         if len(entries) == 1:
@@ -329,7 +381,7 @@ class AccountDeploy:
             "elapsed": time.monotonic() - connection["started"],
         }, headers={"Cache-Control": "no-store"})
 
-    def save_uploaded_session(self, source, filename, *, manual_security):
+    def save_uploaded_session(self, source, filename, *, manual_security, import_source="", device=None):
         name = Path(filename).stem
         session = self.directory / "Session" / filename
         config = self.directory / "Account" / (name + ".json")
@@ -345,6 +397,7 @@ class AccountDeploy:
         except (sqlite3.Error, ValueError):
             return "Это не авторизованный файл сессии Telethon (SQLite).", 400
         settings = {"app_id": 2040, "app_hash": "b18441a1ff607e10a989891a5462e627"}
+        settings.update(import_source=import_source, added_at=time.time(), **(device or {}))
         if manual_security:
             settings["automatic_security"] = False
         private_json(config, settings, exclusive=True)

@@ -110,7 +110,7 @@ def allowed(request, user):
         return read and user.account_list()
     if path == "/api/account-notices/ack":
         return user.can("accounts.edit")
-    if path == "/api/accounts/delete-unauthorized":
+    if path in ("/api/accounts/delete-unauthorized", "/api/accounts/delete-frozen"):
         return user.can("accounts.delete")
     if path.startswith("/api/transfer/"):
         return user.can("vpn.transfer")

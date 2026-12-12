@@ -13,6 +13,7 @@ export function Deploy({settings,reloadSettings,reloadAccounts}) {
   const can=useCan()
   const phoneAllowed=can('upload.phone')
   const [phone,setPhone]=useState('')
+  const [source,setSource]=useState('')
   const [step,setStep]=useState('phone')
   const [token,setToken]=useState('')
   const [code,setCode]=useState('')
@@ -26,7 +27,7 @@ export function Deploy({settings,reloadSettings,reloadAccounts}) {
     action.run(async()=>{
       setMessage('')
       if(step==='phone'){
-        const response=await post('/api/deploy/phone',{phone:pasted??phone})
+        const response=await post('/api/deploy/phone',{phone:pasted??phone,source})
         setToken(response.token);setStep('code');setMessage('Код запрошен. Проверьте Telegram или SMS.')
         return
       }
@@ -70,6 +71,7 @@ export function Deploy({settings,reloadSettings,reloadAccounts}) {
       {phoneAllowed&&      <Card title={<span className="flex items-center gap-2"><Phone className="size-4"/>Вход по номеру</span>} description="Вставьте номер или пятизначный код через Ctrl+V, чтобы сразу отправить его.">
         <form className="grid gap-4" onSubmit={event=>{event.preventDefault();submitLogin()}}>
           <Input label="Телефон" type="tel" name="phone" autoComplete="tel" placeholder="+79991234567" value={phone} onChange={event=>setPhone(event.target.value.replace(/[\s()]/g,''))} required disabled={step!=='phone'}/>
+          {step==='phone'&&<Input label="Источник (необязательно)" value={source} maxLength={160} onChange={event=>setSource(event.target.value)}/>}
           {step==='code'&&<Input label="Код из Telegram" name="code" value={code} onChange={event=>setCode(event.target.value)} autoComplete="one-time-code" inputMode="numeric" required autoFocus/>}
           {step==='password'&&<Input label="Пароль 2FA" value={password} onChange={event=>setPassword(event.target.value)} type="password" autoComplete="current-password" required autoFocus/>}
           <FormActions>
@@ -132,6 +134,8 @@ function DeployImport({reloadAccounts}) {
   const confirm=useConfirm()
   const zipAllowed=viewer?.owner&&viewer?.username==='admin'
   const [files,setFiles]=useState([])
+  const [device,setDevice]=useState(null)
+  const [source,setSource]=useState('')
   const [parallel,setParallel]=useState('2')
   const [uploadErrors,setUploadErrors]=useState([])
   const [importRows,setImportRows]=useState([])
@@ -189,13 +193,19 @@ function DeployImport({reloadAccounts}) {
         label:'Да',
         cancelLabel:'Нет',
       })
-      const uploadPath=zipAllowed?`/api/deploy/session?manual_security=1&background_connect=1&parallel=${parallel}`:'/api/deploy/session'
+      const params=new URLSearchParams({source:source.trim()})
+      if(zipAllowed){
+        params.set('manual_security','1')
+        params.set('background_connect','1')
+        params.set('parallel',parallel)
+      }
+      const uploadPath='/api/deploy/session?'+params
       const imported=[]
       const failures=[]
       for (const [id,file] of files.entries()) {
         updateImportRow(id,{session:'Загружается'})
         try {
-          const result=await upload(uploadPath,file)
+          const result=await upload(uploadPath,file,{device})
           const savedStatus=result.connection_id?'Сохранена, ждёт проверки':'Загружена'
           const firstImported=imported.length
           if (result.items) {
@@ -239,6 +249,7 @@ function DeployImport({reloadAccounts}) {
       }
       setUploadErrors(failures)
       setFiles([])
+      setDevice(null)
       if (!imported.length) return
       const first=imported[0]
       setMessage(batch?`Загружено аккаунтов: ${imported.length}.`:
@@ -265,9 +276,10 @@ function DeployImport({reloadAccounts}) {
   }
   return <Card title="Дополнительные способы импорта">
     <div className="grid gap-3">
+      <Input label="Источник (необязательно)" value={source} maxLength={160} disabled={action.busy||running} onChange={event=>setSource(event.target.value)}/>
       <details className="rounded-lg border border-divider p-3">
         <summary className="cursor-pointer text-sm font-medium">{zipAllowed?'Файл Telethon .session или ZIP':'Файл Telethon .session'}</summary>
-        {zipAllowed&&<p className="mt-2 text-sm text-muted-foreground">Можно выбрать один или несколько ZIP. Панель импортирует все файлы .session в архивах и пропустит остальные файлы.</p>}
+        {zipAllowed&&<p className="mt-2 text-sm text-muted-foreground">Можно выбрать один или несколько ZIP. Панель импортирует файлы .session и прочитает сведения об устройстве из одноимённых JSON в тех же папках.</p>}
         <div className="mt-3 flex flex-wrap items-end gap-3">
           {zipAllowed&&<Picker label="Подключений одновременно в одном ZIP" value={parallel}
             items={['2','3','4','5'].map(value=>[value,value])} disabled={action.busy} onValueChange={setParallel}/>}
@@ -279,7 +291,16 @@ function DeployImport({reloadAccounts}) {
               (zipAllowed&&selected.every(file=>/\.zip$/i.test(file.name)))
             action.setError(allowed?'':'Выберите один файл .session или только ZIP-архивы.')
             setFiles(allowed?selected:[])
+            setDevice(null)
           }}/>
+          {files.length===1&&files[0].name.endsWith('.session')&&
+            <Input key={files[0].name} label="Парный JSON (необязательно)" type="file" accept=".json" disabled={action.busy} onChange={event=>{
+              const file=event.currentTarget.files[0]
+              const allowed=!file||file.name===files[0].name.replace(/\.session$/,'.json')
+              if(!allowed) event.currentTarget.value=''
+              action.setError(allowed?'':'Имя JSON должно совпадать с именем файла .session.')
+              setDevice(allowed?file:null)
+            }}/>}
           <Button disabled={!files.length||action.busy} onClick={importFiles}><FileUp/>Импортировать</Button>
         </div>
         {files.length>0&&<p className="mt-2 break-all text-sm text-muted-foreground">{files.map(file=>file.name).join(', ')}</p>}
@@ -289,7 +310,7 @@ function DeployImport({reloadAccounts}) {
         <div className="mt-3 grid gap-3">
           <TextArea label="Ссылки, по одной на строку" rows={4} value={links} onChange={event=>setLinks(event.target.value)} placeholder="https://drive.google.com/file/d/.../view"/>
           <FormActions>
-            <Button disabled={!links.trim()||running||action.busy} onClick={()=>action.run(async()=>{await post('/api/upload/start',{links});await job.reload()})}>Скачать и добавить</Button>
+            <Button disabled={!links.trim()||running||action.busy} onClick={()=>action.run(async()=>{await post('/api/upload/start',{links,source});await job.reload()})}>Скачать и добавить</Button>
             {running&&<Button variant="outline" color="destructive" disabled={action.busy} onClick={()=>action.run(async()=>{await post('/api/upload/stop');await job.reload()})}>Остановить</Button>}
           </FormActions>
           {state?.items?.length>0&&<SortableTable columns={columns} data={state.items} getRowId={row=>row.url}/>}

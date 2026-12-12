@@ -158,7 +158,8 @@ class SessionAdmin:
         if automatic_2fa is not None:
             item['automatic_2fa'] = automatic_2fa
         try:
-            client = self.factory(str(directory/'new'), 2040, 'b18441a1ff607e10a989891a5462e627', flood_sleep_threshold=0)
+            client = self.factory(str(directory/'new'), 2040, 'b18441a1ff607e10a989891a5462e627', flood_sleep_threshold=0,
+                                  **getattr(source, 'device_options', {}))
             item['client'] = client
             me = await self.call(source.client.get_me())
             if not me or me.id != source.me.id or not me.phone:
@@ -230,6 +231,8 @@ class SessionAdmin:
         name = 'own_'+str(me.id)+'_'+uuid.uuid4().hex[:8]
         config = self.root/'Account'/(name+'.json')
         settings = {'app_id': 2040, 'app_hash': 'b18441a1ff607e10a989891a5462e627'}
+        settings.update(getattr(source, 'import_metadata', {}))
+        settings.update(getattr(source, 'device_options', {}))
         if 'automatic_2fa' in item:
             settings['automatic_2fa'] = item['automatic_2fa']
         if language := session_language(source):

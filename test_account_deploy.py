@@ -144,9 +144,11 @@ class DeployTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status, 200)
         self.assertFalse(self.deploy.pending)
 
-    async def upload(self, filename, content, *, params=None):
+    async def upload(self, filename, content, *, params=None, device=None):
         form = FormData()
         form.add_field('file', content, filename=filename, content_type='application/octet-stream')
+        if device is not None:
+            form.add_field('device', json.dumps(device), filename=Path(filename).with_suffix('.json').name)
         response = await self.http.post('/api/deploy/session', data=form, params=params)
         return response, await response.json()
 
@@ -157,6 +159,21 @@ class DeployTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(config['app_id'], 2040)
         response, body = await self.upload('sample.session', session_bytes())
         self.assertEqual(response.status, 409)
+
+    async def test_plain_session_imports_companion_device_and_source(self):
+        response, body = await self.upload('mobile.session', session_bytes(),
+                                           params={'source': ' Мой архив '},
+                                           device={'device': 'Pixel 8', 'sdk': 'Android 14',
+                                                   'app_version': '10.0', 'app_id': 123, 'twoFA': 'ignored'})
+        self.assertEqual(response.status, 200, body)
+        config = json.loads((self.root / 'Account/mobile.json').read_text())
+        self.assertEqual(config['device_model'], 'Pixel 8')
+        self.assertEqual(config['system_version'], 'Android 14')
+        self.assertEqual(config['app_version'], '10.0')
+        self.assertEqual(config['import_source'], 'Мой архив')
+        self.assertGreater(config['added_at'], 0)
+        self.assertEqual(config['app_id'], 2040)
+        self.assertNotIn('twoFA', config)
 
     async def test_invalid_session_not_imported(self):
         response, body = await self.upload('bad.session', b'not sqlite')
@@ -200,11 +217,13 @@ class DeployTests(unittest.IsolatedAsyncioTestCase):
             config = json.loads((self.root / 'Account' / (name + '.json')).read_text())
             self.assertIs(config.get('automatic_security', True), name == 'member_import')
 
-    async def test_zip_imports_only_the_session_and_disables_automatic_security(self):
+    async def test_zip_imports_matching_device_and_disables_automatic_security(self):
         content = session_bytes()
         archive = io.BytesIO()
         with zipfile.ZipFile(archive, 'w', compression=zipfile.ZIP_DEFLATED) as zipped:
             zipped.writestr('folder/sample.session', content)
+            zipped.writestr('folder/sample.json', '{"device":"PC 64bit","sdk":"Windows 10"}')
+            zipped.writestr('other/sample.json', '{"device":"Wrong match"}')
             zipped.writestr('../ignored.json', '{"automatic_security": true}')
 
         response, body = await self.upload('backup.zip', archive.getvalue())
@@ -212,6 +231,8 @@ class DeployTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((self.root / 'Session/sample.session').read_bytes(), content)
         config = json.loads((self.root / 'Account/sample.json').read_text())
         self.assertIs(config['automatic_security'], False)
+        self.assertEqual(config['device_model'], 'PC 64bit')
+        self.assertEqual(config['system_version'], 'Windows 10')
         self.assertFalse((self.root / 'temp/ignored.json').exists())
 
     async def test_zip_requires_at_least_one_session(self):

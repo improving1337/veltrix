@@ -1,5 +1,7 @@
 import asyncio
+import json
 import unittest
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from telethon import functions, types
@@ -55,3 +57,17 @@ class FreezeDetectionTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(main.is_frozen(acc))
         self.assertEqual(acc.error_kind, "frozen")
         self.assertIsNone(acc.next_retry_at)
+
+    async def test_bulk_delete_only_removes_confirmed_frozen_accounts(self):
+        frozen = SimpleNamespace(freeze={"frozen": True})
+        active = SimpleNamespace(freeze={"frozen": False})
+        request = SimpleNamespace(json=AsyncMock(return_value={
+            "confirmed": True, "names": ["frozen", "active", "missing", "frozen"]
+        }))
+        with patch.multiple(main, ACCOUNTS={"frozen": frozen, "active": active},
+                            SECURITY=SimpleNamespace(lock=asyncio.Lock()),
+                            delete_account=AsyncMock()):
+            response = await main.api_delete_frozen_accounts(request)
+            main.delete_account.assert_awaited_once_with("frozen")
+        self.assertEqual(json.loads(response.text),
+                         {"removed": ["frozen"], "skipped": ["active", "missing"], "errors": []})

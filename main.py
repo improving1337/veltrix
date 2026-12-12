@@ -94,6 +94,8 @@ class Account:
         self.last_error = ""
         self.next_retry_at = None
         self.freeze = None
+        self.import_metadata = {}
+        self.device_options = {}
 
     @property
     def label(self):
@@ -345,7 +347,11 @@ def ser_account(a):
             "last_error": a.last_error,
             "next_retry_at": a.next_retry_at,
             "security": SECURITY.info(a.name),
-            "session_owned": SESSION_ADMIN.owned(a) if SESSION_ADMIN else False}
+            "session_owned": SESSION_ADMIN.owned(a) if SESSION_ADMIN else False,
+            "import_source": getattr(a, "import_metadata", {}).get("import_source"),
+            "added_at": getattr(a, "import_metadata", {}).get("added_at"),
+            "device": (getattr(a, "device_options", {}).get("device_model")
+                       or getattr(getattr(a.client, "_init_request", None), "device_model", None))}
 
 
 def _cached_profile_meta(acc):
@@ -667,13 +673,13 @@ def process_archive(path, stats, depth=0, *, allow_zip=True):
                 shutil.rmtree(tmp.parent, ignore_errors=True)
 
 
-def sort_incoming(*, allow_zip=True):
+def sort_incoming(*, allow_zip=True, import_source=None):
     """Разбирает папку Sorting. Возвращает статистику. Безопасно вызывать из потока."""
     with SORT_LOCK:
-        return _sort_incoming(allow_zip=allow_zip)
+        return _sort_incoming(allow_zip=allow_zip, import_source=import_source)
 
 
-def _sort_incoming(*, allow_zip=True):
+def _sort_incoming(*, allow_zip=True, import_source=None):
     for d in (SORTING_DIR, ACCOUNT_DIR, SESSION_DIR, TEMP_DIR):
         d.mkdir(exist_ok=True)
     st = new_stats()
@@ -699,6 +705,15 @@ def _sort_incoming(*, allow_zip=True):
             shutil.rmtree(sub, ignore_errors=True)
     st["no_session"] = sorted(n for n in st["json_names"] if not (SESSION_DIR / f"{n}.session").is_file())
     st["no_json"] = sorted(n for n in st["session_names"] if not (ACCOUNT_DIR / f"{n}.json").is_file())
+    if import_source is not None:
+        for name in st["session_names"] | (st["json_names"] - set(st["no_session"])):
+            config = ACCOUNT_DIR / f"{name}.json"
+            if config.exists():
+                settings = json.loads(config.read_text(encoding="utf-8-sig"))
+            else:
+                settings = {"app_id": 2040, "app_hash": "b18441a1ff607e10a989891a5462e627"}
+            settings.update(import_source=import_source, added_at=time.time())
+            account_security.private_json(config, settings)
     print(f"[SORT] json: {st['json']}, session: {st['session']}, архивов: {st['archives']}, "
           f"уже подключены: {st['dup']}, не аккаунт-json: {st['bad']}, удалено лишнего: {st['junk']}, "
           f"без пары: {len(st['no_session']) + len(st['no_json'])}", flush=True)
@@ -733,12 +748,8 @@ def load_accounts():
             ACCOUNT_LOAD_ERRORS[name] = "отсутствует файл Session/" + name + ".session"
             print(f"[LOAD] {name}: {ACCOUNT_LOAD_ERRORS[name]}", flush=True)
             continue
-        extra = {}
-        for jk, tk in (("device", "device_model"), ("device_model", "device_model"), ("sdk", "system_version"),
-                       ("system_version", "system_version"), ("app_version", "app_version"),
-                       ("lang_code", "lang_code"), ("system_lang_code", "system_lang_code")):
-            if cfg.get(jk):
-                extra[tk] = str(cfg[jk])
+        device = account_deploy.device_options(cfg)
+        extra = {**device, **{key: str(cfg[key]) for key in ("lang_code", "system_lang_code") if cfg.get(key)}}
         if PANEL_PREFERENCES is not None:
             extra.update(PANEL_PREFERENCES.telegram_language_options())
         try:
@@ -748,6 +759,8 @@ def load_accounts():
             client.account_name = name
             client.issue_handler = record_runtime_account_issue
             acc = Account(name, client, automatic_security=cfg.get("automatic_security") is not False)
+            acc.device_options = device
+            acc.import_metadata = {key: cfg[key] for key in ("import_source", "added_at") if key in cfg}
             acc.automatic_2fa = cfg.get("automatic_2fa") is not False
         except Exception as exc:
             ACCOUNT_LOAD_ERRORS[name] = f"ошибка открытия сессии [{type(exc).__name__}]: {exc}"[:240]
@@ -1299,6 +1312,14 @@ def unauthorized_session(acc):
 
 
 async def api_delete_unauthorized_accounts(request):
+    return await delete_matching_accounts(request, unauthorized_session)
+
+
+async def api_delete_frozen_accounts(request):
+    return await delete_matching_accounts(request, is_frozen)
+
+
+async def delete_matching_accounts(request, matches):
     payload = await request.json()
     names = payload.get("names") if isinstance(payload, dict) and payload.get("confirmed") is True else None
     if not isinstance(names, list) or not names or any(not isinstance(name, str) for name in names):
@@ -1307,7 +1328,7 @@ async def api_delete_unauthorized_accounts(request):
     async with SECURITY.lock:
         for name in dict.fromkeys(names):
             acc = ACCOUNTS.get(name)
-            if acc is None or not unauthorized_session(acc):
+            if acc is None or not matches(acc):
                 skipped.append(name)
                 continue
             try:
@@ -3000,7 +3021,7 @@ async def connect_new_accounts(*, max_parallel=4, on_attempt=None):
     return len(new), ok
 
 
-async def run_upload_job(job, *, allow_zip):
+async def run_upload_job(job, *, allow_zip, import_source=""):
     try:
         for it in job["items"]:
             if it["state"] != "queue":
@@ -3014,7 +3035,7 @@ async def run_upload_job(job, *, allow_zip):
                 files = await asyncio.to_thread(download_one, it["url"], tmp)
                 it["note"] = "разбираю архив…"
                 move_to_sorting(files, tmp)
-                st = await asyncio.to_thread(sort_incoming, allow_zip=allow_zip)
+                st = await asyncio.to_thread(sort_incoming, allow_zip=allow_zip, import_source=import_source)
                 job["totals"]["json"] += st["json"]
                 job["totals"]["session"] += st["session"]
                 if st["errors"]:
@@ -3078,7 +3099,8 @@ async def api_upload_start(request):
     UPLOAD_JOB.clear()
     UPLOAD_JOB.update(status="running", stop=False, error="", items=items,
                       totals={"json": 0, "session": 0, "new": 0, "online": 0})
-    UPLOAD_TASK = asyncio.create_task(run_upload_job(UPLOAD_JOB, allow_zip=panel_users.is_builtin_admin(request)))
+    UPLOAD_TASK = asyncio.create_task(run_upload_job(UPLOAD_JOB, allow_zip=panel_users.is_builtin_admin(request),
+                                                     import_source=str(data.get("source") or "").strip()[:160]))
     return web.json_response({"job": upload_job_view()})
 
 
@@ -3455,6 +3477,7 @@ async def main():
         web.delete("/api/accounts/{acc}", api_delete_account),
         web.post("/api/transfer/{acc}/detach", api_transfer_detach),
         web.post("/api/accounts/delete-unauthorized", api_delete_unauthorized_accounts),
+        web.post("/api/accounts/delete-frozen", api_delete_frozen_accounts),
         web.post("/api/accounts/{acc}/flag", api_account_flag),
         web.get("/api/accounts/{acc}/avatar", api_my_avatar),
         web.get("/api/accounts/{acc}/profile-photos", api_account_photos),

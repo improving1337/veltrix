@@ -144,12 +144,11 @@ export function Profiles({parameters,navigate,settings,query}) {
   const confirm=useConfirm()
   const [cleanupResult,setCleanupResult]=useState('')
   const unauthorized=query.data?.unauthorized||[]
-  function removeUnauthorized(){
+  const frozenNames=rows.filter(a=>a.frozen).map(a=>a.name)
+  function removeAccounts(kind,names,title,text){
     cleanup.run(async()=>{
-      if(!await confirm({title:`Удалить неавторизованные сессии (${unauthorized.length})?`,
-        text:'Будут удалены локальные файлы аккаунтов со статусом «сессия не авторизована — требуется повторный вход».',
-        danger:true,label:'Удалить'}))return
-      const result=await post('/api/accounts/delete-unauthorized',{confirmed:true,names:unauthorized})
+      if(!await confirm({title,text,danger:true,label:'Удалить'}))return
+      const result=await post('/api/accounts/delete-'+kind,{confirmed:true,names})
       setCleanupResult(`Удалено ${result.removed.length} · пропущено ${result.skipped.length}`)
       if(result.errors.length)cleanup.setError(result.errors.map(item=>item.name+' · '+item.message).join(' · '))
       await query.reload()
@@ -208,10 +207,17 @@ export function Profiles({parameters,navigate,settings,query}) {
     <Problem message={query.error||cleanup.error||spamCheck.error}/>
     {cleanupResult&&<p className="text-sm" role="status">{cleanupResult}</p>}
     {(query.data?.load_errors||[]).map(item=><Problem key={item.name} message={item.name+' · '+item.error}/>)}
-    <Card title="Список аккаунтов" action={can('accounts.delete')&&unauthorized.length>0&&
-      <Button variant="outline" color="destructive" disabled={cleanup.busy} onClick={removeUnauthorized}>
-        <Trash2/>Удалить неавторизованные ({unauthorized.length})
-      </Button>}>
+    <Card title="Список аккаунтов" action={can('accounts.delete')&&(unauthorized.length>0||frozenNames.length>0)&&
+      <div className="flex flex-wrap gap-2">
+        {unauthorized.length>0&&<Button variant="outline" color="destructive" disabled={cleanup.busy} onClick={()=>removeAccounts(
+          'unauthorized',unauthorized,`Удалить неавторизованные сессии (${unauthorized.length})?`,
+          'Будут удалены локальные файлы аккаунтов, которым требуется повторный вход.'
+        )}><Trash2/>Удалить неавторизованные ({unauthorized.length})</Button>}
+        {frozenNames.length>0&&<Button variant="outline" color="destructive" disabled={cleanup.busy} onClick={()=>removeAccounts(
+          'frozen',frozenNames,`Удалить замороженные аккаунты (${frozenNames.length})?`,
+          'Замороженные аккаунты и их локальные файлы сессий будут удалены из панели.'
+        )}><Trash2/>Удалить замороженные ({frozenNames.length})</Button>}
+      </div>}>
       <div className="mb-3 flex flex-wrap items-center gap-2">
         <div className="min-w-32 flex-1 sm:w-40 sm:flex-none"><Picker size="sm" items={statuses} value={status} onValueChange={setStatus} aria-label="Статус"/></div>
         <div className="min-w-32 flex-1 sm:w-40 sm:flex-none"><Picker size="sm" items={[[ 'all','Все метки'],...accountFlags]} value={tag} onValueChange={setTag} aria-label="Метка"/></div>
@@ -261,6 +267,10 @@ function Profile({account,settings,reload,back,deleted}) {
         <AccountState account={account}/>
         <Picker disabled={!editProfile} items={accountFlags} label="Метка" value={account.flag||'general'} onValueChange={flag=>apply(base+'/flag',{flag},'Метка сохранена')}/>
       </div>
+      <dl className="mt-4 grid gap-2 text-sm sm:grid-cols-3">
+        {[['Источник',account.import_source],['Дата добавления (МСК)',moscow(account.added_at)],['Устройство',account.device]].map(([label,value])=>
+          <div key={label} className="min-w-0"><dt className="text-muted-foreground">{label}</dt><dd className="break-words">{value||'—'}</dd></div>)}
+      </dl>
     </Card>
     <FormActions>{tabs.map(([id,label])=><Button key={id} size="sm" variant={view===id?'solid':'outline'} onClick={()=>setView(id)} disabled={!account.connected&&!['profile','activity','actions'].includes(id)}>{label}</Button>)}</FormActions>
     <Problem message={action.error||(view==='profile'&&details.error)}/>
