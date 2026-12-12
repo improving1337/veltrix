@@ -106,6 +106,8 @@ def allowed(request, user):
         return user.can("upload.phone" if path.rsplit("/", 1)[-1] in {"phone", "verify", "cancel"} else "upload.import")
     if path == "/api/security":
         return user.can("upload.settings")
+    if path == "/api/freeze-report":
+        return read and user.can("accounts.view")
     if path == "/api/accounts":
         return read and user.account_list()
     if path == "/api/account-notices/ack":

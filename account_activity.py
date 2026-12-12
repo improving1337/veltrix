@@ -1,6 +1,7 @@
 """Local per-session Telegram RPC counters and acknowledged account changes."""
 import sqlite3
-from collections import Counter
+import time
+from collections import Counter, defaultdict, deque
 from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -33,6 +34,12 @@ class AccountActivity:
                 account TEXT, day TEXT, metric TEXT, count INTEGER,
                 PRIMARY KEY (account, day, metric)
             );
+            CREATE TABLE IF NOT EXISTS freeze_accounts (
+                identity TEXT PRIMARY KEY, source TEXT, added REAL, detected REAL, since REAL
+            );
+            CREATE TABLE IF NOT EXISTS recent_actions (
+                identity TEXT, stamp REAL, label TEXT, PRIMARY KEY(identity, stamp)
+            );
             CREATE TABLE IF NOT EXISTS issues (
                 id INTEGER PRIMARY KEY AUTOINCREMENT, account TEXT, kind TEXT,
                 active INTEGER DEFAULT 1, acknowledged INTEGER DEFAULT 0
@@ -40,6 +47,76 @@ class AccountActivity:
             CREATE UNIQUE INDEX IF NOT EXISTS current_issue ON issues(account, kind) WHERE active = 1;
         """)
         self.pending = Counter()
+        self.actions = defaultdict(lambda: deque(maxlen=20))
+
+    def observe(self, acc):
+        uid = getattr(acc.me, "id", None)
+        metadata = acc.import_metadata
+        identity = f"id:{uid}" if uid else f"session:{acc.name}:{metadata.get('added_at')}"
+        acc.client.activity_identity = identity
+        source = str(metadata.get("import_source") or "").strip() or "None"
+        added = metadata.get("added_at")
+        freeze = acc.freeze or {}
+        with self.db:
+            self.db.execute("""
+                INSERT OR IGNORE INTO freeze_accounts(identity, source, added) VALUES (?, ?, ?)
+            """, (identity, source, added if isinstance(added, (int, float)) else None))
+            if freeze.get("frozen"):
+                self._save_actions(identity)
+                self.db.execute("""
+                    UPDATE freeze_accounts SET detected = coalesce(detected, ?),
+                        since = coalesce(since, ?) WHERE identity = ?
+                """, (time.time(), freeze.get("since"), identity))
+
+    def remember(self, identity, request):
+        if not identity:
+            return
+        kind = type(request).__name__.removesuffix("Request")
+        label = {
+            "JoinChannel": "Подписка на канал", "LeaveChannel": "Выход из канала",
+            "ImportChatInvite": "Вступление по приглашению", "SendMessage": "Отправка сообщения",
+            "SendReaction": "Реакция", "GetMessagesViews": "Просмотр публикации",
+            "ReadHistory": "Прочтение сообщений", "UpdateStatus": "Обновление статуса",
+            "UpdateProfile": "Изменение профиля", "StartBot": "Запуск бота",
+            "GetBotCallbackAnswer": "Нажатие кнопки бота",
+        }.get(kind, kind)
+        peer = getattr(request, "channel", None) or getattr(request, "peer", None)
+        channel_id = getattr(peer, "channel_id", None)
+        if channel_id:
+            label += f" · канал {channel_id}"
+        self.actions[identity].append((time.time(), label, identity))
+
+    def _save_actions(self, identity):
+        if identity not in self.actions:
+            return
+        self.db.executemany("""
+            INSERT OR IGNORE INTO recent_actions
+            SELECT identity, ?, ? FROM freeze_accounts WHERE identity = ? AND detected IS NULL
+        """, self.actions[identity])
+        self.db.execute("""
+            DELETE FROM recent_actions WHERE identity = ? AND stamp < (
+                SELECT stamp FROM recent_actions WHERE identity = ? ORDER BY stamp DESC LIMIT 1 OFFSET 19
+            )
+        """, (identity, identity))
+        del self.actions[identity]
+
+    def freeze_report(self):
+        sources = []
+        for source, total, frozen in self.db.execute("""
+            SELECT source, count(*), count(detected) FROM freeze_accounts
+            GROUP BY source ORDER BY count(detected) DESC, source
+        """):
+            sources.append(dict(source=source, total=total, frozen=frozen))
+        actions = Counter()
+        for label, in self.db.execute("""
+            SELECT (SELECT label FROM recent_actions a WHERE a.identity = f.identity
+                    AND a.stamp < coalesce(f.since, f.detected) ORDER BY stamp DESC LIMIT 1)
+            FROM freeze_accounts f WHERE detected IS NOT NULL
+        """):
+            actions[label or "Нет данных"] += 1
+        return {"sources": sources, "actions": [
+            {"label": label, "count": count} for label, count in actions.most_common()
+        ]}
 
     def count(self, name, **counts):
         day = datetime.now(MOSCOW).date().isoformat()
@@ -49,6 +126,8 @@ class AccountActivity:
 
     def flush(self):
         with self.db:
+            for identity in list(self.actions):
+                self._save_actions(identity)
             self.db.executemany("""
                 INSERT INTO activity VALUES (?, ?, ?, ?)
                 ON CONFLICT(account, day, metric) DO UPDATE SET count = count + excluded.count
@@ -93,6 +172,7 @@ class AccountActivity:
 class TrackedTelegramClient(TelegramClient):
     activity = None
     account_name = None
+    activity_identity = None
     issue_handler = None
 
     async def _call(self, sender, request, ordered=False, flood_sleep_threshold=None):
@@ -105,17 +185,21 @@ class TrackedTelegramClient(TelegramClient):
         try:
             result = await super()._call(sender, request, ordered, flood_sleep_threshold)
         except MultiError as exc:
-            for error, action in zip(exc.exceptions, actions):
+            for error, action, item in zip(exc.exceptions, actions, batch):
                 if error:
                     self.record_error(activity, error)
                 elif action:
                     activity.count(self.account_name, actions=1)
+                    activity.remember(self.activity_identity, item)
             raise
         except (RPCError, OSError, TimeoutError) as exc:
             self.record_error(activity, exc)
             raise
         else:
             activity.count(self.account_name, actions=sum(actions))
+            for item, action in zip(batch, actions):
+                if action:
+                    activity.remember(self.activity_identity, item)
             return result
         finally:
             activity.count(self.account_name, requests=len(batch))

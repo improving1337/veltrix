@@ -844,6 +844,7 @@ def record_runtime_account_issue(name, error):
     if error in account_activity.FREEZE_ERRORS:
         acc.freeze = {"frozen": True}
         acc.status = "Заморожен"
+        ACCOUNT_ACTIVITY.observe(acc)
         ACCOUNT_ACTIVITY.issue(name, "frozen")
     else:
         _failed_connect(acc, DEAD_REASONS.get(error, "Требуется повторный вход"), "session")
@@ -907,13 +908,14 @@ async def connect_account(acc):
             return False
         if ACCOUNT_FLAGS:
             ACCOUNT_FLAGS.bind(acc.name, me.id)
+        acc.me = me
         if ACCOUNT_ACTIVITY:
+            ACCOUNT_ACTIVITY.observe(acc)
             ACCOUNT_ACTIVITY.resolve(acc.name, ["session"])
             if is_frozen(acc):
                 ACCOUNT_ACTIVITY.issue(acc.name, "frozen")
             elif acc.freeze is not None:
                 ACCOUNT_ACTIVITY.resolve(acc.name, ["frozen"])
-        acc.me = me
         acc.status = "Заморожен" if is_frozen(acc) else "онлайн"
         acc.error_kind = None
         acc.last_error = ""
@@ -930,6 +932,8 @@ async def connect_account(acc):
         raise
     except FROZEN_ERRORS:
         acc.freeze = {'frozen': True}
+        if ACCOUNT_ACTIVITY:
+            ACCOUNT_ACTIVITY.observe(acc)
         _failed_connect(acc, "Заморожен", "frozen")
         return False
     except Exception as exc:
@@ -1276,6 +1280,10 @@ async def index(request):
     if not page.is_file():
         return web.Response(status=500, text=f"Не найден файл: {page}\nПоложи index.html именно сюда.")
     return web.FileResponse(page, headers={"Cache-Control": "no-store"})
+
+
+async def api_freeze_report(request):
+    return web.json_response(ACCOUNT_ACTIVITY.freeze_report())
 
 
 async def api_accounts(request):
@@ -3493,6 +3501,7 @@ async def main():
         web.post("/api/accounts/{acc}/apply-template", api_apply_template),
         web.get("/", index),
         web.get("/api/accounts", api_accounts),
+        web.get("/api/freeze-report", api_freeze_report),
         web.post("/api/account-notices/ack", api_ack_account_notices),
         web.get("/api/accounts/{acc}/activity", api_account_activity),
         web.post("/api/accounts/{acc}/language", api_account_language),

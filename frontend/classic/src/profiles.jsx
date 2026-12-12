@@ -128,6 +128,41 @@ function Bulk({table,reload,actionsHost}) {
   </>
 }
 
+function FreezeReport({back}) {
+  const report=useData('/api/freeze-report',30000)
+  const [byAction,setByAction]=useState(false)
+  const sources=report.data?.sources||[]
+  const actions=report.data?.actions||[]
+  const total=actions.reduce((sum,row)=>sum+row.count,0)
+  const percent=(count,base)=>base?(count/base).toLocaleString('ru-RU',{style:'percent',maximumFractionDigits:2}):'—'
+  const columns=byAction?[
+    {accessorKey:'label',header:'Действие'},
+    {accessorKey:'count',header:'Аккаунтов'},
+    {id:'share',header:'Доля заморозок',accessorFn:row=>row.count/total,cell:({row})=>percent(row.original.count,total)},
+  ]:[
+    {accessorKey:'source',header:'Источник'},
+    {accessorKey:'total',header:'Учтено'},
+    {accessorKey:'frozen',header:'Заморожено'},
+    {id:'rate',header:'Доля у источника',accessorFn:row=>row.frozen/row.total,cell:({row})=>percent(row.original.frozen,row.original.total)},
+  ]
+  return <>
+    <PageHeader title="Статистика заморозок">
+      <Button variant="outline" onClick={back}><ArrowLeft/>Профили</Button>
+    </PageHeader>
+    <FormActions>
+      <Button variant={byAction?'outline':'solid'} onClick={()=>setByAction(false)}>По источникам</Button>
+      <Button variant={byAction?'solid':'outline'} onClick={()=>setByAction(true)}>Последнее действие перед заморозкой</Button>
+    </FormActions>
+    <Problem message={report.error}/>
+    <Card title={byAction?`Заморожено аккаунтов · ${total}`:'Источники'} description={byAction?
+      'Последнее успешное действие Telethon до начала заморозки или её обнаружения, если время начала неизвестно. Совпадение по времени не устанавливает причину.':
+      'Учитывается первая обнаруженная заморозка каждого аккаунта с начала наблюдения, включая удалённые из панели аккаунты. None означает неизвестный источник.'}>
+      {report.data?<SortableTable key={String(byAction)} columns={columns} data={byAction?actions:sources}
+        getRowId={row=>row.label??row.source}/>:!report.error&&<Loading/>}
+    </Card>
+  </>
+}
+
 export function Profiles({parameters,navigate,settings,query}) {
   const can=useCan()
   const viewProfiles=can('accounts.view')
@@ -154,6 +189,7 @@ export function Profiles({parameters,navigate,settings,query}) {
       await query.reload()
     })
   }
+  const [showFreezes,setShowFreezes]=useState(false)
   const [inventory,setInventory]=useState(false)
   const [mobile,setMobile]=useState(()=>localStorage.getItem('veltrix-accounts-column')||'username')
   const wide=useWide()
@@ -193,9 +229,11 @@ export function Profiles({parameters,navigate,settings,query}) {
     }))]
   },[wide,mobile,canCheckSpam,spamPending,spamResults,query.reload])
   if(inventory||!viewProfiles)return <SessionsInventory close={viewProfiles?()=>setInventory(false):null}/>
+  if(showFreezes)return <FreezeReport back={()=>setShowFreezes(false)}/>
   if(account)return <Profile account={account} settings={settings} reload={query.reload} back={()=>setSelected('')} deleted={()=>{setSelected('');query.reload()}}/>
   return <>
     <PageHeader title="Профили" description="Аккаунты Telegram, метки и настройки профилей.">
+      <Button variant="outline" onClick={()=>setShowFreezes(true)}>Заморозки</Button>
       {(can('accounts.sessions')||can('accounts.security'))&&<Button variant="outline" onClick={()=>setInventory(true)}><Shield/>Безопасность и 2FA</Button>}
       {(can('upload.phone')||can('upload.import'))&&<Button onClick={()=>navigate('upload')}><Plus/>Добавить</Button>}
     </PageHeader>
@@ -268,7 +306,7 @@ function Profile({account,settings,reload,back,deleted}) {
         <Picker disabled={!editProfile} items={accountFlags} label="Метка" value={account.flag||'general'} onValueChange={flag=>apply(base+'/flag',{flag},'Метка сохранена')}/>
       </div>
       <dl className="mt-4 grid gap-2 text-sm sm:grid-cols-3">
-        {[['Источник',account.import_source],['Дата добавления (МСК)',moscow(account.added_at)],['Устройство',account.device]].map(([label,value])=>
+        {[['Источник',account.import_source||'None'],['Дата добавления (МСК)',moscow(account.added_at)],['Устройство',account.device]].map(([label,value])=>
           <div key={label} className="min-w-0"><dt className="text-muted-foreground">{label}</dt><dd className="break-words">{value||'—'}</dd></div>)}
       </dl>
     </Card>
