@@ -825,6 +825,23 @@ class AutopilotTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(stored['subscriber_roster']['identities'], ['name:2'])
         self.assertEqual(stored['baseline_post_id'], 17)
 
+    async def test_channel_repost_limit_and_prompt_sections(self):
+        monitor = self.monitor
+        config = {'hours': automatic.DEFAULT_HOURS, 'max_views': 90, 'max_reactions': 10,
+                  'max_reposts': 2, 'repost_prompt': 'Оценка публикации', 'poll_prompt': 'Анализ опроса'}
+        await monitor.configure(_JsonRequest(config))
+        restored = automatic.Monitor(monitor.storage, lambda: self.clients)
+        settings = restored.capture_settings()
+        self.assertEqual(settings['max_reposts'], 2)
+        self.assertEqual(automatic.post_repost_target({'repost_pct': 5}, 90, settings['max_reposts']), 2)
+        self.assertEqual(automatic.post_repost_target({'repost_pct': None}, 90, 0), 0)
+        self.assertEqual(automatic.post_repost_target({'repost_pct': 5}, 90, None), 4)
+        for poll in (True, False):
+            preview = await restored.preview_reaction_prompt(_JsonRequest({'poll': poll}))
+            prompt = json.loads(preview.text)['prompt']
+            self.assertIn(config['repost_prompt'], prompt)
+            self.assertEqual(config['poll_prompt'] in prompt, poll)
+
     async def test_subscriber_limit_clamps_and_prompt_keeps_full_guidance(self):
         mon = self.monitor
         mon.state['channel'] = 'https://t.me/example'

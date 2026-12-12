@@ -131,7 +131,7 @@ class Hub:
             item = mon.snapshot()
             item['id'] = ident
             if not user.can("automatic.settings"):
-                for field in ('reaction_prompt', 'allowed_reactions', 'hours', 'view_activity', 'view_day2_pct',
+                for field in ('prompt_defaults', 'system_prompt', 'repost_prompt', 'emoji_prompt', 'poll_prompt', 'reaction_prompt', 'allowed_reactions', 'hours', 'view_activity', 'view_day2_pct',
                               'morning_peak', 'opening_views_pct', 'next_hours_pct', 'giveaway_limit'):
                     item.pop(field, None)
             items.append(item)
@@ -226,6 +226,8 @@ class Hub:
             'next_hours_pct': payload.get('next_hours_pct', mon.state['next_hours_pct']),
             'view_mode': payload.get('view_mode', mon.state['view_mode']),
             'max_views': payload.get('max_views', mon.state['max_views']),
+            **{key: payload[key] for key in ('max_reposts', 'system_prompt', 'repost_prompt', 'emoji_prompt', 'poll_prompt')
+               if key in payload},
             'max_reactions': payload.get('max_reactions', mon.state['max_reactions']),
             'execute_plan': payload.get('execute_plan', mon.state['execute_plan']),
             'giveaway_entries': payload.get('giveaway_entries', mon.state['giveaway_entries']),

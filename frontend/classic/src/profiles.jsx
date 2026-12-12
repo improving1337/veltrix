@@ -1,7 +1,7 @@
 import {useCan} from './access'
 import {useEffect,useMemo,useState} from 'react'
 import {createPortal} from 'react-dom'
-import {ArrowLeft, Camera, Plus, RefreshCw, Shield, Trash2, UserRoundCheck, Users} from 'lucide-react'
+import {ArrowLeft, Camera, Plus, RefreshCw, Shield, Trash2, Users} from 'lucide-react'
 import {Badge} from '@dashral/ui/components/badge'
 import {Button} from '@dashral/ui/components/button'
 import {Card} from '@dashral/ui/components/card'
@@ -11,7 +11,7 @@ import {Dialog} from '@dashral/ui/components/dialog'
 import {Input} from '@dashral/ui/components/input'
 import {MetricCard} from '@dashral/ui/components/metric-card'
 import {accountPath,api,del,flags,fullName,moscow,num,post,reissueAccountSession,timestamp,upload,useAction,useData,url} from './api'
-import {AccountAvatar,AccountState,Check,DownloadButton,Empty,FormActions,Loading,Picker,Problem,useConfirm} from './ui'
+import {RefreshAccounts,AccountAvatar,AccountState,Check,DownloadButton,Empty,FormActions,Loading,Picker,Problem,useConfirm} from './ui'
 import {PageHeader} from './page-header'
 
 const columns = [
@@ -239,7 +239,7 @@ export function Profiles({parameters,navigate,settings,query}) {
     </PageHeader>
     <div className="grid gap-4 sm:grid-cols-3">
       <MetricCard label="Аккаунты" value={query.data?rows.length:null} icon={<Users/>}/>
-      <MetricCard label="Активные" value={query.data?active.size:null} icon={<UserRoundCheck/>}/>
+      <MetricCard label="Активные" value={query.data?active.size:null} icon={<RefreshAccounts reload={query.reload}/>}/>
       <MetricCard label="Замороженные" value={query.data?frozen.size:null} icon={<Shield/>}/>
     </div>
     <Problem message={query.error||cleanup.error||spamCheck.error}/>

@@ -12,7 +12,7 @@ import {Input} from '@dashral/ui/components/input'
 import {MetricCard} from '@dashral/ui/components/metric-card'
 import {Progress} from '@dashral/ui/components/progress'
 import {del,moscow,num,post,useAction,useData,url} from './api'
-import {Check,Empty,FormActions,Loading,Picker,Problem,TextArea,useConfirm} from './ui'
+import {RefreshAccounts,Check,Empty,FormActions,Loading,Picker,Problem,TextArea,useConfirm} from './ui'
 import {PageHeader} from './page-header'
 import CommentAgents from './comment-agents'
 
@@ -96,7 +96,7 @@ export function Autopilot() {
         <MetricCard label={channel?'Мониторинг':'Активные каналы'} value={channel?Number(channel.active):monitor.data?.active_channels??null}
           formatValue={channel?()=>channel.active?'Работает':'Остановлен':undefined} icon={<Bot/>}/>
         <MetricCard label="Активные посты" value={(channel||monitor.data)?.active_posts_count??null} icon={<Activity/>}/>
-        <MetricCard label="Доступные аккаунты" value={(channel||monitor.data)?.connected_accounts??null} icon={<Users/>}/>
+        <MetricCard label="Доступные аккаунты" value={(channel||monitor.data)?.connected_accounts??null} icon={<RefreshAccounts reload={monitor.reload}/>}/>
         <MetricCard label={channel?'Последние просмотры':'Каналы'} value={channel?channel.views??null:monitor.data?.channel_count??null} icon={<Activity/>}/>
       </div>
       {channel&&<Card title={name(channel.channel)} description={`Режим «${viewModeLabel(channel.view_mode)}»`} action={activeBadge(channel.active)}>
@@ -277,6 +277,8 @@ function ChannelSchedule({channel,path,refresh}) {
 
 function ChannelSettings({channel,path,close,refresh,remove}) {
   const [form,setForm]=useState({
+    max_reposts:channel.max_reposts??'',
+    ...Object.fromEntries(Object.keys(channel.prompt_defaults||{}).map(key=>[key,channel[key]])),
     max_views:channel.max_views||0,max_reactions:channel.max_reactions||0,
     giveaway_entries:!!channel.giveaway_entries,execute_plan:!!channel.execute_plan,views_enabled:!!channel.views_enabled,subscribers_only:!!channel.subscribers_only,
     allowed_reactions:channel.allowed_reactions||['❤️'],reaction_prompt:channel.reaction_prompt||'',
@@ -297,6 +299,7 @@ function ChannelSettings({channel,path,close,refresh,remove}) {
   }
   const action=useAction()
   const payload=()=>({...form,max_views:Number(clampViews(form.max_views)),max_reactions:Number(form.max_reactions),
+    max_reposts:form.max_reposts===''?null:Number(form.max_reposts),
     giveaway_limit:Number(form.giveaway_limit)})
   function refreshSubscribers(){
     action.run(async()=>{
@@ -319,6 +322,9 @@ function ChannelSettings({channel,path,close,refresh,remove}) {
           max={key==='max_views'?undefined:channel.connected_accounts}
           description={key==='max_views'&&viewLimit!=null?'Максимум: '+viewLimit:undefined}
           value={form[key]} onChange={event=>update(key,key==='max_views'?clampViews(event.target.value):event.target.value)} required/>)}
+        <Input label="Максимум репостов на пост" type="number" min={0} step={1} placeholder="Автоматически"
+          value={form.max_reposts} onChange={event=>update('max_reposts',event.target.value)}
+          description="Для новых постов. 0 отключает репосты. Пустое поле оставляет расчёт по плану."/>
       </div>
       <div className="flex flex-wrap gap-x-4">
         {[['views_enabled','Добавлять просмотры'],['execute_plan','Выполнять план'],['subscribers_only','Только подписчики'],['giveaway_entries','Участвовать в розыгрышах']].map(([key,label])=><Check key={key} checked={form[key]} disabled={action.busy} onChange={value=>{
@@ -341,9 +347,26 @@ function ChannelSettings({channel,path,close,refresh,remove}) {
             onClick={()=>update('allowed_reactions',form.allowed_reactions.includes(emoji)?form.allowed_reactions.filter(item=>item!==emoji):[...form.allowed_reactions,emoji])}>{emoji}</Button>)}
         </div>
       </div>
-      <TextArea label="Промпт реакций · инструкция канала" rows={6} maxLength={6000} value={form.reaction_prompt} onChange={event=>update('reaction_prompt',event.target.value)}/>
       <div className="grid gap-2">
-        <p className="text-sm text-muted-foreground">Инструкция канала добавляется к системному промпту DeepSeek.</p>
+        <h3 className="text-sm font-semibold">Промпты DeepSeek</h3>
+        <p className="text-sm text-muted-foreground">Изменения применятся к новым постам. Лимит и список разрешённых реакций подставляются автоматически.</p>
+        {[
+          ['reaction_prompt','Инструкция канала','Тематика канала и предпочтения аудитории'],
+          ['emoji_prompt','Реакции','Правила выбора и распределения эмодзи'],
+          ['repost_prompt','Репосты и реклама','Оценка важности публикации и типа поста'],
+          ['poll_prompt','Опросы','Дополнительная инструкция для встроенных опросов'],
+          ['system_prompt','Роль и формат ответа','Сохраните имена полей JSON для обработки ответа'],
+        ].map(([key,label,hint])=><details key={key} className="rounded-lg border border-divider p-3">
+          <summary className="cursor-pointer text-sm font-medium">{label}{form[key]!==channel[key]?' · изменено':''}</summary>
+          <div className="mt-3 grid gap-2">
+            <TextArea label={hint} rows={9} maxLength={6000} value={form[key]??''} onChange={event=>update(key,event.target.value)}/>
+            <FormActions>
+              <span className="text-xs text-muted-foreground">{form[key]?.length||0} / 6000</span>
+              <Button type="button" size="sm" variant="ghost" disabled={form[key]===channel[key]} onClick={()=>update(key,channel[key])}>Отменить правки</Button>
+              <Button type="button" size="sm" variant="outline" onClick={()=>update(key,channel.prompt_defaults[key])}>По умолчанию</Button>
+            </FormActions>
+          </div>
+        </details>)}
         <Check checked={pollPrompt} onChange={value=>{setPollPrompt(value);setFullPrompt('')}}>Промпт для поста с опросом</Check>
         <div><Button type="button" variant="outline" size="sm" disabled={action.busy} onClick={()=>action.run(async()=>{
           if(fullPrompt){setFullPrompt('');return}

@@ -1,5 +1,5 @@
 import {createContext, useContext, useEffect, useRef, useState} from 'react'
-import {AlertCircle, LoaderCircle} from 'lucide-react'
+import {AlertCircle, LoaderCircle, RefreshCw} from 'lucide-react'
 import {AlertDialog} from '@dashral/ui/components/alert-dialog'
 import {Button} from '@dashral/ui/components/button'
 import {Badge} from '@dashral/ui/components/badge'
@@ -91,4 +91,14 @@ export function DownloadButton({filename, rows}) {
     setTimeout(()=>URL.revokeObjectURL(href),1000)
   }
   return <Button variant="outline" onClick={download}>Экспорт CSV</Button>
+}
+
+export function RefreshAccounts({reload}) {
+  const [busy,setBusy]=useState(false)
+  const label='Обновить число активных аккаунтов'
+  return <Button type="button" variant="ghost" size="icon-sm" title={label} aria-label={label}
+    disabled={busy} onClick={async()=>{
+      setBusy(true)
+      try {await reload()} finally {setBusy(false)}
+    }}><RefreshCw className={busy?'animate-spin':''}/></Button>
 }

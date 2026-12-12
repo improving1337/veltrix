@@ -11,7 +11,7 @@ import {Progress} from '@dashral/ui/components/progress'
 import {Sparkline} from '@dashral/ui/components/sparkline'
 import {Badge} from '@dashral/ui/components/badge'
 import {moscow,num,useData} from './api'
-import {Empty,Loading,Picker,Problem} from './ui'
+import {RefreshAccounts,Empty,Loading,Picker,Problem} from './ui'
 import {PageHeader} from './page-header'
 
 export const services = {channels:'Подписки',views:'Просмотры',reactions:'Реакции',reposts:'Репосты',polls:'Опросы',multi:'Уч',subentry:'Саб+Уч',starts:'Запуск бота',btn:'Нажатие кнопки',unsub:'Отписки'}
@@ -95,7 +95,7 @@ export function History({data, type = 'active'}) {
 }
 
 export function Overview({navigate}) {
-  const {data,error}=useData('/api/overview',15000)
+  const {data,error,reload}=useData('/api/overview',15000)
   const metrics=[
     ['accounts','Аккаунты',Users,'accounts','all'],
     ['active','Активные аккаунты',UserRoundCheck,'accounts','active'],
@@ -109,12 +109,14 @@ export function Overview({navigate}) {
     <PageHeader title="Overview" description="Аккаунты, услуги и состояние Автопилота."/>
     <Problem message={error}/>
     <section className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4" aria-label="Ключевые показатели">
-      {metrics.map(([key,label,Icon,page,filter])=><button type="button" key={key} onClick={()=>navigate(page,{filter})}
+      {metrics.map(([key,label,Icon,page,filter])=><div key={key} className="relative grid"><button type="button" onClick={()=>navigate(page,{filter})}
         className="min-w-0 cursor-pointer rounded-xl text-start outline-none transition-[box-shadow] hover:ring-1 hover:ring-border focus-visible:ring-2 focus-visible:ring-ring/50">
-        <MetricCard className="h-full" label={label} icon={<Icon/>} value={data?.[key]??null} locale="ru-RU" countOnMount>
+        <MetricCard className="h-full" label={label} icon={key==='active'?<span className="size-5"/>:<Icon/>} value={data?.[key]??null} locale="ru-RU" countOnMount>
           {key==='active'&&activeTrend.length>1&&<Sparkline data={activeTrend} variant="area" className="h-9 text-primary" aria-label="Динамика активных аккаунтов"/>}
         </MetricCard>
-      </button>)}
+      </button>
+      {key==='active'&&<div className="absolute end-3 top-3"><RefreshAccounts reload={reload}/></div>}
+      </div>)}
     </section>
     <section className="grid grid-cols-1 gap-4 xl:grid-cols-3">
       <History data={data}/>
