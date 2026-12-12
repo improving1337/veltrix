@@ -367,7 +367,7 @@ function Hourly({data,title,published,observed}) {
     actual:observed?.[index],
   }))
   return rows.length?<BarChart data={rows} index="label" height={230} aria-label={title} showLegend={!!observed}
-    series={[{key:'plan',label:title,color:'var(--primary)'},...(observed?[{key:'actual',label:'Фактический прирост',color:'var(--success)'}]:[])]}/>:<Empty>Данные графика пока недоступны.</Empty>
+    series={[{key:'plan',label:title,color:'var(--primary)'},...(observed?[{key:'actual',label:'Прирост по замерам Telegram',color:'var(--success)'}]:[])]}/>:<Empty>Данные графика пока недоступны.</Empty>
 }
 function ReactionExplanation({suggestion}) {
   if(!suggestion?.reactions?.length&&!suggestion?.reason)return null
@@ -457,6 +457,8 @@ function PostDetail({post,close}) {
     return ()=>clearInterval(timer)
   },[])
   const chart=metric==='views'?['model_view_hours','observed_view_hours','План просмотров']:['model_reaction_hours','observed_reaction_hours','План реакций']
+  const observed=post[chart[1]]?.some(Number.isFinite)?post[chart[1]]:null
+  const counter=metric==='views'?post.views:post.actual_reactions
   return <Dialog open onOpenChange={open=>{if(!open)close()}} size="xl" title={name(post.channel)+' · #'+post.post_id} description={moscow(post.post_date)+' МСК'}>
     <div className="grid gap-4">
       {post.status==='deleted'&&<div><Badge variant="soft" color="destructive">Удалён</Badge></div>}
@@ -488,7 +490,13 @@ function PostDetail({post,close}) {
         })}
       </div>
       <Picker items={actions.slice(0,2)} value={metric} onValueChange={setMetric} aria-label="График"/>
-      <Hourly data={post[chart[0]]} observed={post[chart[1]]} title={chart[2]} published={post.post_date}/>
+      <Hourly data={post[chart[0]]} observed={observed} title={chart[2]} published={post.post_date}/>
+      <div className="grid gap-1 text-sm text-muted-foreground">
+        <p>Счётчик Telegram · {counter==null?'—':num(counter)} · Замеров поста · {post.sample_count??0} · Проверено · {moscow(post.last_checked)} МСК</p>
+        <p>{observed
+          ? 'График показывает рост счётчика с первого замера. В списке указано выполнение плана.'
+          : 'Пока нет двух сопоставимых замеров в пределах плана. В списке указано выполнение плана.'}</p>
+      </div>
       {post.poll&&<Card title={post.poll.question} description={post.poll.open?'Опрос открыт':'Опрос закрыт'}>
         <ul className="grid gap-2 text-sm">{post.poll.options.map((option,index)=><li key={index} className="flex justify-between gap-2">{option.text}<b>{option.done}/{option.planned}</b></li>)}</ul>
       </Card>}

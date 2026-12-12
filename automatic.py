@@ -644,8 +644,8 @@ def observed_hours(history, post_date, window=24):
     Counts before the first sample cannot be attributed to a particular hour.
     Changes crossing hour boundaries are associated with the later sample.
     """
-    views = [0] * window
-    reacts = [0] * window
+    views = [None] * window
+    reacts = [None] * window
     covered = [False] * window
     if not history or not post_date:
         return views, reacts, covered
@@ -664,11 +664,11 @@ def observed_hours(history, post_date, window=24):
             continue
         if not 0 <= index < window:
             continue
-        covered[index] = True
         for key, series in [('views', views), ('reactions', reacts)]:
             before, after = prior.get(key), current.get(key)
             if isinstance(before, int) and isinstance(after, int) and after >= before:
-                series[index] += after - before
+                covered[index] = True
+                series[index] = (series[index] or 0) + after - before
     return views, reacts, covered
 
 
