@@ -128,27 +128,57 @@ function Bulk({table,reload,actionsHost}) {
   </>
 }
 
-function FreezeReport({back}) {
+export function FreezeReport({navigate,accounts,reload}) {
+  const [selection,setSelection]=useState(null)
   const report=useData('/api/freeze-report',30000)
   const [byAction,setByAction]=useState(false)
   const sources=report.data?.sources||[]
   const actions=report.data?.actions||[]
   const total=actions.reduce((sum,row)=>sum+row.count,0)
   const percent=(count,base)=>base?(count/base).toLocaleString('ru-RU',{style:'percent',maximumFractionDigits:2}):'—'
+  const selectedSource=sources.find(item=>item.source===selection?.source)
+  const members=selectedSource?.members.filter(item=>selection.key==='total'||item[selection.key]!=null)||[]
+  const profiles=new Map(accounts.map(account=>[account.name,account]))
+  function countColumn(key,header) {
+    return {accessorKey:key,header,cell:({row,getValue})=>
+      <button type="button" className="cursor-pointer font-medium text-primary-text underline underline-offset-4"
+        aria-label={header+' · '+row.original.source+' · '+getValue()}
+        onClick={()=>setSelection({key,header,source:row.original.source})}>{getValue()}</button>}
+  }
   const columns=byAction?[
     {accessorKey:'label',header:'Действие'},
     {accessorKey:'count',header:'Аккаунтов'},
     {id:'share',header:'Доля заморозок',accessorFn:row=>row.count/total,cell:({row})=>percent(row.original.count,total)},
   ]:[
     {accessorKey:'source',header:'Источник'},
-    {accessorKey:'total',header:'Учтено'},
-    {accessorKey:'frozen',header:'Заморожено'},
+    countColumn('total','Учтено'),
+    countColumn('frozen','Заморожено'),
+    countColumn('lost','Слетевшие сессии'),
     {id:'rate',header:'Доля у источника',accessorFn:row=>row.frozen/row.total,cell:({row})=>percent(row.original.frozen,row.original.total)},
   ]
   return <>
-    <PageHeader title="Статистика заморозок">
-      <Button variant="outline" onClick={back}><ArrowLeft/>Профили</Button>
-    </PageHeader>
+    <PageHeader title="Заморозки"/>
+    {selection&&<Dialog open size="lg" title={selection.header+' · '+members.length} description={selection.source}
+      onOpenChange={open=>{if(!open)setSelection(null)}}>
+      <div className="max-h-[60vh] divide-y divide-divider overflow-y-auto">
+        {!members.length&&<Empty>Нет аккаунтов в этой группе.</Empty>}
+        {members.map(item=>{
+          const account=profiles.get(item.profile)
+          const label=account?fullName(account):item.profile||item.name||item.identity
+          return <button type="button" key={item.identity} disabled={!item.profile}
+            className="flex w-full items-center justify-between gap-3 py-3 text-start enabled:cursor-pointer enabled:hover:text-primary-text disabled:opacity-60"
+            onClick={()=>{reload();navigate('accounts',{account:item.profile})}}>
+            <span className="min-w-0 break-all">{label}
+              <small className="block text-muted-foreground">{account?.phone||item.identity}</small>
+            </span>
+            <span className="shrink-0 text-sm text-muted-foreground">
+              {selection.key!=='total'&&<span className="block">{moscow(item[selection.key])} МСК</span>}
+              {item.profile?'Открыть профиль':'Профиль недоступен'}
+            </span>
+          </button>
+        })}
+      </div>
+    </Dialog>}
     <FormActions>
       <Button variant={byAction?'outline':'solid'} onClick={()=>setByAction(false)}>По источникам</Button>
       <Button variant={byAction?'solid':'outline'} onClick={()=>setByAction(true)}>Последнее действие перед заморозкой</Button>
@@ -156,7 +186,7 @@ function FreezeReport({back}) {
     <Problem message={report.error}/>
     <Card title={byAction?`Заморожено аккаунтов · ${total}`:'Источники'} description={byAction?
       'Последнее успешное действие Telethon до начала заморозки или её обнаружения, если время начала неизвестно. Совпадение по времени не устанавливает причину.':
-      'Учитывается первая обнаруженная заморозка каждого аккаунта с начала наблюдения, включая удалённые из панели аккаунты. None означает неизвестный источник.'}>
+      'Учитываются первые обнаруженные заморозки и потери авторизации, включая удалённые профили. Нажмите на число, чтобы открыть список. None означает неизвестный источник.'}>
       {report.data?<SortableTable key={String(byAction)} columns={columns} data={byAction?actions:sources}
         getRowId={row=>row.label??row.source}/>:!report.error&&<Loading/>}
     </Card>
@@ -169,7 +199,7 @@ export function Profiles({parameters,navigate,settings,query}) {
   const rows=query.data?.items||[]
   const [status,setStatus]=useState(parameters.filter||'all')
   const [tag,setTag]=useState('all')
-  const [selected,setSelected]=useState('')
+  const [selected,setSelected]=useState(parameters.account||'')
   const [actionsHost,setActionsHost]=useState(null)
   const cleanup=useAction()
   const spamCheck=useAction()
@@ -189,7 +219,6 @@ export function Profiles({parameters,navigate,settings,query}) {
       await query.reload()
     })
   }
-  const [showFreezes,setShowFreezes]=useState(false)
   const [inventory,setInventory]=useState(false)
   const [mobile,setMobile]=useState(()=>localStorage.getItem('veltrix-accounts-column')||'username')
   const wide=useWide()
@@ -229,11 +258,9 @@ export function Profiles({parameters,navigate,settings,query}) {
     }))]
   },[wide,mobile,canCheckSpam,spamPending,spamResults,query.reload])
   if(inventory||!viewProfiles)return <SessionsInventory close={viewProfiles?()=>setInventory(false):null}/>
-  if(showFreezes)return <FreezeReport back={()=>setShowFreezes(false)}/>
-  if(account)return <Profile account={account} settings={settings} reload={query.reload} back={()=>setSelected('')} deleted={()=>{setSelected('');query.reload()}}/>
+  if(account)return <Profile account={account} settings={settings} reload={query.reload} back={()=>parameters.account?navigate('accounts'):setSelected('')} deleted={()=>{setSelected('');query.reload()}}/>
   return <>
     <PageHeader title="Профили" description="Аккаунты Telegram, метки и настройки профилей.">
-      <Button variant="outline" onClick={()=>setShowFreezes(true)}>Заморозки</Button>
       {(can('accounts.sessions')||can('accounts.security'))&&<Button variant="outline" onClick={()=>setInventory(true)}><Shield/>Безопасность и 2FA</Button>}
       {(can('upload.phone')||can('upload.import'))&&<Button onClick={()=>navigate('upload')}><Plus/>Добавить</Button>}
     </PageHeader>

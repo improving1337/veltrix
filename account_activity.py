@@ -37,6 +37,9 @@ class AccountActivity:
             CREATE TABLE IF NOT EXISTS freeze_accounts (
                 identity TEXT PRIMARY KEY, source TEXT, added REAL, detected REAL, since REAL
             );
+            CREATE TABLE IF NOT EXISTS report_sessions (
+                session_key TEXT PRIMARY KEY, identity TEXT, name TEXT, lost REAL
+            );
             CREATE TABLE IF NOT EXISTS recent_actions (
                 identity TEXT, stamp REAL, label TEXT, PRIMARY KEY(identity, stamp)
             );
@@ -49,10 +52,13 @@ class AccountActivity:
         self.pending = Counter()
         self.actions = defaultdict(lambda: deque(maxlen=20))
 
-    def observe(self, acc):
+    def observe(self, acc, *, session_lost=False):
         uid = getattr(acc.me, "id", None)
         metadata = acc.import_metadata
-        identity = f"id:{uid}" if uid else f"session:{acc.name}:{metadata.get('added_at')}"
+        session_key = f"session:{acc.name}:{metadata.get('added_at')}"
+        previous = self.db.execute("SELECT identity FROM report_sessions WHERE session_key = ?",
+                                   (session_key,)).fetchone()
+        identity = f"id:{uid}" if uid else (previous[0] if previous else session_key)
         acc.client.activity_identity = identity
         source = str(metadata.get("import_source") or "").strip() or "None"
         added = metadata.get("added_at")
@@ -61,6 +67,20 @@ class AccountActivity:
             self.db.execute("""
                 INSERT OR IGNORE INTO freeze_accounts(identity, source, added) VALUES (?, ?, ?)
             """, (identity, source, added if isinstance(added, (int, float)) else None))
+            if identity != session_key:
+                # A failed first login may have left a row without a Telegram ID.
+                self.db.execute("""
+                    UPDATE freeze_accounts SET
+                        detected = coalesce(detected, (SELECT detected FROM freeze_accounts WHERE identity = ?)),
+                        since = coalesce(since, (SELECT since FROM freeze_accounts WHERE identity = ?))
+                    WHERE identity = ? AND EXISTS (SELECT 1 FROM freeze_accounts WHERE identity = ?)
+                """, (session_key, session_key, identity, session_key))
+                self.db.execute("DELETE FROM freeze_accounts WHERE identity = ?", (session_key,))
+            self.db.execute("""
+                INSERT INTO report_sessions VALUES (?, ?, ?, ?)
+                ON CONFLICT(session_key) DO UPDATE SET identity = excluded.identity,
+                    lost = coalesce(report_sessions.lost, excluded.lost)
+            """, (session_key, identity, acc.name, time.time() if session_lost else None))
             if freeze.get("frozen"):
                 self._save_actions(identity)
                 self.db.execute("""
@@ -101,12 +121,18 @@ class AccountActivity:
         del self.actions[identity]
 
     def freeze_report(self):
-        sources = []
-        for source, total, frozen in self.db.execute("""
-            SELECT source, count(*), count(detected) FROM freeze_accounts
-            GROUP BY source ORDER BY count(detected) DESC, source
+        groups = {}
+        for identity, source, detected, lost, name in self.db.execute("""
+            SELECT f.identity, f.source, f.detected, min(s.lost), min(s.name)
+            FROM freeze_accounts f LEFT JOIN report_sessions s ON s.identity = f.identity
+            GROUP BY f.identity ORDER BY f.source, f.identity
         """):
-            sources.append(dict(source=source, total=total, frozen=frozen))
+            group = groups.setdefault(source, dict(source=source, total=0, frozen=0, lost=0, members=[]))
+            group["total"] += 1
+            group["frozen"] += int(detected is not None)
+            group["lost"] += int(lost is not None)
+            group["members"].append(dict(identity=identity, name=name, frozen=detected, lost=lost))
+        sources = sorted(groups.values(), key=lambda group: -group["frozen"])
         actions = Counter()
         for label, in self.db.execute("""
             SELECT (SELECT label FROM recent_actions a WHERE a.identity = f.identity

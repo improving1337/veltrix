@@ -21,7 +21,7 @@ class AccountActivityTests(unittest.TestCase):
     def test_freeze_report_preserves_first_event_and_excludes_later_actions(self):
         with tempfile.TemporaryDirectory() as directory:
             activity = AccountActivity(directory)
-            acc = SimpleNamespace(me=SimpleNamespace(id=12), client=SimpleNamespace(),
+            acc = SimpleNamespace(name='sample', me=SimpleNamespace(id=12), client=SimpleNamespace(),
                                   import_metadata={}, freeze=None)
             activity.observe(acc)
             with patch("account_activity.time.time", side_effect=[10, 20, 30, 40]):
@@ -33,8 +33,15 @@ class AccountActivityTests(unittest.TestCase):
                 activity.observe(acc)
             activity.db.close()
             activity = AccountActivity(directory)
-            self.assertEqual(activity.freeze_report(), {
-                "sources": [{"source": "None", "total": 1, "frozen": 1}],
+            acc.me = None
+            activity.observe(acc, session_lost=True)
+            activity.observe(acc, session_lost=True)
+            report = activity.freeze_report()
+            member, = report["sources"][0].pop("members")
+            self.assertEqual(member["identity"], "id:12")
+            self.assertIsNotNone(member["lost"])
+            self.assertEqual(report, {
+                "sources": [{"source": "None", "total": 1, "frozen": 1, "lost": 1}],
                 "actions": [{"label": "Подписка на канал · канал 123", "count": 1}],
             })
             activity.db.close()

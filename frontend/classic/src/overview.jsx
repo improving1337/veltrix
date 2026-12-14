@@ -111,11 +111,11 @@ export function Overview({navigate}) {
     <section className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4" aria-label="Ключевые показатели">
       {metrics.map(([key,label,Icon,page,filter])=><div key={key} className="relative grid"><button type="button" onClick={()=>navigate(page,{filter})}
         className="min-w-0 cursor-pointer rounded-xl text-start outline-none transition-[box-shadow] hover:ring-1 hover:ring-border focus-visible:ring-2 focus-visible:ring-ring/50">
-        <MetricCard className="h-full" label={label} icon={key==='active'?<span className="size-5"/>:<Icon/>} value={data?.[key]??null} locale="ru-RU" countOnMount>
+        <MetricCard className={key==='active'?'h-full pe-16':'h-full'} label={label} icon={key==='active'?null:<Icon/>} value={data?.[key]??null} locale="ru-RU" countOnMount>
           {key==='active'&&activeTrend.length>1&&<Sparkline data={activeTrend} variant="area" className="h-9 text-primary" aria-label="Динамика активных аккаунтов"/>}
         </MetricCard>
       </button>
-      {key==='active'&&<div className="absolute end-3 top-3"><RefreshAccounts reload={reload}/></div>}
+      {key==='active'&&<div className="absolute end-5 top-5 flex size-8 items-center justify-center rounded-full bg-primary/12 text-primary-text"><RefreshAccounts reload={reload}/></div>}
       </div>)}
     </section>
     <section className="grid grid-cols-1 gap-4 xl:grid-cols-3">

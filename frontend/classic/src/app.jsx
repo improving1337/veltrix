@@ -18,6 +18,7 @@ import {AccessContext} from './access'
 import {Login} from './login'
 import {Overview} from './overview'
 
+const FreezeReport=lazy(()=>import('./profiles').then(module=>({default:module.FreezeReport})))
 const Profiles=lazy(()=>import('./profiles').then(module=>({default:module.Profiles})))
 const Orders=lazy(()=>import('./orders').then(module=>({default:module.Orders})))
 const Inbox=lazy(()=>import('./inbox').then(module=>({default:module.Inbox})))
@@ -87,13 +88,14 @@ function App() {
     setRoute({page:id,parameters:params})
     window.scrollTo({top:0,behavior:'instant'})
   }
-  const available=Object.keys(labels).filter(id=>hasTab(id)&&
+  const available=Object.keys(labels).filter(id=>(id==='freezes'?can('accounts.view'):hasTab(id))&&
     !(id==='messages'&&!inboxEnabled)&&!(id==='users'&&!who?.owner)&&!(id==='cs3bet'&&settings?.cs3bet_enabled!==true)&&
     (['users','settings','overview','cs3bet'].includes(id)||!settings?.hidden_tabs?.includes(id)))
-  const current=available.includes(page)?page:available[0]
+  const profileLink=page==='accounts'&&parameters.account&&can('accounts.view')
+  const current=profileLink||available.includes(page)?page:available[0]
   useEffect(()=>{document.title=current?labels[current]+' — Veltrix':'Veltrix'},[current])
   const readable={
-    overview:can('overview.view'),accounts:can('accounts.view')||can('accounts.sessions')||can('accounts.security'),
+    freezes:can('accounts.view'),overview:can('overview.view'),accounts:can('accounts.view')||can('accounts.sessions')||can('accounts.security'),
     upload:['phone','import','settings'].some(right=>can('upload.'+right)),messages:can('messages.view'),
     automatic:can('automatic.view')||can('automatic.add')||can('automatic.agents')&&who.all_channels,cs3bet:['view','bet','bulk','promo','miniapp','rewards'].some(right=>can('cs3bet.'+right)),scenarios:can('scenarios.view'),
     vpn:['issue','history','settings','miniapp','transfer'].some(right=>can('vpn.'+right)),
@@ -103,6 +105,7 @@ function App() {
   const items=accounts.data?.items||[]
   const screens={
     overview:<Overview navigate={navigate}/>,
+    freezes:<FreezeReport navigate={navigate} accounts={items} reload={accounts.reload}/>,
     accounts:<Profiles key={JSON.stringify(parameters)} navigate={navigate} parameters={parameters} settings={settings} query={accounts}/>,
     upload:<Deploy settings={settings} reloadSettings={preferences.reload} reloadAccounts={accounts.reload}/>,
     messages:<Inbox accounts={items} inbox={inbox} russianOnly={!!settings?.inbox_russian_only}/>,

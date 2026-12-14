@@ -7,7 +7,7 @@ from aiohttp import web
 from panel_users import access
 from template_library import atomic_json_save, json_load
 
-TABS = {'accounts', 'examples', 'upload', 'twofa', 'messages', 'orders', 'miniapp', 'cs3bet', 'automatic', 'vpn', 'scenarios'}
+TABS = {'accounts', 'freezes', 'examples', 'upload', 'twofa', 'messages', 'orders', 'miniapp', 'cs3bet', 'automatic', 'vpn', 'scenarios'}
 DEFAULTS = {'hidden_tabs': [], 'view_spread': 10, 'reaction_spread': 20, 'search_workers': 5,
             'history_periods_days': [1, 7, 14], 'deploy_phone_prefix': '',
             'profile_group': 'https://t.me/minecraft_beseda764',

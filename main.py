@@ -819,7 +819,9 @@ def explain_connect_error(exc):
     return (f"ошибка подключения [{name}]: {detail}" if detail else f"ошибка подключения [{name}]")[:240]
 
 
-def _failed_connect(acc, text, kind, retry_after=None):
+def _failed_connect(acc, text, kind, retry_after=None, *, session_lost=False):
+    if ACCOUNT_ACTIVITY and session_lost:
+        ACCOUNT_ACTIVITY.observe(acc, session_lost=True)
     if ACCOUNT_ACTIVITY and kind in ("session", "frozen"):
         ACCOUNT_ACTIVITY.issue(acc.name, kind)
     acc.me = None
@@ -847,7 +849,8 @@ def record_runtime_account_issue(name, error):
         ACCOUNT_ACTIVITY.observe(acc)
         ACCOUNT_ACTIVITY.issue(name, "frozen")
     else:
-        _failed_connect(acc, DEAD_REASONS.get(error, "Требуется повторный вход"), "session")
+        _failed_connect(acc, DEAD_REASONS.get(error, "Требуется повторный вход"), "session",
+                        session_lost=error in account_activity.SESSION_ERRORS)
 
 
 UNAUTHORIZED_SESSION = "сессия не авторизована — требуется повторный вход"
@@ -900,7 +903,7 @@ async def connect_account(acc):
             if me is not None:
                 acc.freeze = await check_account_freeze(acc.client)
         if me is None:
-            _failed_connect(acc, UNAUTHORIZED_SESSION, "session")
+            _failed_connect(acc, UNAUTHORIZED_SESSION, "session", session_lost=True)
             try:
                 await asyncio.wait_for(acc.client.disconnect(), timeout=10)
             except Exception:
@@ -944,7 +947,8 @@ async def connect_account(acc):
                 retry_after = max(1, int(exc.seconds))
             except (ValueError, TypeError, AttributeError):
                 pass
-        _failed_connect(acc, explain_connect_error(exc), kind, retry_after)
+        _failed_connect(acc, explain_connect_error(exc), kind, retry_after,
+                        session_lost=type(exc).__name__ in account_activity.SESSION_ERRORS)
         try:
             await asyncio.wait_for(acc.client.disconnect(), timeout=10)
         except Exception:
@@ -1283,7 +1287,16 @@ async def index(request):
 
 
 async def api_freeze_report(request):
-    return web.json_response(ACCOUNT_ACTIVITY.freeze_report())
+    report = ACCOUNT_ACTIVITY.freeze_report()
+    profiles = {}
+    for acc in ACCOUNTS.values():
+        identity = getattr(acc.client, "activity_identity", None)
+        if identity and (identity not in profiles or acc.me):
+            profiles[identity] = acc.name
+    for group in report["sources"]:
+        for member in group["members"]:
+            member["profile"] = profiles.get(member["identity"])
+    return web.json_response(report)
 
 
 async def api_accounts(request):

@@ -1,6 +1,6 @@
 // The layout and navigation styles are adapted from apps/demo's Classic template.
 import {useEffect,useState} from 'react'
-import {Bell, Bot, ChevronRight, Code2, Download, LayoutDashboard, LogOut, Menu, MessageSquare, Moon, PanelLeftClose, PanelLeftOpen, Search, Settings2, Shield, Sun, UserRound, Users, Wrench, ChartNoAxesCombined, X} from 'lucide-react'
+import {Bell, Bot, ChevronRight, Code2, Download, LayoutDashboard, LogOut, Menu, MessageSquare, Moon, PanelLeftClose, PanelLeftOpen, Search, Settings2, Shield, Snowflake, Sun, UserRound, Users, Wrench, ChartNoAxesCombined, X} from 'lucide-react'
 import {Avatar} from '@dashral/ui/components/avatar'
 import {Badge} from '@dashral/ui/components/badge'
 import {Button} from '@dashral/ui/components/button'
@@ -16,6 +16,7 @@ export const sections = [
   ['Панель', [
     ['overview','Overview',LayoutDashboard],
     ['accounts','Профили',UserRound],
+    ['freezes','Заморозки',Snowflake],
     ['upload','Deploy',Download],
     ['messages','Inbox',MessageSquare],
   ]],
