@@ -25,3 +25,4 @@ Telethon==1.45.0
 texttable==1.7.3
 typing_extensions==4.16.0
 yarl==1.25.1
+python-socks[asyncio]==2.7.2

@@ -135,13 +135,13 @@ class CommentAgents:
         self.store({key: value for key, value in self.agents.items() if key != ident})
         return web.json_response({'ok': True})
 
-    async def generate(self, prompt, content, *, temperature, max_tokens):
+    async def generate(self, prompt, content, *, temperature, max_tokens, client=None):
         key = env_value('DEEPSEEK_API_KEY', self.directory)
         if not key:
             raise ValueError('Добавьте DEEPSEEK_API_KEY в .env')
         async with self.analysis_slots:
             result = await chat(key, prompt, json.dumps(content, ensure_ascii=False),
-                                temperature=temperature, max_tokens=max_tokens)
+                                temperature=temperature, max_tokens=max_tokens, client=client)
         if not isinstance(result, str) or not result.strip():
             raise ValueError('DeepSeek вернул пустой ответ')
         return result.strip()
@@ -179,7 +179,7 @@ class CommentAgents:
                 if not text.strip():
                     raise ValueError('В посте нет текста для комментария')
                 comment = await self.generate(COMMENT_PROMPT, {'style': agent['style'], 'post': text[:6000]},
-                                              temperature=0.8, max_tokens=190)
+                                              temperature=0.8, max_tokens=190, client=client)
                 if len(comment) > COMMENT_LIMIT:
                     raise ValueError('DeepSeek вернул слишком длинный комментарий')
                 if not self.current(agent) or self.client_for(agent) is not client:

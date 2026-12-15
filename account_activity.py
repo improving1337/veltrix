@@ -37,6 +37,9 @@ class AccountActivity:
             CREATE TABLE IF NOT EXISTS freeze_accounts (
                 identity TEXT PRIMARY KEY, source TEXT, added REAL, detected REAL, since REAL
             );
+            CREATE TABLE IF NOT EXISTS freeze_sources (
+                source TEXT PRIMARY KEY, label TEXT, hidden INTEGER DEFAULT 0
+            );
             CREATE TABLE IF NOT EXISTS report_sessions (
                 session_key TEXT PRIMARY KEY, identity TEXT, name TEXT, lost REAL
             );
@@ -120,14 +123,28 @@ class AccountActivity:
         """, (identity, identity))
         del self.actions[identity]
 
+    def edit_source(self, source, label, hidden):
+        with self.db:
+            self.db.execute("""
+                INSERT INTO freeze_sources(source,label,hidden) VALUES (?,?,?)
+                ON CONFLICT(source) DO UPDATE SET label=excluded.label, hidden=excluded.hidden
+            """, (source, label, hidden))
+
     def freeze_report(self):
         groups = {}
-        for identity, source, detected, lost, name in self.db.execute("""
-            SELECT f.identity, f.source, f.detected, min(s.lost), min(s.name)
+        for identity, source, detected, lost, name, added, label, hidden in self.db.execute("""
+            SELECT f.identity, f.source, f.detected, min(s.lost), min(s.name), f.added, x.label, x.hidden
             FROM freeze_accounts f LEFT JOIN report_sessions s ON s.identity = f.identity
+            LEFT JOIN freeze_sources x ON x.source=f.source
             GROUP BY f.identity ORDER BY f.source, f.identity
         """):
+            if hidden:
+                continue
             group = groups.setdefault(source, dict(source=source, total=0, frozen=0, lost=0, members=[]))
+            if label:
+                group["label"] = label
+            if added is not None:
+                group["added"] = min(added, group.get("added", added))
             group["total"] += 1
             group["frozen"] += int(detected is not None)
             group["lost"] += int(lost is not None)

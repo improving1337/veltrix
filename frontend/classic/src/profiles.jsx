@@ -1,7 +1,7 @@
 import {useCan} from './access'
 import {useEffect,useMemo,useState} from 'react'
 import {createPortal} from 'react-dom'
-import {ArrowLeft, Camera, Plus, RefreshCw, Shield, Trash2, Users} from 'lucide-react'
+import {ArrowLeft, Camera, Pencil, Plus, RefreshCw, Shield, Trash2, Users} from 'lucide-react'
 import {Badge} from '@dashral/ui/components/badge'
 import {Button} from '@dashral/ui/components/button'
 import {Card} from '@dashral/ui/components/card'
@@ -131,6 +131,18 @@ function Bulk({table,reload,actionsHost}) {
 export function FreezeReport({navigate,accounts,reload}) {
   const [selection,setSelection]=useState(null)
   const report=useData('/api/freeze-report',30000)
+  const editable=useCan()('accounts.edit')
+  const confirm=useConfirm()
+  const edit=useAction()
+  const [draft,setDraft]=useState(null)
+  function changeSource(data){
+    edit.run(async()=>{
+      if(data.hidden&&!await confirm({title:'Скрыть источник «'+(data.label||data.source)+'»?',text:'Строка исчезнет из отчёта для всех пользователей. Аккаунты останутся в панели.',label:'Скрыть'}))return
+      await post('/api/freeze-report/source',data)
+      setDraft(null)
+      await report.reload()
+    })
+  }
   const [byAction,setByAction]=useState(false)
   const sources=report.data?.sources||[]
   const actions=report.data?.actions||[]
@@ -141,7 +153,7 @@ export function FreezeReport({navigate,accounts,reload}) {
   const profiles=new Map(accounts.map(account=>[account.name,account]))
   function countColumn(key,header) {
     return {accessorKey:key,header,cell:({row,getValue})=>
-      <button type="button" className="cursor-pointer font-medium text-primary-text underline underline-offset-4"
+      <button type="button" className="cursor-pointer font-normal text-foreground no-underline"
         aria-label={header+' · '+row.original.source+' · '+getValue()}
         onClick={()=>setSelection({key,header,source:row.original.source})}>{getValue()}</button>}
   }
@@ -150,15 +162,29 @@ export function FreezeReport({navigate,accounts,reload}) {
     {accessorKey:'count',header:'Аккаунтов'},
     {id:'share',header:'Доля заморозок',accessorFn:row=>row.count/total,cell:({row})=>percent(row.original.count,total)},
   ]:[
-    {accessorKey:'source',header:'Источник'},
+    {accessorFn:item=>item.label||item.source,header:'Источник',cell:({row,getValue})=>
+      <span className="inline-flex items-center gap-2">{getValue()}
+        {editable&&<button className="cursor-pointer" aria-label={'Изменить источник '+getValue()} onClick={()=>setDraft({source:row.original.source,label:getValue()})}><Pencil className="size-4"/></button>}
+      </span>},
+    {accessorKey:'added',header:'Первое добавление (МСК)',cell:({getValue})=>moscow(getValue())},
     countColumn('total','Учтено'),
     countColumn('frozen','Заморожено'),
     countColumn('lost','Слетевшие сессии'),
     {id:'rate',header:'Доля у источника',accessorFn:row=>row.frozen/row.total,cell:({row})=>percent(row.original.frozen,row.original.total)},
+    ...(editable?[{id:'hide',header:'',cell:({row})=><button disabled={edit.busy} className="cursor-pointer" aria-label="Скрыть источник"
+      onClick={()=>changeSource({source:row.original.source,label:row.original.label,hidden:true})}><Trash2 className="size-4"/></button>}]:[]),
   ]
   return <>
     <PageHeader title="Заморозки"/>
-    {selection&&<Dialog open size="lg" title={selection.header+' · '+members.length} description={selection.source}
+    {draft&&<Dialog open title="Изменить источник" onOpenChange={open=>{if(!open)setDraft(null)}}>
+      <form className="grid gap-3" onSubmit={event=>{event.preventDefault();changeSource(draft)}}>
+        <Input label="Название в отчёте" maxLength={160} value={draft.label} onChange={event=>setDraft({...draft,label:event.target.value})}/>
+        <Button type="submit" disabled={edit.busy||!draft.label.trim()}>Сохранить</Button>
+        <Problem message={edit.error}/>
+      </form>
+    </Dialog>}
+    {!draft&&<Problem message={edit.error}/>}
+    {selection&&<Dialog open size="lg" title={selection.header+' · '+members.length} description={selectedSource?.label||selection.source}
       onOpenChange={open=>{if(!open)setSelection(null)}}>
       <div className="max-h-[60vh] divide-y divide-divider overflow-y-auto">
         {!members.length&&<Empty>Нет аккаунтов в этой группе.</Empty>}
@@ -187,7 +213,7 @@ export function FreezeReport({navigate,accounts,reload}) {
     <Card title={byAction?`Заморожено аккаунтов · ${total}`:'Источники'} description={byAction?
       'Последнее успешное действие Telethon до начала заморозки или её обнаружения, если время начала неизвестно. Совпадение по времени не устанавливает причину.':
       'Учитываются первые обнаруженные заморозки и потери авторизации, включая удалённые профили. Нажмите на число, чтобы открыть список. None означает неизвестный источник.'}>
-      {report.data?<SortableTable key={String(byAction)} columns={columns} data={byAction?actions:sources}
+      {report.data?<SortableTable key={String(byAction)} pageSizes={byAction?undefined:[20,50,100]} columns={columns} data={byAction?actions:sources}
         getRowId={row=>row.label??row.source}/>:!report.error&&<Loading/>}
     </Card>
   </>
@@ -208,6 +234,7 @@ export function Profiles({parameters,navigate,settings,query}) {
   const canCheckSpam=can('accounts.edit')
   const confirm=useConfirm()
   const [cleanupResult,setCleanupResult]=useState('')
+  const ended=query.data?.ended||[]
   const unauthorized=query.data?.unauthorized||[]
   const frozenNames=rows.filter(a=>a.frozen).map(a=>a.name)
   function removeAccounts(kind,names,title,text){
@@ -272,8 +299,12 @@ export function Profiles({parameters,navigate,settings,query}) {
     <Problem message={query.error||cleanup.error||spamCheck.error}/>
     {cleanupResult&&<p className="text-sm" role="status">{cleanupResult}</p>}
     {(query.data?.load_errors||[]).map(item=><Problem key={item.name} message={item.name+' · '+item.error}/>)}
-    <Card title="Список аккаунтов" action={can('accounts.delete')&&(unauthorized.length>0||frozenNames.length>0)&&
+    <Card title="Список аккаунтов" action={can('accounts.delete')&&(ended.length>0||unauthorized.length>0||frozenNames.length>0)&&
       <div className="flex flex-wrap gap-2">
+        {ended.length>0&&<Button variant="outline" color="destructive" disabled={cleanup.busy} onClick={()=>removeAccounts(
+          'ended',ended,`Удалить аккаунты с завершённой сессией (${ended.length})?`,
+          'Будут удалены локальные файлы аккаунтов со статусом «Сессия завершена, нужна новая авторизация».'
+        )}><Trash2/>Удалить с завершённой сессией ({ended.length})</Button>}
         {unauthorized.length>0&&<Button variant="outline" color="destructive" disabled={cleanup.busy} onClick={()=>removeAccounts(
           'unauthorized',unauthorized,`Удалить неавторизованные сессии (${unauthorized.length})?`,
           'Будут удалены локальные файлы аккаунтов, которым требуется повторный вход.'
@@ -341,7 +372,8 @@ function Profile({account,settings,reload,back,deleted}) {
     <Problem message={action.error||(view==='profile'&&details.error)}/>
     {feedback&&<p className="text-sm text-success-text" role="status">{feedback}</p>}
     {view==='profile'&&<>
-      {account.connected&&<section className="grid gap-4 xl:grid-cols-2">
+      <section className="grid gap-4 xl:grid-cols-2">
+        {account.connected&&<>
         <Card title="Данные профиля">
           <form className="grid gap-3 sm:grid-cols-2" onSubmit={event=>{
             event.preventDefault()
@@ -363,7 +395,9 @@ function Profile({account,settings,reload,back,deleted}) {
               <span className="ms-2 text-muted-foreground">{account.spam_status?.label||'Не проверен'}</span></div>
           </div>
         </Card>}
-      </section>}
+        </>}
+        {(editProfile||can('accounts.security'))&&<ProxySettings key={base} base={base} address={account.proxy_address} reload={reload}/>}
+      </section>
       {can('accounts.delete')&&<Card title="Удаление аккаунта" description="Удаляет файлы аккаунта из панели."
         action={<Button variant="outline" color="destructive" disabled={action.busy} onClick={()=>action.run(async()=>{
           if(await confirm({title:'Удалить этот аккаунт?',text:fullName(account),danger:true,label:'Удалить'})){await del(base);deleted()}
@@ -375,6 +409,33 @@ function Profile({account,settings,reload,back,deleted}) {
     {view==='copy'&&editProfile&&<ProfileCopy base={base} settings={settings} reload={reload}/>}
     {view==='security'&&can('accounts.security')&&<Security account={account} reload={reload}/>}
   </>
+}
+
+function ProxySettings({base,address,reload}) {
+  const [value,setValue]=useState('')
+  const [message,setMessage]=useState('')
+  const action=useAction()
+  function save(proxy) {
+    action.run(async()=>{
+      setMessage('')
+      const result=await post(base+'/proxy',{proxy})
+      setValue('')
+      setMessage(result.connected?'Аккаунт переподключён.':'Настройка сохранена. Подключиться не удалось.')
+      await reload()
+    })
+  }
+  return <Card title="Прокси" description={address?'HTTP · '+address:'Аккаунт подключается напрямую.'}>
+    <form className="grid gap-3" onSubmit={event=>{event.preventDefault();save(value.trim())}}>
+      <Input type="password" autoComplete="new-password" label="HTTP-прокси" placeholder="http://login:password@1.2.3.4:3128"
+        required disabled={action.busy} value={value} onChange={event=>setValue(event.target.value)}/>
+      <FormActions>
+        <Button type="submit" disabled={action.busy||!value.trim()}>Сохранить</Button>
+        {address&&<Button type="button" variant="outline" disabled={action.busy} onClick={()=>save('')}>Отключить прокси</Button>}
+      </FormActions>
+      <p className="text-sm text-muted-foreground" role="status">{action.busy?'Переподключение…':message||'При сохранении аккаунт переподключится.'}</p>
+      <Problem message={action.error}/>
+    </form>
+  </Card>
 }
 
 function SessionLanguage({base,language,systemLanguage,reload}) {

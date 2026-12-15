@@ -207,19 +207,20 @@ def seconds_until(iso_time):
         return None
 
 
-async def raw_request(method, path, token=None, payload=None):
+async def raw_request(method, path, token=None, payload=None, *, client=None):
     await throttle()
     headers = {"Accept": "application/json"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
     try:
-        return await _raw_request(method, path, headers, payload)
+        return await _raw_request(method, path, headers, payload, client)
     except (aiohttp.ClientError, asyncio.TimeoutError) as e:
         raise RuntimeError(f"Нет связи с API CS3BET ({type(e).__name__}) — попробуй ещё раз") from None
 
 
-async def _raw_request(method, path, headers, payload):
-    async with get_session().request(method, f"{API_BASE}{path}", headers=headers, json=payload) as r:
+async def _raw_request(method, path, headers, payload, client):
+    proxy = getattr(client, "account_proxy", None)
+    async with get_session().request(method, f"{API_BASE}{path}", headers=headers, json=payload, **(proxy.http if proxy else {})) as r:
         raw = await r.text()
         try:
             body = json.loads(raw)
@@ -316,7 +317,7 @@ async def login(name, client, force=False):
             raise RuntimeError('Telegram вернул данные другого аккаунта; авторизация отменена')
         if start_param and parse_qs(init_data).get('start_param', [None])[0] != start_param:
             raise RuntimeError('Telegram не включил реферальный параметр; регистрация не отправлена')
-        status, body = await raw_request("POST", "/api/auth/login", payload={"init_data": init_data})
+        status, body = await raw_request("POST", "/api/auth/login", payload={"init_data": init_data}, client=client)
         token = nested(body, "data", "access_token")
         if status == 429:
             raise RateLimited(body.get("_retry_after", 0))
@@ -333,10 +334,10 @@ async def login(name, client, force=False):
 async def call(name, client, method, path, payload=None):
     """Запрос с токеном аккаунта; при 401 перелогиниваемся один раз."""
     token = await login(name, client)
-    status, body = await raw_request(method, path, token, payload)
+    status, body = await raw_request(method, path, token, payload, client=client)
     if status == 401:
         token = await login(name, client, force=True)
-        status, body = await raw_request(method, path, token, payload)
+        status, body = await raw_request(method, path, token, payload, client=client)
     return status, body
 
 

@@ -158,8 +158,9 @@ class SessionAdmin:
         if automatic_2fa is not None:
             item['automatic_2fa'] = automatic_2fa
         try:
+            proxy = getattr(source.client, "account_proxy", None)
             client = self.factory(str(directory/'new'), 2040, 'b18441a1ff607e10a989891a5462e627', flood_sleep_threshold=0,
-                                  **getattr(source, 'device_options', {}))
+                                  proxy=proxy.telegram if proxy else None, **getattr(source, 'device_options', {}))
             item['client'] = client
             me = await self.call(source.client.get_me())
             if not me or me.id != source.me.id or not me.phone:
@@ -233,6 +234,8 @@ class SessionAdmin:
         settings = {'app_id': 2040, 'app_hash': 'b18441a1ff607e10a989891a5462e627'}
         settings.update(getattr(source, 'import_metadata', {}))
         settings.update(getattr(source, 'device_options', {}))
+        if proxy := getattr(source.client, "account_proxy", None):
+            settings["veltrix_proxy"] = proxy.url
         if 'automatic_2fa' in item:
             settings['automatic_2fa'] = item['automatic_2fa']
         if language := session_language(source):

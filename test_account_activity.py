@@ -18,6 +18,35 @@ from panel_settings import PanelSettings
 
 
 class AccountActivityTests(unittest.TestCase):
+    def test_ended_session_cleanup(self):
+        acc = main.Account("sample", SimpleNamespace())
+        acc.error_kind = "session"
+        acc.status = main.DEAD_REASONS["AuthKeyUnregisteredError"]
+        self.assertTrue(main.ended_session(acc))
+        acc.status += " [AuthKeyUnregisteredError]"
+        self.assertTrue(main.ended_session(acc))
+        acc.connecting = True
+        self.assertFalse(main.ended_session(acc))
+        acc.connecting = False
+        acc.me = SimpleNamespace(id=1)
+        self.assertFalse(main.ended_session(acc))
+
+    def test_source_display(self):
+        with tempfile.TemporaryDirectory() as directory:
+            activity = AccountActivity(directory)
+            self.addCleanup(activity.db.close)
+            for uid, added in [(1, 200), (2, 100)]:
+                activity.observe(SimpleNamespace(name=str(uid), me=SimpleNamespace(id=uid),
+                    client=SimpleNamespace(), freeze=None,
+                    import_metadata={"import_source": "A", "added_at": added}))
+            activity.edit_source("A", "Batch", False)
+            group, = activity.freeze_report()["sources"]
+            self.assertEqual((group["label"], group["added"]), ("Batch", 100))
+            activity.edit_source("A", None, True)
+            self.assertEqual(activity.freeze_report()["sources"], [])
+            self.assertEqual(activity.db.execute("SELECT count(*) FROM freeze_accounts").fetchone()[0], 2)
+
+
     def test_freeze_report_preserves_first_event_and_excludes_later_actions(self):
         with tempfile.TemporaryDirectory() as directory:
             activity = AccountActivity(directory)

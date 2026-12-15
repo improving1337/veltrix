@@ -106,13 +106,15 @@ def allowed(request, user):
         return user.can("upload.phone" if path.rsplit("/", 1)[-1] in {"phone", "verify", "cancel"} else "upload.import")
     if path == "/api/security":
         return user.can("upload.settings")
+    if path == "/api/freeze-report/source":
+        return user.can("accounts.edit")
     if path == "/api/freeze-report":
         return read and user.can("accounts.view")
     if path == "/api/accounts":
         return read and user.account_list()
     if path == "/api/account-notices/ack":
         return user.can("accounts.edit")
-    if path in ("/api/accounts/delete-unauthorized", "/api/accounts/delete-frozen"):
+    if path in ("/api/accounts/delete-unauthorized", "/api/accounts/delete-frozen", "/api/accounts/delete-ended"):
         return user.can("accounts.delete")
     if path.startswith("/api/transfer/"):
         return user.can("vpn.transfer")
@@ -138,7 +140,7 @@ def allowed(request, user):
             return user.account_list()
         if tail[0] == "leave":
             return user.can("accounts.leave")
-        if tail[0] == "language":
+        if tail[0] in {"language", "proxy"}:
             return user.can_any("accounts.edit", "accounts.security")
         if read and tail[0] in {"full", "activity", "music", "profile-photos"}:
             return user.can("accounts.view")

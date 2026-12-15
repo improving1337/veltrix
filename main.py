@@ -46,6 +46,7 @@ import account_music_manager
 import account_activity
 import account_deploy
 import account_language
+from account_proxy import AccountProxy
 import account_flags
 import message_photos
 import session_admin
@@ -335,7 +336,7 @@ def service_clients(general_only=False):
 
 def ser_account(a):
     me = a.me
-    return {"name": a.name, "flag": flag_for(a.name), "connected": bool(me is not None and a.client.is_connected()), "spam_status": SPAM_STATUS.get(str(me.id)) if me else None, "status": a.status,
+    return {"name": a.name, "proxy_address": getattr(getattr(a.client, "account_proxy", None), "address", None), "flag": flag_for(a.name), "connected": bool(me is not None and a.client.is_connected()), "spam_status": SPAM_STATUS.get(str(me.id)) if me else None, "status": a.status,
             "id": me.id if me else None, "phone": (me.phone or "") if me else "",
             "frozen": is_frozen(a), "freeze": getattr(a, 'freeze', None),
             "first_name": (me.first_name or "") if me else "", "last_name": (me.last_name or "") if me else "",
@@ -753,8 +754,12 @@ def load_accounts():
         if PANEL_PREFERENCES is not None:
             extra.update(PANEL_PREFERENCES.telegram_language_options())
         try:
+            proxy = AccountProxy(cfg["veltrix_proxy"]) if "veltrix_proxy" in cfg else None
+            if proxy:
+                extra["proxy"] = proxy.telegram
             client = account_activity.TrackedTelegramClient(str(SESSION_DIR / name), app_id, app_hash,
                                                             flood_sleep_threshold=0, entity_cache_limit=1000, **extra)
+            client.account_proxy = proxy
             client.activity = ACCOUNT_ACTIVITY
             client.account_name = name
             client.issue_handler = record_runtime_account_issue
@@ -1286,6 +1291,19 @@ async def index(request):
     return web.FileResponse(page, headers={"Cache-Control": "no-store"})
 
 
+async def api_edit_freeze_source(request):
+    data = await request.json()
+    if not isinstance(data, dict) or not isinstance(data.get("source"), str):
+        fail("Выберите источник")
+    source = data["source"]
+    hidden = data.get("hidden") is True
+    label = data.get("label")
+    if not hidden and (not isinstance(label, str) or not 1 <= len(label.strip()) <= 160):
+        fail("Введите название до 160 символов")
+    ACCOUNT_ACTIVITY.edit_source(source, None if hidden else label.strip(), hidden)
+    return web.json_response({"ok": True})
+
+
 async def api_freeze_report(request):
     report = ACCOUNT_ACTIVITY.freeze_report()
     profiles = {}
@@ -1316,6 +1334,7 @@ async def api_accounts(request):
                 ACCOUNT_ACTIVITY.issue(name, "session")
     return web.json_response({"items": [ser_account(a) for a in ACCOUNTS.values()],
                               "notices": ACCOUNT_ACTIVITY.notices() if ACCOUNT_ACTIVITY else [],
+                              "ended": [acc.name for acc in ACCOUNTS.values() if ended_session(acc)],
                               "unauthorized": [acc.name for acc in ACCOUNTS.values() if unauthorized_session(acc)],
                               "load_errors": [{"name": name, "error": error}
                                               for name, error in sorted(ACCOUNT_LOAD_ERRORS.items())]})
@@ -1344,6 +1363,16 @@ async def api_transfer_detach(request):
         fail("Подтвердите удаление сессии после передачи")
     async with SECURITY.lock:
         return web.json_response(await delete_account(request.match_info["acc"]))
+
+
+def ended_session(acc):
+    reason = DEAD_REASONS["AuthKeyUnregisteredError"]
+    return (acc.me is None and not acc.connecting and acc.error_kind == "session"
+            and acc.status in (reason, reason + " [AuthKeyUnregisteredError]"))
+
+
+async def api_delete_ended_accounts(request):
+    return await delete_matching_accounts(request, ended_session)
 
 
 def unauthorized_session(acc):
@@ -3252,6 +3281,41 @@ async def api_account_activity(request):
                               "tasks": account_tasks(request.app, acc, panel_users.access(request))})
 
 
+async def api_account_proxy(request):
+    name = request.match_info["acc"]
+    data = await request.json()
+    value = data.get("proxy") if isinstance(data, dict) else None
+    try:
+        proxy = None if value == "" else AccountProxy(value)
+    except ValueError:
+        fail("Укажите HTTP-прокси с публичным IP и портом, например http://login:password@1.2.3.4:3128")
+    async with SECURITY.lock:
+        acc = ACCOUNTS.get(name)
+        if not acc:
+            fail("Аккаунт не найден", web.HTTPNotFound)
+        if acc.connecting or name in SECURITY.suspended:
+            fail("Дождитесь завершения подключения или перевыпуска сессии", web.HTTPConflict)
+        path = ACCOUNT_DIR / (name + ".json")
+        config = json.loads(path.read_text(encoding="utf-8-sig"))
+        if proxy:
+            config["veltrix_proxy"] = proxy.url
+        else:
+            config.pop("veltrix_proxy", None)
+        account_security.private_json(path, config)
+        acc.client.set_proxy(proxy.telegram if proxy else None)
+        acc.client.account_proxy = proxy
+        acc.me = None
+        acc.next_retry_at = None
+        acc.status = "Переподключение"
+        acc.connecting = True
+        try:
+            await acc.client.disconnect()
+        finally:
+            acc.connecting = False
+    connected = await connect_account(acc)
+    return web.json_response({"connected": connected})
+
+
 async def api_account_language(request):
     acc = get_acc(request)
     data = await request.json()
@@ -3514,9 +3578,11 @@ async def main():
         web.post("/api/accounts/{acc}/apply-template", api_apply_template),
         web.get("/", index),
         web.get("/api/accounts", api_accounts),
+        web.post("/api/freeze-report/source", api_edit_freeze_source),
         web.get("/api/freeze-report", api_freeze_report),
         web.post("/api/account-notices/ack", api_ack_account_notices),
         web.get("/api/accounts/{acc}/activity", api_account_activity),
+        web.post("/api/accounts/{acc}/proxy", api_account_proxy),
         web.post("/api/accounts/{acc}/language", api_account_language),
         web.get("/api/accounts/{acc}/leave", api_account_leave_status),
         web.post("/api/accounts/{acc}/leave", api_account_leave_start),
@@ -3524,6 +3590,7 @@ async def main():
         web.delete("/api/accounts/{acc}", api_delete_account),
         web.post("/api/transfer/{acc}/detach", api_transfer_detach),
         web.post("/api/accounts/delete-unauthorized", api_delete_unauthorized_accounts),
+        web.post("/api/accounts/delete-ended", api_delete_ended_accounts),
         web.post("/api/accounts/delete-frozen", api_delete_frozen_accounts),
         web.post("/api/accounts/{acc}/flag", api_account_flag),
         web.get("/api/accounts/{acc}/avatar", api_my_avatar),
