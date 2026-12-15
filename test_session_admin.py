@@ -3,7 +3,7 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace as NS
 from datetime import datetime, timezone
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 from session_admin import SessionAdmin
 from account_security import AccountSecurity
 from test_account_deploy import session_bytes
@@ -66,6 +66,101 @@ class SessionAdminTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(restarted.owned(new))
         new.client.session.auth_key.key=b'replaced-external-key'
         self.assertFalse(restarted.owned(new))
+
+    async def test_reissue_uses_source_proxy_and_persists_it(self):
+        import json
+        proxy_url = 'http://user:password@127.0.0.1:3128'
+        self.source.proxy_url = proxy_url
+        factory = self.manager.factory
+        options = {}
+        def capture(path, *args, **kwargs):
+            options.update(kwargs)
+            return factory(path, *args, **kwargs)
+        self.manager.factory = capture
+        await self.manager.replace(self.source)
+        self.assertEqual(options['proxy'], ('http', '127.0.0.1', 3128, True, 'user', 'password'))
+        new_name = next(iter(self.accounts))
+        config = json.loads((self.root / 'Account' / (new_name + '.json')).read_text())
+        self.assertEqual(config['proxy'], proxy_url)
+
+    async def test_protection_logs_out_only_source_after_new_session_is_confirmed(self):
+        self.source.client.log_out = AsyncMock(return_value=True)
+        result = {}
+        self.manager.job = {'imported': True, 'results': {'imported': result}}
+        await self.manager.replace(self.source, protect_new=True)
+        self.source.client.log_out.assert_awaited_once_with()
+        self.retire.assert_awaited_once_with(self.source)
+        self.assertTrue(result['new_session'])
+        self.assertTrue(result['protected'])
+        self.assertEqual(self.new.sign_in.await_count, 1)
+
+    async def test_failed_logout_keeps_source_available_and_reports_failure(self):
+        self.source.client.log_out = AsyncMock(return_value=False)
+        result = {}
+        self.manager.job = {'imported': True, 'results': {'imported': result}}
+        with self.assertRaisesRegex(RuntimeError, 'LogoutNotConfirmed'):
+            await self.manager.replace(self.source, protect_new=True)
+        self.retire.assert_not_awaited()
+        self.assertIn('imported', self.accounts)
+        self.assertTrue(result['new_session'])
+        self.assertEqual(result['protection_error'], 'RuntimeError')
+
+    async def test_pre_reissue_cleanup_preserves_panel_sessions(self):
+        from telethon import functions
+        current = NS(current=True, hash=101)
+        other_panel = NS(current=False, hash=202)
+        external = NS(current=False, hash=303)
+        self.source.client = AsyncMock(side_effect=[
+            NS(authorizations=[current, other_panel, external]),
+            True,
+            NS(authorizations=[current, other_panel]),
+        ])
+        self.source.client.is_connected = lambda: True
+        peer = NS(name='second', me=NS(id=123))
+        peer.client = AsyncMock(return_value=NS(authorizations=[
+            NS(current=True, hash=202), NS(current=False, hash=101), external]))
+        peer.client.is_connected = lambda: True
+        self.accounts['second'] = peer
+        result = {'other_sessions_closed': 0, 'other_sessions_checked': False}
+        await self.manager.close_other_sessions_before_reissue(self.source, result)
+        self.assertTrue(result['other_sessions_checked'])
+        self.assertEqual(result['other_sessions_closed'], 1)
+        resets = [call.args[0] for call in self.source.client.await_args_list
+                  if isinstance(call.args[0], functions.account.ResetAuthorizationRequest)]
+        self.assertEqual([reset.hash for reset in resets], [303])
+
+    async def test_pre_reissue_cleanup_stops_when_panel_session_unavailable(self):
+        self.source.client = AsyncMock(return_value=NS(authorizations=[NS(current=True, hash=101)]))
+        self.source.client.is_connected = lambda: True
+        peer = NS(name='second', me=NS(id=123), client=NS(is_connected=lambda: False))
+        self.accounts['second'] = peer
+        result = {'other_sessions_closed': 0, 'other_sessions_checked': False}
+        with self.assertRaisesRegex(RuntimeError, 'PanelSessionUnavailable'):
+            await self.manager.close_other_sessions_before_reissue(self.source, result)
+        self.assertEqual(self.source.client.await_count, 1)
+        self.assertFalse(result['other_sessions_checked'])
+
+    async def test_other_session_cleanup_requires_reissue(self):
+        with patch('session_admin.is_builtin_admin', return_value=True):
+            response = await self.manager.start_imported(Request({
+                'names': ['imported'], 'reissue': False, 'close_others': True}))
+        self.assertEqual(response.status, 400)
+        self.assertIsNone(self.manager.task)
+
+    async def test_other_sessions_close_before_reissue_starts(self):
+        events = []
+        async def close_others(source, result):
+            events.append('close_others')
+            result['other_sessions_checked'] = True
+        async def replace(source, **options):
+            events.append('replace')
+        self.manager.close_other_sessions_before_reissue = AsyncMock(side_effect=close_others)
+        self.manager.replace = AsyncMock(side_effect=replace)
+        job = {'imported': True, 'running': True, 'results': {'imported': {}},
+               'done': 0, 'errors': 0, 'remaining': 1, 'needs_password': 0}
+        await self.manager.run(names=['imported'], imported_job=job, reissue=True,
+                               enable_2fa=False, close_others=True)
+        self.assertEqual(events, ['close_others', 'replace'])
 
     async def test_different_account_does_not_retire_source(self):
         factory=self.manager.factory

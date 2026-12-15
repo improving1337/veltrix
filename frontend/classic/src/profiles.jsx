@@ -333,7 +333,8 @@ function Profile({account,settings,reload,back,deleted}) {
         <Picker disabled={!editProfile} items={accountFlags} label="Метка" value={account.flag||'general'} onValueChange={flag=>apply(base+'/flag',{flag},'Метка сохранена')}/>
       </div>
       <dl className="mt-4 grid gap-2 text-sm sm:grid-cols-3">
-        {[['Источник',account.import_source||'None'],['Дата добавления (МСК)',moscow(account.added_at)],['Устройство',account.device]].map(([label,value])=>
+        {[['Источник',account.import_source||'None'],['Дата добавления (МСК)',moscow(account.added_at)],
+          ['Устройство',account.device],['Прокси Telegram',account.proxy]].map(([label,value])=>
           <div key={label} className="min-w-0"><dt className="text-muted-foreground">{label}</dt><dd className="break-words">{value||'—'}</dd></div>)}
       </dl>
     </Card>
@@ -341,6 +342,7 @@ function Profile({account,settings,reload,back,deleted}) {
     <Problem message={action.error||(view==='profile'&&details.error)}/>
     {feedback&&<p className="text-sm text-success-text" role="status">{feedback}</p>}
     {view==='profile'&&<>
+      {editProfile&&<ProfileProxy base={base} current={account.proxy} reload={reload}/>}
       {account.connected&&<section className="grid gap-4 xl:grid-cols-2">
         <Card title="Данные профиля">
           <form className="grid gap-3 sm:grid-cols-2" onSubmit={event=>{
@@ -375,6 +377,32 @@ function Profile({account,settings,reload,back,deleted}) {
     {view==='copy'&&editProfile&&<ProfileCopy base={base} settings={settings} reload={reload}/>}
     {view==='security'&&can('accounts.security')&&<Security account={account} reload={reload}/>}
   </>
+}
+
+function ProfileProxy({base,current,reload}) {
+  const [value,setValue]=useState('')
+  const [message,setMessage]=useState('')
+  const action=useAction()
+  return <Card title="Прокси Telegram" description="Новый адрес применяется ко всем подключениям аккаунта, включая перевыпуск и 2FA.">
+    <form className="grid gap-3" onSubmit={event=>{
+      event.preventDefault()
+      action.run(async()=>{
+        setMessage('')
+        const result=await post(base+'/proxy',{proxy:value.trim()})
+        setValue('')
+        await reload()
+        setMessage(result.connected?'Прокси сохранён, аккаунт переподключён.':
+          'Прокси сохранён, но аккаунт пока не подключился. Проверьте адрес и доступность прокси.')
+      })
+    }}>
+      <p className="break-all text-sm">Текущий: {current||'Не задан'}</p>
+      <Input label="Новый прокси" value={value} maxLength={512} required autoComplete="off"
+        placeholder="http://логин:пароль@хост:порт" onChange={event=>setValue(event.target.value)}/>
+      <FormActions><Button type="submit" disabled={action.busy||!value.trim()}>Сохранить и переподключить</Button></FormActions>
+      <Problem message={action.error}/>
+      {message&&<p role="status" className="text-sm text-muted-foreground">{message}</p>}
+    </form>
+  </Card>
 }
 
 function SessionLanguage({base,language,systemLanguage,reload}) {

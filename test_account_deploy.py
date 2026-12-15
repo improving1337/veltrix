@@ -16,6 +16,8 @@ from telethon import errors
 from account_deploy import AccountDeploy
 from panel_users import IDENTITY
 
+TEST_PROXY = 'http://proxyuser:password@127.0.0.1:3128'
+
 
 def session_bytes():
     with tempfile.TemporaryDirectory() as directory:
@@ -30,6 +32,7 @@ class FakeClient:
     def __init__(self, path, api_id, api_hash, **kwargs):
         assert api_id == 2040
         assert api_hash == 'b18441a1ff607e10a989891a5462e627'
+        assert kwargs['proxy'] == ('http', '127.0.0.1', 3128, True, 'proxyuser', 'password')
         Path(path + '.session').write_bytes(session_bytes())
         self.session = NS(close=lambda: None)
         self.connect = AsyncMock()
@@ -68,6 +71,8 @@ class DeployTests(unittest.IsolatedAsyncioTestCase):
         self.temp.cleanup()
 
     async def post(self, path, data):
+        if path == 'phone' and 'proxy' not in data:
+            data = {**data, 'proxy': TEST_PROXY}
         response = await self.http.post('/api/deploy/' + path, json=data)
         return response, await response.json()
 
@@ -84,6 +89,7 @@ class DeployTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(body['stage'], 'done')
         config = json.loads((self.root / 'Account/phone_1234.json').read_text())
         self.assertEqual(config['app_id'], 2040)
+        self.assertEqual(config['proxy'], TEST_PROXY)
         self.assertTrue((self.root / 'Session/phone_1234.session').exists())
         self.assertEqual(self.deploy.pending, {})
         self.connect.assert_awaited_once()
@@ -144,11 +150,13 @@ class DeployTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status, 200)
         self.assertFalse(self.deploy.pending)
 
-    async def upload(self, filename, content, *, params=None, device=None):
+    async def upload(self, filename, content, *, params=None, device=None, proxy=TEST_PROXY):
         form = FormData()
         form.add_field('file', content, filename=filename, content_type='application/octet-stream')
         if device is not None:
             form.add_field('device', json.dumps(device), filename=Path(filename).with_suffix('.json').name)
+        if proxy is not None:
+            form.add_field('proxy', proxy)
         response = await self.http.post('/api/deploy/session', data=form, params=params)
         return response, await response.json()
 
@@ -157,6 +165,7 @@ class DeployTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status, 200, body)
         config = json.loads((self.root / 'Account/sample.json').read_text())
         self.assertEqual(config['app_id'], 2040)
+        self.assertEqual(config['proxy'], TEST_PROXY)
         response, body = await self.upload('sample.session', session_bytes())
         self.assertEqual(response.status, 409)
 
@@ -179,6 +188,13 @@ class DeployTests(unittest.IsolatedAsyncioTestCase):
         response, body = await self.upload('bad.session', b'not sqlite')
         self.assertEqual(response.status, 400)
         self.assertEqual(list((self.root / 'Session').iterdir()), [])
+
+    async def test_proxy_required_for_phone_and_file_import(self):
+        response = await self.http.post('/api/deploy/phone', json={'phone': '+79991234567'})
+        self.assertEqual(response.status, 400)
+        response, _ = await self.upload('missing.session', session_bytes(), proxy=None)
+        self.assertEqual(response.status, 400)
+        self.assertFalse((self.root / 'Account/missing.json').exists())
 
     async def test_background_import_returns_saved_accounts_before_connection_finishes(self):
         release = asyncio.Event()

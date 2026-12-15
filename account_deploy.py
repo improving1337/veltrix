@@ -15,6 +15,7 @@ from pathlib import Path
 from aiohttp import web
 from telethon import TelegramClient, errors
 
+from account_proxy import parse_proxy
 from account_security import private_json
 from panel_users import is_builtin_admin
 
@@ -151,6 +152,11 @@ class AccountDeploy:
 
     async def send_code(self, request):
         data = await request.json()
+        try:
+            proxy_url = str(data.get("proxy") or "").strip()
+            proxy = parse_proxy(proxy_url)
+        except ValueError as exc:
+            return fail(str(exc))
         phone = re.sub(r"[\s()]", "", str(data.get("phone", "")))
         if re.fullmatch(r"[1-9][0-9]{6,14}", phone):
             phone = "+" + phone
@@ -167,12 +173,13 @@ class AccountDeploy:
             token = secrets.token_urlsafe(32)
             try:
                 client = self.client_factory(str(temporary / "account"), 2040, "b18441a1ff607e10a989891a5462e627",
-                                             flood_sleep_threshold=0)
+                                             flood_sleep_threshold=0, proxy=proxy)
             except Exception as exc:
                 shutil.rmtree(temporary, ignore_errors=True)
                 return self.error(exc)
             self.pending[token] = {"client": client, "directory": temporary, "phone": phone,
                                    "expires": self.clock() + 600, "stage": "code",
+                                   "proxy": proxy_url,
                                    "import_source": str(data.get("source") or "").strip()[:160]}
             try:
                 await self.request(client.connect())
@@ -247,7 +254,8 @@ class AccountDeploy:
         await self.request(client.disconnect())
         client.session.close()
         private_json(config, {"app_id": 2040, "app_hash": "b18441a1ff607e10a989891a5462e627", "phone": item["phone"],
-                              "import_source": item["import_source"], "added_at": time.time()}, exclusive=True)
+                              "import_source": item["import_source"], "proxy": item["proxy"],
+                              "added_at": time.time()}, exclusive=True)
         try:
             publish_session(item["directory"] / "account.session", session)
         except Exception:
@@ -294,6 +302,28 @@ class AccountDeploy:
                         if total > MAX_SESSION_BYTES:
                             return fail("Файл больше 15 МБ.", 413)
                         stream.write(chunk)
+                device = {}
+                proxy_url = None
+                companion = await reader.next()
+                while companion is not None:
+                    if companion.name == "proxy" and proxy_url is None:
+                        proxy_url = (await companion.text()).strip()
+                    elif companion.name == "device" and not zipped:
+                        if companion.filename != Path(filename).with_suffix(".json").name:
+                            return fail("Имя JSON должно совпадать с именем файла .session.")
+                        content = bytearray()
+                        while chunk := await companion.read_chunk():
+                            content.extend(chunk)
+                            if len(content) > MAX_DEVICE_JSON_BYTES:
+                                return fail("Файл JSON больше 16 КБ.", 413)
+                        device = parse_device_json(content)
+                    else:
+                        return fail("Некорректные поля импорта.")
+                    companion = await reader.next()
+                try:
+                    parse_proxy(proxy_url)
+                except ValueError as exc:
+                    return fail(str(exc))
                 if zipped:
                     try:
                         entries = await asyncio.to_thread(extract_session_archive, source, temporary)
@@ -304,17 +334,6 @@ class AccountDeploy:
                     except (zipfile.BadZipFile, RuntimeError, OSError, EOFError, zlib.error):
                         return fail("Не удалось прочитать ZIP. Проверьте формат и отсутствие пароля.")
                 else:
-                    device = {}
-                    companion = await reader.next()
-                    if companion is not None and companion.name == "device":
-                        if companion.filename != Path(filename).with_suffix(".json").name:
-                            return fail("Имя JSON должно совпадать с именем файла .session.")
-                        content = bytearray()
-                        while chunk := await companion.read_chunk():
-                            content.extend(chunk)
-                            if len(content) > MAX_DEVICE_JSON_BYTES:
-                                return fail("Файл JSON больше 16 КБ.", 413)
-                        device = parse_device_json(content)
                     entries = [(filename, source, None, device)]
 
                 items = []
@@ -323,7 +342,8 @@ class AccountDeploy:
                     if problem is None:
                         problem = self.save_uploaded_session(
                             entry_source, entry_name, manual_security=zipped or manual_security,
-                            import_source=request.query.get("source", "").strip()[:160], device=device)
+                            import_source=request.query.get("source", "").strip()[:160], device=device,
+                            proxy=proxy_url)
                     if problem:
                         message, status = problem
                         if len(entries) == 1:
@@ -381,7 +401,7 @@ class AccountDeploy:
             "elapsed": time.monotonic() - connection["started"],
         }, headers={"Cache-Control": "no-store"})
 
-    def save_uploaded_session(self, source, filename, *, manual_security, import_source="", device=None):
+    def save_uploaded_session(self, source, filename, *, manual_security, import_source="", device=None, proxy=None):
         name = Path(filename).stem
         session = self.directory / "Session" / filename
         config = self.directory / "Account" / (name + ".json")
@@ -397,7 +417,7 @@ class AccountDeploy:
         except (sqlite3.Error, ValueError):
             return "Это не авторизованный файл сессии Telethon (SQLite).", 400
         settings = {"app_id": 2040, "app_hash": "b18441a1ff607e10a989891a5462e627"}
-        settings.update(import_source=import_source, added_at=time.time(), **(device or {}))
+        settings.update(import_source=import_source, added_at=time.time(), proxy=proxy, **(device or {}))
         if manual_security:
             settings["automatic_security"] = False
         private_json(config, settings, exclusive=True)

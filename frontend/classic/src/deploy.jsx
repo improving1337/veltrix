@@ -3,6 +3,7 @@ import {useEffect,useEffectEvent,useState} from 'react'
 import {FileUp, Phone, Plus, Shield} from 'lucide-react'
 import {Button} from '@dashral/ui/components/button'
 import {Card} from '@dashral/ui/components/card'
+import {Dialog} from '@dashral/ui/components/dialog'
 import {Input} from '@dashral/ui/components/input'
 import SortableTable from './tables'
 import {api,durationClock,num,post,upload,useAction,useData,url} from './api'
@@ -14,6 +15,7 @@ export function Deploy({settings,reloadSettings,reloadAccounts}) {
   const phoneAllowed=can('upload.phone')
   const [phone,setPhone]=useState('')
   const [source,setSource]=useState('')
+  const [proxy,setProxy]=useState('')
   const [step,setStep]=useState('phone')
   const [token,setToken]=useState('')
   const [code,setCode]=useState('')
@@ -27,7 +29,7 @@ export function Deploy({settings,reloadSettings,reloadAccounts}) {
     action.run(async()=>{
       setMessage('')
       if(step==='phone'){
-        const response=await post('/api/deploy/phone',{phone:pasted??phone,source})
+        const response=await post('/api/deploy/phone',{phone:pasted??phone,source,proxy:proxy.trim()})
         setToken(response.token);setStep('code');setMessage('Код запрошен. Проверьте Telegram или SMS.')
         return
       }
@@ -72,6 +74,9 @@ export function Deploy({settings,reloadSettings,reloadAccounts}) {
         <form className="grid gap-4" onSubmit={event=>{event.preventDefault();submitLogin()}}>
           <Input label="Телефон" type="tel" name="phone" autoComplete="tel" placeholder="+79991234567" value={phone} onChange={event=>setPhone(event.target.value.replace(/[\s()]/g,''))} required disabled={step!=='phone'}/>
           {step==='phone'&&<Input label="Источник (необязательно)" value={source} maxLength={160} onChange={event=>setSource(event.target.value)}/>}
+          {step==='phone'&&<Input label="Прокси Telegram" value={proxy} maxLength={512} required
+            placeholder="http://логин:пароль@хост:порт" autoComplete="off"
+            onChange={event=>setProxy(event.target.value)}/>}
           {step==='code'&&<Input label="Код из Telegram" name="code" value={code} onChange={event=>setCode(event.target.value)} autoComplete="one-time-code" inputMode="numeric" required autoFocus/>}
           {step==='password'&&<Input label="Пароль 2FA" value={password} onChange={event=>setPassword(event.target.value)} type="password" autoComplete="current-password" required autoFocus/>}
           <FormActions>
@@ -126,16 +131,19 @@ function DeployPhonePrefix({current,reload}) {
 const importResultColumns=[
   {accessorKey:'phone',header:'Аккаунт',enableHiding:false,enableSorting:false},
   {accessorKey:'session',header:'Новая сессия',enableHiding:false,enableSorting:false},
+  {accessorKey:'otherSessions',header:'Другие сессии',enableHiding:false,enableSorting:false},
+  {accessorKey:'protection',header:'Защита',enableHiding:false,enableSorting:false},
   {accessorKey:'password',header:'Пароль 2FA',enableHiding:false,enableSorting:false},
 ]
 
 function DeployImport({reloadAccounts}) {
   const viewer=useViewer()
-  const confirm=useConfirm()
   const zipAllowed=viewer?.owner&&viewer?.username==='admin'
   const [files,setFiles]=useState([])
+  const [importOptions,setImportOptions]=useState(null)
   const [device,setDevice]=useState(null)
   const [source,setSource]=useState('')
+  const [proxy,setProxy]=useState('')
   const [parallel,setParallel]=useState('2')
   const [uploadErrors,setUploadErrors]=useState([])
   const [importRows,setImportRows]=useState([])
@@ -161,6 +169,16 @@ function DeployImport({reloadAccounts}) {
       session:resultJob.reissue
         ? result.new_session?'Новая':finished?'Ошибка':active?'В работе':'В очереди'
         : '—',
+      otherSessions:resultJob.close_others
+        ? result.other_sessions_error
+            ? result.other_sessions_closed?'Ошибка · завершено: '+result.other_sessions_closed:'Ошибка'
+          : result.other_sessions_checked
+            ? result.other_sessions_closed?'Завершено: '+result.other_sessions_closed:'Нет'
+            : finished?'Не выполнено':active?'В работе':'В очереди'
+        : '—',
+      protection:resultJob.protect_new
+        ? result.protected?'Да':result.protection_error?'Ошибка':finished?'Не выполнена':active?'В работе':'В очереди'
+        : '—',
       password:result.has_password?'Есть':finished||!resultJob.enable_2fa?'Нет':active?'В работе':'В очереди',
     }
   })
@@ -171,28 +189,18 @@ function DeployImport({reloadAccounts}) {
   function updateImportRow(id,changes) {
     setImportRows(rows=>rows.map(row=>row.id===id?{...row,...changes}:row))
   }
-  function importFiles() {
+  function importFiles(options={}) {
     return action.run(async()=>{
       setMessage('')
       setUploadErrors([])
       setConnectionProgress(null)
       setResultJobId(null)
       setResultJob(null)
-      setImportRows(files.map((file,id)=>({id,phone:file.name,session:'В очереди',password:'—'})))
-      const archiveImport=files.some(file=>/\.zip$/i.test(file.name))
-      const batch=files.length>1||archiveImport
-      const reissue=zipAllowed&&await confirm({
-        title:batch?'Перевыпустить сессии для всех новых аккаунтов?':'Перевыпустить сессию?',
-        text:'Действие начнётся после успешного импорта.',
-        label:batch?'Да, для всех':'Да',
-        cancelLabel:'Нет',
-      })
-      const enable2fa=zipAllowed&&await confirm({
-        title:batch?'Включить 2FA на новых аккаунтах?':'Включить 2FA на новом аккаунте?',
-        text:'Панель сохранит созданные пароли в профилях. Существующие пароли сохранятся.',
-        label:'Да',
-        cancelLabel:'Нет',
-      })
+      setImportRows(files.map((file,id)=>({id,phone:file.name,session:'В очереди',otherSessions:'—',protection:'—',password:'—'})))
+      const reissue=!!(zipAllowed&&options.reissue)
+      const enable2fa=!!(zipAllowed&&options.enable2fa)
+      const protectNew=!!(reissue&&options.protectNew)
+      const closeOthers=!!(reissue&&options.closeOthers)
       const params=new URLSearchParams({source:source.trim()})
       if(zipAllowed){
         params.set('manual_security','1')
@@ -205,7 +213,7 @@ function DeployImport({reloadAccounts}) {
       for (const [id,file] of files.entries()) {
         updateImportRow(id,{session:'Загружается'})
         try {
-          const result=await upload(uploadPath,file,{device})
+          const result=await upload(uploadPath,file,{device,proxy:proxy.trim()})
           const savedStatus=result.connection_id?'Сохранена, ждёт проверки':'Загружена'
           const firstImported=imported.length
           if (result.items) {
@@ -214,7 +222,7 @@ function DeployImport({reloadAccounts}) {
               if (item.error) failures.push(`${file.name} / ${item.filename} — ${item.error}`)
               else imported.push({account:item.account,id:rowId})
               return {id:rowId,phone:item.filename,account:item.account,
-                session:item.error?'Ошибка':savedStatus,password:'—'}
+                session:item.error?'Ошибка':savedStatus,otherSessions:'—',protection:'—',password:'—'}
             })
             setImportRows(rows=>rows.flatMap(row=>row.id===id?archiveRows:[row]))
           } else {
@@ -266,6 +274,8 @@ function DeployImport({reloadAccounts}) {
         names:imported.map(({account})=>account),
         reissue,
         enable_2fa:enable2fa,
+        protect_new:protectNew,
+        close_others:closeOthers,
       })
       if (result.skipped.length) {
         setUploadErrors([...failures,`Действие недоступно для аккаунтов: ${result.skipped.join(', ')}.`])
@@ -277,6 +287,9 @@ function DeployImport({reloadAccounts}) {
   return <Card title="Дополнительные способы импорта">
     <div className="grid gap-3">
       <Input label="Источник (необязательно)" value={source} maxLength={160} disabled={action.busy||running} onChange={event=>setSource(event.target.value)}/>
+      <Input label="Прокси Telegram" value={proxy} maxLength={512} required
+        placeholder="http://логин:пароль@хост:порт" autoComplete="off"
+        disabled={action.busy||running} onChange={event=>setProxy(event.target.value)}/>
       <details className="rounded-lg border border-divider p-3">
         <summary className="cursor-pointer text-sm font-medium">{zipAllowed?'Файл Telethon .session или ZIP':'Файл Telethon .session'}</summary>
         {zipAllowed&&<p className="mt-2 text-sm text-muted-foreground">Можно выбрать один или несколько ZIP. Панель импортирует файлы .session и прочитает сведения об устройстве из одноимённых JSON в тех же папках.</p>}
@@ -301,7 +314,9 @@ function DeployImport({reloadAccounts}) {
               action.setError(allowed?'':'Имя JSON должно совпадать с именем файла .session.')
               setDevice(allowed?file:null)
             }}/>}
-          <Button disabled={!files.length||action.busy} onClick={importFiles}><FileUp/>Импортировать</Button>
+          <Button disabled={!files.length||!proxy.trim()||action.busy} onClick={()=>zipAllowed
+            ? setImportOptions({reissue:false,enable2fa:false,protectNew:false,closeOthers:false})
+            : importFiles()}><FileUp/>Импортировать</Button>
         </div>
         {files.length>0&&<p className="mt-2 break-all text-sm text-muted-foreground">{files.map(file=>file.name).join(', ')}</p>}
       </details>
@@ -310,7 +325,7 @@ function DeployImport({reloadAccounts}) {
         <div className="mt-3 grid gap-3">
           <TextArea label="Ссылки, по одной на строку" rows={4} value={links} onChange={event=>setLinks(event.target.value)} placeholder="https://drive.google.com/file/d/.../view"/>
           <FormActions>
-            <Button disabled={!links.trim()||running||action.busy} onClick={()=>action.run(async()=>{await post('/api/upload/start',{links,source});await job.reload()})}>Скачать и добавить</Button>
+            <Button disabled={!links.trim()||!proxy.trim()||running||action.busy} onClick={()=>action.run(async()=>{await post('/api/upload/start',{links,source,proxy:proxy.trim()});await job.reload()})}>Скачать и добавить</Button>
             {running&&<Button variant="outline" color="destructive" disabled={action.busy} onClick={()=>action.run(async()=>{await post('/api/upload/stop');await job.reload()})}>Остановить</Button>}
           </FormActions>
           {state?.items?.length>0&&<SortableTable columns={columns} data={state.items} getRowId={row=>row.url}/>}
@@ -332,5 +347,48 @@ function DeployImport({reloadAccounts}) {
       {resultRows.length>0&&<SortableTable key={resultRows.length} columns={importResultColumns} data={resultRows}
         getRowId={row=>String(row.id)} pageSizes={[resultRows.length]} footer={false}/>}
     </div>
+    <Dialog open={!!importOptions} onOpenChange={open=>{if(!open)setImportOptions(null)}}
+      title="Действия после импорта"
+      description={files.length>1||files.some(file=>/\.zip$/i.test(file.name))
+        ? 'Выбранные действия выполнятся для всех успешно импортированных аккаунтов.'
+        : 'Выбранные действия выполнятся после успешного импорта сессии.'}
+      footer={<>
+        <Button type="button" variant="outline" onClick={()=>setImportOptions(null)}>Отмена</Button>
+        <Button type="button" onClick={()=>{const options=importOptions;setImportOptions(null);importFiles(options)}}>Начать импорт</Button>
+      </>}>
+      <div className="grid gap-2">
+        <div className="rounded-lg border border-divider px-3 py-2">
+          <Check checked={!!importOptions?.reissue} onChange={reissue=>setImportOptions(options=>({
+            ...options,reissue,protectNew:reissue&&options.protectNew,closeOthers:reissue&&options.closeOthers}))}>
+            <span className="grid gap-1"><span className="font-medium">Перевыпустить сессии</span>
+              <span className="text-muted-foreground">Создать новые независимые сессии после импорта.</span></span>
+          </Check>
+        </div>
+        <div className="rounded-lg border border-divider px-3 py-2">
+          <Check checked={!!importOptions?.enable2fa} onChange={enable2fa=>setImportOptions(options=>({...options,enable2fa}))}>
+            <span className="grid gap-1"><span className="font-medium">Включить 2FA</span>
+              <span className="text-muted-foreground">Созданные пароли сохранятся в профилях. Существующие пароли сохранятся.</span></span>
+          </Check>
+        </div>
+        <div className={importOptions?.reissue
+          ? 'rounded-lg border border-divider px-3 py-2'
+          : 'rounded-lg border border-divider px-3 py-2 opacity-60'}>
+          <Check checked={!!importOptions?.protectNew} disabled={!importOptions?.reissue}
+            onChange={protectNew=>setImportOptions(options=>({...options,protectNew}))}>
+            <span className="grid gap-1"><span className="font-medium">Защитить новую сессию</span>
+              <span className="text-muted-foreground">После проверки новой сессии завершить исходную импортированную сессию.</span></span>
+          </Check>
+        </div>
+        <div className={importOptions?.reissue
+          ? 'rounded-lg border border-divider px-3 py-2'
+          : 'rounded-lg border border-divider px-3 py-2 opacity-60'}>
+          <Check checked={!!importOptions?.closeOthers} disabled={!importOptions?.reissue}
+            onChange={closeOthers=>setImportOptions(options=>({...options,closeOthers}))}>
+            <span className="grid gap-1"><span className="font-medium">Завершить другие сессии перед перевыпуском</span>
+              <span className="text-muted-foreground">Сохранить текущие сессии панели и завершить остальные авторизации Telegram до создания новой.</span></span>
+          </Check>
+        </div>
+      </div>
+    </Dialog>
   </Card>
 }

@@ -45,6 +45,7 @@ import account_profile_manager
 import account_music_manager
 import account_activity
 import account_deploy
+import account_proxy
 import account_language
 import account_flags
 import message_photos
@@ -350,6 +351,7 @@ def ser_account(a):
             "session_owned": SESSION_ADMIN.owned(a) if SESSION_ADMIN else False,
             "import_source": getattr(a, "import_metadata", {}).get("import_source"),
             "added_at": getattr(a, "import_metadata", {}).get("added_at"),
+            "proxy": account_proxy.proxy_label(getattr(a, "proxy_url", None)),
             "device": (getattr(a, "device_options", {}).get("device_model")
                        or getattr(getattr(a.client, "_init_request", None), "device_model", None))}
 
@@ -673,13 +675,13 @@ def process_archive(path, stats, depth=0, *, allow_zip=True):
                 shutil.rmtree(tmp.parent, ignore_errors=True)
 
 
-def sort_incoming(*, allow_zip=True, import_source=None):
+def sort_incoming(*, allow_zip=True, import_source=None, proxy=None):
     """Разбирает папку Sorting. Возвращает статистику. Безопасно вызывать из потока."""
     with SORT_LOCK:
-        return _sort_incoming(allow_zip=allow_zip, import_source=import_source)
+        return _sort_incoming(allow_zip=allow_zip, import_source=import_source, proxy=proxy)
 
 
-def _sort_incoming(*, allow_zip=True, import_source=None):
+def _sort_incoming(*, allow_zip=True, import_source=None, proxy=None):
     for d in (SORTING_DIR, ACCOUNT_DIR, SESSION_DIR, TEMP_DIR):
         d.mkdir(exist_ok=True)
     st = new_stats()
@@ -712,7 +714,7 @@ def _sort_incoming(*, allow_zip=True, import_source=None):
                 settings = json.loads(config.read_text(encoding="utf-8-sig"))
             else:
                 settings = {"app_id": 2040, "app_hash": "b18441a1ff607e10a989891a5462e627"}
-            settings.update(import_source=import_source, added_at=time.time())
+            settings.update(import_source=import_source, added_at=time.time(), proxy=proxy)
             account_security.private_json(config, settings)
     print(f"[SORT] json: {st['json']}, session: {st['session']}, архивов: {st['archives']}, "
           f"уже подключены: {st['dup']}, не аккаунт-json: {st['bad']}, удалено лишнего: {st['junk']}, "
@@ -750,9 +752,12 @@ def load_accounts():
             continue
         device = account_deploy.device_options(cfg)
         extra = {**device, **{key: str(cfg[key]) for key in ("lang_code", "system_lang_code") if cfg.get(key)}}
+        proxy_url = cfg.get("proxy")
         if PANEL_PREFERENCES is not None:
             extra.update(PANEL_PREFERENCES.telegram_language_options())
         try:
+            if proxy_url:
+                extra["proxy"] = account_proxy.parse_proxy(proxy_url)
             client = account_activity.TrackedTelegramClient(str(SESSION_DIR / name), app_id, app_hash,
                                                             flood_sleep_threshold=0, entity_cache_limit=1000, **extra)
             client.activity = ACCOUNT_ACTIVITY
@@ -760,6 +765,7 @@ def load_accounts():
             client.issue_handler = record_runtime_account_issue
             acc = Account(name, client, automatic_security=cfg.get("automatic_security") is not False)
             acc.device_options = device
+            acc.proxy_url = proxy_url
             acc.import_metadata = {key: cfg[key] for key in ("import_source", "added_at") if key in cfg}
             acc.automatic_2fa = cfg.get("automatic_2fa") is not False
         except Exception as exc:
@@ -1331,6 +1337,35 @@ async def api_account_flag(request):
     except ValueError as exc:
         fail(str(exc))
     return web.json_response({"flags": {key: flag_for(key) for key in ACCOUNTS}})
+
+
+async def api_account_proxy(request):
+    name = request.match_info["acc"]
+    acc = ACCOUNTS.get(name)
+    if acc is None:
+        fail("Аккаунт не найден", web.HTTPNotFound)
+    data = await request.json()
+    try:
+        proxy_url = data.get("proxy", "").strip() if isinstance(data, dict) else None
+        proxy = account_proxy.parse_proxy(proxy_url)
+    except (ValueError, AttributeError) as exc:
+        fail(str(exc) if isinstance(exc, ValueError) else "Укажите адрес прокси")
+    async with SECURITY.lock:
+        if acc.connecting:
+            fail("Дождитесь завершения подключения аккаунта", web.HTTPConflict)
+        try:
+            await asyncio.wait_for(acc.client.disconnect(), 10)
+        except Exception:
+            fail("Не удалось отключить старое соединение", web.HTTPServiceUnavailable)
+        acc.me = None
+        config = ACCOUNT_DIR / f"{name}.json"
+        settings = account_security.read_json(config)
+        settings["proxy"] = proxy_url
+        account_security.private_json(config, settings)
+        acc.client.set_proxy(proxy)
+        acc.proxy_url = proxy_url
+        connected = await connect_account(acc)
+    return web.json_response({"proxy": account_proxy.proxy_label(proxy_url), "connected": connected})
 
 
 async def api_delete_account(request):
@@ -3067,7 +3102,7 @@ async def connect_new_accounts(*, max_parallel=4, on_attempt=None):
     return len(new), ok
 
 
-async def run_upload_job(job, *, allow_zip, import_source=""):
+async def run_upload_job(job, *, allow_zip, import_source="", proxy=None):
     try:
         for it in job["items"]:
             if it["state"] != "queue":
@@ -3081,7 +3116,8 @@ async def run_upload_job(job, *, allow_zip, import_source=""):
                 files = await asyncio.to_thread(download_one, it["url"], tmp)
                 it["note"] = "разбираю архив…"
                 move_to_sorting(files, tmp)
-                st = await asyncio.to_thread(sort_incoming, allow_zip=allow_zip, import_source=import_source)
+                st = await asyncio.to_thread(sort_incoming, allow_zip=allow_zip,
+                                             import_source=import_source, proxy=proxy)
                 job["totals"]["json"] += st["json"]
                 job["totals"]["session"] += st["session"]
                 if st["errors"]:
@@ -3123,6 +3159,11 @@ def upload_job_view():
 async def api_upload_start(request):
     global UPLOAD_TASK
     data = await request.json()
+    try:
+        proxy_url = str(data.get("proxy") or "").strip()
+        account_proxy.parse_proxy(proxy_url)
+    except ValueError as exc:
+        fail(str(exc))
     if UPLOAD_JOB.get("status") == "running":
         fail("Загрузка уже выполняется")
     items, seen = [], set()
@@ -3146,7 +3187,8 @@ async def api_upload_start(request):
     UPLOAD_JOB.update(status="running", stop=False, error="", items=items,
                       totals={"json": 0, "session": 0, "new": 0, "online": 0})
     UPLOAD_TASK = asyncio.create_task(run_upload_job(UPLOAD_JOB, allow_zip=panel_users.is_builtin_admin(request),
-                                                     import_source=str(data.get("source") or "").strip()[:160]))
+                                                     import_source=str(data.get("source") or "").strip()[:160],
+                                                     proxy=proxy_url))
     return web.json_response({"job": upload_job_view()})
 
 
@@ -3526,6 +3568,7 @@ async def main():
         web.post("/api/accounts/delete-unauthorized", api_delete_unauthorized_accounts),
         web.post("/api/accounts/delete-frozen", api_delete_frozen_accounts),
         web.post("/api/accounts/{acc}/flag", api_account_flag),
+        web.post("/api/accounts/{acc}/proxy", api_account_proxy),
         web.get("/api/accounts/{acc}/avatar", api_my_avatar),
         web.get("/api/accounts/{acc}/profile-photos", api_account_photos),
         web.get("/api/accounts/{acc}/music", api_account_music),

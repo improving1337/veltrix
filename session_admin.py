@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 from aiohttp import web
 from telethon import TelegramClient, functions, errors
 from account_language import SessionLanguages, session_language, session_system_language
+from account_proxy import parse_proxy
 from account_security import private_json, read_json
 from account_deploy import publish_session
 from panel_users import access, is_builtin_admin
@@ -142,7 +143,48 @@ class SessionAdmin:
             item['client'].session.close()
             shutil.rmtree(item['directory'], ignore_errors=True)
 
-    async def replace(self, source, *, force=False, automatic_2fa=None):
+    async def close_other_sessions_before_reissue(self, source, result):
+        """Keep current panel sessions for this Telegram ID and revoke the others."""
+        identity = str(source.me.id)
+        preserved = set()
+        source_authorizations = None
+        for account in list(self.accounts().values()):
+            me = getattr(account, 'me', None)
+            known_id = str(me.id) if me else self.records.get(account.name, {}).get('telegram_id')
+            if known_id != identity:
+                continue
+            if not account.client.is_connected():
+                raise RuntimeError('PanelSessionUnavailable')
+            for attempt in range(3):
+                authorizations = (await self.call(account.client(
+                    functions.account.GetAuthorizationsRequest()))).authorizations
+                current = [auth.hash for auth in authorizations if auth.current]
+                if len(current) == 1:
+                    preserved.add(current[0])
+                    if account is source:
+                        source_authorizations = authorizations
+                    break
+                if attempt < 2:
+                    await asyncio.sleep(1)
+            else:
+                raise RuntimeError('CurrentAuthorizationMissing')
+        if source_authorizations is None:
+            raise RuntimeError('CurrentAuthorizationMissing')
+        to_close = [auth.hash for auth in source_authorizations
+                    if not auth.current and auth.hash not in preserved]
+        for authorization_hash in to_close:
+            if not await self.call(source.client(
+                    functions.account.ResetAuthorizationRequest(hash=authorization_hash))):
+                raise RuntimeError('ResetNotConfirmed')
+            result['other_sessions_closed'] += 1
+        remaining = (await self.call(source.client(
+            functions.account.GetAuthorizationsRequest()))).authorizations
+        if not any(auth.current for auth in remaining) or any(
+                not auth.current and auth.hash not in preserved for auth in remaining):
+            raise RuntimeError('ResetNotConfirmed')
+        result['other_sessions_checked'] = True
+
+    async def replace(self, source, *, force=False, automatic_2fa=None, protect_new=False):
         if (self.owned(source) and not force) or source.me is None:
             return
         record = self.records.setdefault(source.name, {'received_at': time.time()})
@@ -157,8 +199,11 @@ class SessionAdmin:
             item['result'] = self.job['results'].get(source.name)
         if automatic_2fa is not None:
             item['automatic_2fa'] = automatic_2fa
+        item['protect_new'] = protect_new
         try:
+            proxy_url = getattr(source, 'proxy_url', None)
             client = self.factory(str(directory/'new'), 2040, 'b18441a1ff607e10a989891a5462e627', flood_sleep_threshold=0,
+                                  **({'proxy': parse_proxy(proxy_url)} if proxy_url else {}),
                                   **getattr(source, 'device_options', {}))
             item['client'] = client
             me = await self.call(source.client.get_me())
@@ -233,6 +278,8 @@ class SessionAdmin:
         settings = {'app_id': 2040, 'app_hash': 'b18441a1ff607e10a989891a5462e627'}
         settings.update(getattr(source, 'import_metadata', {}))
         settings.update(getattr(source, 'device_options', {}))
+        if proxy_url := getattr(source, 'proxy_url', None):
+            settings['proxy'] = proxy_url
         if 'automatic_2fa' in item:
             settings['automatic_2fa'] = item['automatic_2fa']
         if language := session_language(source):
@@ -252,16 +299,30 @@ class SessionAdmin:
             self.save()
             return
         self.mark_owned(new)
+        if item.get('result') is not None:
+            item['result']['new_session'] = True
+        if item.get('protect_new'):
+            try:
+                if not await self.call(source.client.log_out()):
+                    raise RuntimeError('LogoutNotConfirmed')
+            except Exception as exc:
+                if item.get('result') is not None:
+                    item['result']['protection_error'] = type(exc).__name__
+                self.records[new.name]['status'] = 'Новая сессия работает; завершение исходной сессии не подтверждено'
+                self.save()
+                raise
+            if item.get('result') is not None:
+                item['result']['protected'] = True
         await self.retire(source)
-        self.records[new.name]['status'] = 'Новая сессия работает; отзыв старых контролируется фоновой защитой'
+        self.records[new.name]['status'] = ('Новая сессия работает; исходная завершена' if item.get('protect_new')
+                                            else 'Новая сессия работает; отзыв старых контролируется фоновой защитой')
         self.save()
         # Reset attempts use the new client only, obeying Telegram's fresh-session restriction.
         self.security.state.setdefault('accounts', {}).pop(new.name, None)
         self.security.save()
-        if item.get('result') is not None:
-            item['result']['new_session'] = True
 
-    async def run(self, name=None, *, force=False, names=None, imported_job=None, reissue=True, enable_2fa=None):
+    async def run(self, name=None, *, force=False, names=None, imported_job=None, reissue=True, enable_2fa=None,
+                  protect_new=False, close_others=False):
         self.job = imported_job if imported_job is not None else {
             'running': True, 'done': 0, 'errors': 0, 'account': name}
         try:
@@ -297,9 +358,18 @@ class SessionAdmin:
                                 self.job['results'][source.name]['has_password'] = bool(
                                     self.security.passwords.get(str(source.me.id), {}).get('password'))
                             if reissue:
+                                if close_others:
+                                    self.job['activity'] = f'Проверяю другие сессии для {source.name}.'
+                                    result = self.job['results'][source.name]
+                                    try:
+                                        await self.close_other_sessions_before_reissue(source, result)
+                                    except Exception as exc:
+                                        result['other_sessions_error'] = type(exc).__name__
+                                        raise
                                 self.job['activity'] = f'Запрашиваю код для {source.name}.'
                                 await self.replace(source, force=True,
-                                                   automatic_2fa=None if enable_2fa is None else False)
+                                                   automatic_2fa=None if enable_2fa is None else False,
+                                                   protect_new=protect_new)
                                 if source.name in self.pending:
                                     self.job['needs_password'] += 1
                         elif force:
@@ -371,7 +441,11 @@ class SessionAdmin:
             return web.json_response({'error': 'Укажите импортированные аккаунты'}, status=400)
         reissue = data.get('reissue', True)
         enable_2fa = data.get('enable_2fa')
-        if type(reissue) is not bool or ('enable_2fa' in data and type(enable_2fa) is not bool):
+        protect_new = data.get('protect_new', False)
+        close_others = data.get('close_others', False)
+        if (type(reissue) is not bool or ('enable_2fa' in data and type(enable_2fa) is not bool)
+                or type(protect_new) is not bool or type(close_others) is not bool
+                or ((protect_new or close_others) and not reissue)):
             return web.json_response({'error': 'Некорректный выбор действий'}, status=400)
         async with self.lock:
             if self.task and not self.task.done():
@@ -385,6 +459,9 @@ class SessionAdmin:
                 identity = str(me.id) if me else record.get('telegram_id')
                 results[name] = {'phone': getattr(me, 'phone', None) or record.get('phone') or '',
                                  'new_session': False, 'processed': False,
+                                 'protected': False, 'protection_error': '',
+                                 'other_sessions_checked': False, 'other_sessions_closed': 0,
+                                 'other_sessions_error': '',
                                  'has_password': bool(self.security.passwords.get(identity, {}).get('password'))}
                 if account is None or getattr(account, 'automatic_security', True) or not account.me or name in self.pending:
                     skipped.append(name)
@@ -394,11 +471,13 @@ class SessionAdmin:
             imported_job = {'id': uuid.uuid4().hex, 'imported': True, 'running': bool(eligible),
                             'remaining': len(eligible), 'activity': '', 'done': 0, 'errors': 0,
                             'needs_password': 0, 'reissue': reissue, 'enable_2fa': enable_2fa,
+                            'protect_new': protect_new, 'close_others': close_others,
                             'account': None, 'current': None, 'results': results}
             self.job = imported_job
             if eligible:
                 self.task = asyncio.create_task(self.run(
-                    force=True, names=eligible, imported_job=imported_job, reissue=reissue, enable_2fa=enable_2fa))
+                    force=True, names=eligible, imported_job=imported_job, reissue=reissue, enable_2fa=enable_2fa,
+                    protect_new=protect_new, close_others=close_others))
         return web.json_response({'id': imported_job['id'], 'queued': len(eligible), 'skipped': skipped})
 
     async def imported_progress(self, request):

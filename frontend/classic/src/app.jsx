@@ -45,6 +45,7 @@ function route() {
 }
 function App() {
   const [{page,parameters},setRoute]=useState(route)
+  const [deployVisited,setDeployVisited]=useState(false)
   const viewer=useData('/api/me',8000)
   const who=viewer.data
   const hasTab=id=>!!(who?.owner||who?.tabs?.includes(id))
@@ -93,6 +94,7 @@ function App() {
     (['users','settings','overview','cs3bet'].includes(id)||!settings?.hidden_tabs?.includes(id)))
   const profileLink=page==='accounts'&&parameters.account&&can('accounts.view')
   const current=profileLink||available.includes(page)?page:available[0]
+  useEffect(()=>{if(current==='upload')setDeployVisited(true)},[current])
   useEffect(()=>{document.title=current?labels[current]+' — Veltrix':'Veltrix'},[current])
   const readable={
     freezes:can('accounts.view'),overview:can('overview.view'),accounts:can('accounts.view')||can('accounts.sessions')||can('accounts.security'),
@@ -107,7 +109,6 @@ function App() {
     overview:<Overview navigate={navigate}/>,
     freezes:<FreezeReport navigate={navigate} accounts={items} reload={accounts.reload}/>,
     accounts:<Profiles key={JSON.stringify(parameters)} navigate={navigate} parameters={parameters} settings={settings} query={accounts}/>,
-    upload:<Deploy settings={settings} reloadSettings={preferences.reload} reloadAccounts={accounts.reload}/>,
     messages:<Inbox accounts={items} inbox={inbox} russianOnly={!!settings?.inbox_russian_only}/>,
     orders:<Orders key={parameters.job||''} initialSelection={parameters.job}/>,
     automatic:<Autopilot/>,
@@ -120,7 +121,14 @@ function App() {
   if(!who)return viewer.error?<Problem message={viewer.error}/>:<Loading/>
   return <AccessContext.Provider value={who}>
     <Shell page={current} navigate={navigate} unread={inboxEnabled?inbox.data?.unread||0:0} available={available} username={who.username}>
-      <Suspense fallback={<Loading/>}>{current&&readable[current]?screens[current]:<Empty>В этом разделе нет доступных действий.</Empty>}</Suspense>
+      <Suspense fallback={<Loading/>}>
+        {current==='upload'&&readable.upload?null:current&&readable[current]?screens[current]:<Empty>В этом разделе нет доступных действий.</Empty>}
+      </Suspense>
+      <Suspense fallback={current==='upload'?<Loading/>:null}>
+        {(deployVisited||current==='upload')&&readable.upload&&<div hidden={current!=='upload'}>
+          <Deploy settings={settings} reloadSettings={preferences.reload} reloadAccounts={accounts.reload}/>
+        </div>}
+      </Suspense>
       {can('accounts.edit')&&<AccountNotices query={accounts}/>}
     </Shell>
   </AccessContext.Provider>

@@ -144,7 +144,7 @@ def allowed(request, user):
             return user.can("accounts.view")
         return user.can("accounts.edit") if tail[0] in {
             "apply-template", "profile-copy", "flag", "avatar", "music", "profile-photos",
-            "profile", "spam-status", "open", "open-bio", "last-seen",
+            "profile", "proxy", "spam-status", "open", "open-bio", "last-seen",
         } else False
     if path.startswith("/api/template/"):
         return user.can("accounts.edit")
