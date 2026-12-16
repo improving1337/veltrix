@@ -5,6 +5,7 @@
 
 Префиксы API: /api/reactions, /api/views, /api/reposts
 """
+import asyncio
 import random
 import re
 
@@ -32,6 +33,8 @@ def parse_post_link(link):
 
 def explain(e):
     n = type(e).__name__
+    if n == "ValueError" and str(e).startswith('No user has "') and str(e).endswith('" as username'):
+        return "err", "Telegram не нашёл канал по username для этого аккаунта"
     if n == "FloodWaitError":
         return "err", f"FloodWait: подождать {getattr(e, 'seconds', '?')} сек"
     if n == "ReactionInvalidError":
@@ -41,6 +44,17 @@ def explain(e):
     if n in ("UsernameNotOccupiedError", "UsernameInvalidError"):
         return "err", "канал не найден"
     return "err", f"{n}: {e}"[:200]
+
+
+async def resolve_post_channel(client, channel):
+    """Retry a per-session username lookup before marking the post unavailable."""
+    try:
+        return await client.get_entity(channel)
+    except ValueError as exc:
+        if not (str(exc).startswith('No user has "') and str(exc).endswith('" as username')):
+            raise
+        await asyncio.sleep(1)
+        return await client.get_entity(channel)
 
 
 class PostBase(ChannelJoiner):
@@ -53,7 +67,7 @@ class PostBase(ChannelJoiner):
         """Проверяем, что пост существует; возвращаем «канал · пост N»."""
         channel, mid = key
         try:
-            ent = await client.get_entity(channel)
+            ent = await resolve_post_channel(client, channel)
             msg = await client.get_messages(ent, ids=mid)
         except Exception as e:
             n = type(e).__name__
@@ -81,7 +95,7 @@ class ReactionJoiner(PostBase):
         if emoji == "random":
             emoji = random.choice(REACTIONS)
         try:
-            ent = await client.get_entity(channel)
+            ent = await resolve_post_channel(client, channel)
             if await plan_options.wait_before_action(extra):
                 return "skip", "остановлено"
             await client(SendReactionRequest(peer=ent, msg_id=mid, reaction=[ReactionEmoji(emoticon=emoji)]))
@@ -96,7 +110,7 @@ class ViewsJoiner(PostBase):
         from telethon.tl.functions.messages import GetMessagesViewsRequest
         channel, mid = key
         try:
-            ent = await client.get_entity(channel)
+            ent = await resolve_post_channel(client, channel)
             if await plan_options.wait_before_action(extra):
                 return "skip", "остановлено"
             r = await client(GetMessagesViewsRequest(peer=ent, id=[mid], increment=True))
