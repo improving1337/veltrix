@@ -1,7 +1,7 @@
 import {useCan} from './access'
 import {useEffect,useMemo,useState} from 'react'
 import {createPortal} from 'react-dom'
-import {ArrowLeft, Camera, Plus, RefreshCw, Shield, Trash2, Users} from 'lucide-react'
+import {ArrowLeft, Camera, Pencil, Plus, RefreshCw, Shield, Trash2, Users} from 'lucide-react'
 import {Badge} from '@dashral/ui/components/badge'
 import {Button} from '@dashral/ui/components/button'
 import {Card} from '@dashral/ui/components/card'
@@ -130,9 +130,15 @@ function Bulk({table,reload,actionsHost}) {
 
 export function FreezeReport({navigate,accounts,reload}) {
   const [selection,setSelection]=useState(null)
+  const [editingSource,setEditingSource]=useState(null)
+  const [newSource,setNewSource]=useState('')
+  const action=useAction()
+  const can=useCan()
+  const canEdit=can('accounts.edit')
   const report=useData('/api/freeze-report',30000)
   const [byAction,setByAction]=useState(false)
   const sources=report.data?.sources||[]
+  const hiddenSources=report.data?.hidden_sources||[]
   const actions=report.data?.actions||[]
   const total=actions.reduce((sum,row)=>sum+row.count,0)
   const percent=(count,base)=>base?(count/base).toLocaleString('ru-RU',{style:'percent',maximumFractionDigits:2}):'—'
@@ -141,23 +147,57 @@ export function FreezeReport({navigate,accounts,reload}) {
   const profiles=new Map(accounts.map(account=>[account.name,account]))
   function countColumn(key,header) {
     return {accessorKey:key,header,cell:({row,getValue})=>
-      <button type="button" className="cursor-pointer font-medium text-primary-text underline underline-offset-4"
+      <button type="button" className="cursor-pointer text-foreground hover:text-foreground"
         aria-label={header+' · '+row.original.source+' · '+getValue()}
         onClick={()=>setSelection({key,header,source:row.original.source})}>{getValue()}</button>}
+  }
+  function hideSource(source,hidden) {
+    action.run(async()=>{
+      await post('/api/freeze-report/source/hide',{source,hidden})
+      await report.reload()
+    })
   }
   const columns=byAction?[
     {accessorKey:'label',header:'Действие'},
     {accessorKey:'count',header:'Аккаунтов'},
     {id:'share',header:'Доля заморозок',accessorFn:row=>row.count/total,cell:({row})=>percent(row.original.count,total)},
   ]:[
-    {accessorKey:'source',header:'Источник'},
+    {accessorKey:'source',header:'Источник',cell:({row})=><div className="flex items-center gap-1">
+      <span className="min-w-0 break-all">{row.original.source}</span>
+      {canEdit&&<Button type="button" variant="ghost" color="neutral" size="icon-sm"
+        aria-label={'Изменить источник '+row.original.source} title="Изменить источник"
+        onClick={()=>{setEditingSource(row.original.source);setNewSource(row.original.source==='None'?'':row.original.source)}}>
+        <Pencil className="size-3.5"/>
+      </Button>}
+    </div>},
     countColumn('total','Учтено'),
     countColumn('frozen','Заморожено'),
     countColumn('lost','Слетевшие сессии'),
+    {accessorKey:'first_added',header:'Первый аккаунт добавлен',cell:({row})=>moscow(row.original.first_added)},
     {id:'rate',header:'Доля у источника',accessorFn:row=>row.frozen/row.total,cell:({row})=>percent(row.original.frozen,row.original.total)},
+    ...(canEdit?[{id:'hide',header:'',enableSorting:false,cell:({row})=>
+      <Button type="button" variant="ghost" color="neutral" size="icon-sm" disabled={action.busy}
+        aria-label={'Скрыть источник '+row.original.source} title="Скрыть источник из таблицы"
+        onClick={()=>hideSource(row.original.source,true)}><Trash2 className="size-4"/></Button> }]:[]),
   ]
   return <>
     <PageHeader title="Заморозки"/>
+    {editingSource!==null&&<Dialog open title="Изменить источник"
+      onOpenChange={open=>{if(!open&&!action.busy)setEditingSource(null)}}
+      form={{onSubmit:event=>{
+        event.preventDefault()
+        action.run(async()=>{
+          await post('/api/freeze-report/source/rename',{source:editingSource,new_source:newSource.trim()})
+          setEditingSource(null)
+          setSelection(null)
+          await Promise.all([report.reload(),reload()])
+        })
+      }}}
+      footer={<Button type="submit" disabled={action.busy||!newSource.trim()||newSource.trim()===editingSource}>Сохранить</Button>}>
+      <Input label="Название источника" value={newSource} maxLength={160} required autoFocus
+        onChange={event=>setNewSource(event.target.value)}/>
+      <Problem message={action.error}/>
+    </Dialog>}
     {selection&&<Dialog open size="lg" title={selection.header+' · '+members.length} description={selection.source}
       onOpenChange={open=>{if(!open)setSelection(null)}}>
       <div className="max-h-[60vh] divide-y divide-divider overflow-y-auto">
@@ -183,13 +223,19 @@ export function FreezeReport({navigate,accounts,reload}) {
       <Button variant={byAction?'outline':'solid'} onClick={()=>setByAction(false)}>По источникам</Button>
       <Button variant={byAction?'solid':'outline'} onClick={()=>setByAction(true)}>Последнее действие перед заморозкой</Button>
     </FormActions>
-    <Problem message={report.error}/>
+    <Problem message={report.error||action.error}/>
     <Card title={byAction?`Заморожено аккаунтов · ${total}`:'Источники'} description={byAction?
       'Последнее успешное действие Telethon до начала заморозки или её обнаружения, если время начала неизвестно. Совпадение по времени не устанавливает причину.':
       'Учитываются первые обнаруженные заморозки и потери авторизации, включая удалённые профили. Нажмите на число, чтобы открыть список. None означает неизвестный источник.'}>
       {report.data?<SortableTable key={String(byAction)} columns={columns} data={byAction?actions:sources}
+        pageSizes={byAction?undefined:[20,50,100]}
         getRowId={row=>row.label??row.source}/>:!report.error&&<Loading/>}
     </Card>
+    {!byAction&&hiddenSources.length>0&&<Card title="Скрытые источники" description="Скрытие влияет только на таблицу источников. Данные аккаунтов сохраняются.">
+      <div className="flex flex-wrap gap-2">{hiddenSources.map(source=>
+        <Button key={source} type="button" variant="outline" disabled={action.busy}
+          onClick={()=>hideSource(source,false)}>Вернуть: {source}</Button>)}</div>
+    </Card>}
   </>
 }
 

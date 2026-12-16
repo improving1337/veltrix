@@ -37,6 +37,9 @@ class AccountActivity:
             CREATE TABLE IF NOT EXISTS freeze_accounts (
                 identity TEXT PRIMARY KEY, source TEXT, added REAL, detected REAL, since REAL
             );
+            CREATE TABLE IF NOT EXISTS hidden_freeze_sources (
+                source TEXT PRIMARY KEY
+            );
             CREATE TABLE IF NOT EXISTS report_sessions (
                 session_key TEXT PRIMARY KEY, identity TEXT, name TEXT, lost REAL
             );
@@ -122,15 +125,22 @@ class AccountActivity:
 
     def freeze_report(self):
         groups = {}
-        for identity, source, detected, lost, name in self.db.execute("""
-            SELECT f.identity, f.source, f.detected, min(s.lost), min(s.name)
+        hidden = {source for source, in self.db.execute(
+            "SELECT source FROM hidden_freeze_sources")}
+        for identity, source, added, detected, lost, name in self.db.execute("""
+            SELECT f.identity, f.source, f.added, f.detected, min(s.lost), min(s.name)
             FROM freeze_accounts f LEFT JOIN report_sessions s ON s.identity = f.identity
             GROUP BY f.identity ORDER BY f.source, f.identity
         """):
-            group = groups.setdefault(source, dict(source=source, total=0, frozen=0, lost=0, members=[]))
+            if source in hidden:
+                continue
+            group = groups.setdefault(source, dict(
+                source=source, total=0, frozen=0, lost=0, first_added=None, members=[]))
             group["total"] += 1
             group["frozen"] += int(detected is not None)
             group["lost"] += int(lost is not None)
+            if added is not None and (group["first_added"] is None or added < group["first_added"]):
+                group["first_added"] = added
             group["members"].append(dict(identity=identity, name=name, frozen=detected, lost=lost))
         sources = sorted(groups.values(), key=lambda group: -group["frozen"])
         actions = Counter()
@@ -140,9 +150,30 @@ class AccountActivity:
             FROM freeze_accounts f WHERE detected IS NOT NULL
         """):
             actions[label or "Нет данных"] += 1
-        return {"sources": sources, "actions": [
+        return {"sources": sources, "hidden_sources": sorted(hidden), "actions": [
             {"label": label, "count": count} for label, count in actions.most_common()
         ]}
+
+    def rename_source(self, old, new):
+        if not isinstance(old, str) or not isinstance(new, str) or not new.strip() or len(new) > 160:
+            raise ValueError("Укажите новое название источника до 160 символов")
+        new = new.strip()
+        if not self.db.execute("SELECT 1 FROM freeze_accounts WHERE source = ?", (old,)).fetchone():
+            raise ValueError("Источник не найден")
+        with self.db:
+            self.db.execute("UPDATE freeze_accounts SET source = ? WHERE source = ?", (new, old))
+        return new
+
+    def set_source_hidden(self, source, hidden):
+        if not isinstance(source, str) or type(hidden) is not bool:
+            raise ValueError("Некорректный выбор источника")
+        with self.db:
+            if hidden:
+                if not self.db.execute("SELECT 1 FROM freeze_accounts WHERE source = ?", (source,)).fetchone():
+                    raise ValueError("Источник не найден")
+                self.db.execute("INSERT OR IGNORE INTO hidden_freeze_sources(source) VALUES (?)", (source,))
+            else:
+                self.db.execute("DELETE FROM hidden_freeze_sources WHERE source = ?", (source,))
 
     def count(self, name, **counts):
         day = datetime.now(MOSCOW).date().isoformat()

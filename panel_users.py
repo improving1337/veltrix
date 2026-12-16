@@ -108,6 +108,8 @@ def allowed(request, user):
         return user.can("upload.settings")
     if path == "/api/freeze-report":
         return read and user.can("accounts.view")
+    if path.startswith("/api/freeze-report/source/"):
+        return request.method == "POST" and user.can("accounts.edit")
     if path == "/api/accounts":
         return read and user.account_list()
     if path == "/api/account-notices/ack":

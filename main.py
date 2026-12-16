@@ -1305,6 +1305,39 @@ async def api_freeze_report(request):
     return web.json_response(report)
 
 
+async def api_freeze_source_rename(request):
+    data = await request.json()
+    if not isinstance(data, dict):
+        fail("Некорректный запрос")
+    old, new = data.get("source"), data.get("new_source")
+    async with SECURITY.lock:
+        try:
+            renamed = ACCOUNT_ACTIVITY.rename_source(old, new)
+        except ValueError as exc:
+            fail(str(exc))
+        for acc in ACCOUNTS.values():
+            metadata = getattr(acc, "import_metadata", {})
+            if (str(metadata.get("import_source") or "").strip() or "None") != old:
+                continue
+            config = ACCOUNT_DIR / f"{acc.name}.json"
+            settings = account_security.read_json(config)
+            settings["import_source"] = renamed
+            account_security.private_json(config, settings)
+            metadata["import_source"] = renamed
+    return web.json_response({"source": renamed})
+
+
+async def api_freeze_source_hide(request):
+    data = await request.json()
+    if not isinstance(data, dict):
+        fail("Некорректный запрос")
+    try:
+        ACCOUNT_ACTIVITY.set_source_hidden(data.get("source"), data.get("hidden"))
+    except ValueError as exc:
+        fail(str(exc))
+    return web.json_response({"ok": True})
+
+
 async def api_accounts(request):
     user = panel_users.access(request)
     if not user.can("accounts.view"):
@@ -3557,6 +3590,8 @@ async def main():
         web.get("/", index),
         web.get("/api/accounts", api_accounts),
         web.get("/api/freeze-report", api_freeze_report),
+        web.post("/api/freeze-report/source/rename", api_freeze_source_rename),
+        web.post("/api/freeze-report/source/hide", api_freeze_source_hide),
         web.post("/api/account-notices/ack", api_ack_account_notices),
         web.get("/api/accounts/{acc}/activity", api_account_activity),
         web.post("/api/accounts/{acc}/language", api_account_language),

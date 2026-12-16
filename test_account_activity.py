@@ -2,6 +2,7 @@ import asyncio
 import json
 import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -41,9 +42,33 @@ class AccountActivityTests(unittest.TestCase):
             self.assertEqual(member["identity"], "id:12")
             self.assertIsNotNone(member["lost"])
             self.assertEqual(report, {
-                "sources": [{"source": "None", "total": 1, "frozen": 1, "lost": 1}],
+                "sources": [{"source": "None", "total": 1, "frozen": 1, "lost": 1, "first_added": None}],
+                "hidden_sources": [],
                 "actions": [{"label": "Подписка на канал · канал 123", "count": 1}],
             })
+            activity.db.close()
+
+    def test_freeze_source_rename_first_added_and_hide_survive_restart(self):
+        with tempfile.TemporaryDirectory() as directory:
+            activity = AccountActivity(directory)
+            for identity, added in ((1, 200), (2, 100)):
+                account = SimpleNamespace(
+                    name=f"session_{identity}", me=SimpleNamespace(id=identity),
+                    client=SimpleNamespace(), import_metadata={"import_source": "Партия", "added_at": added},
+                    freeze=None)
+                activity.observe(account)
+            group, = activity.freeze_report()["sources"]
+            self.assertEqual(group["first_added"], 100)
+            activity.rename_source("Партия", "Новый источник")
+            activity.set_source_hidden("Новый источник", True)
+            activity.db.close()
+            activity = AccountActivity(directory)
+            self.assertEqual(activity.freeze_report()["sources"], [])
+            self.assertEqual(activity.freeze_report()["hidden_sources"], ["Новый источник"])
+            activity.set_source_hidden("Новый источник", False)
+            group, = activity.freeze_report()["sources"]
+            self.assertEqual((group["source"], group["first_added"], group["total"]),
+                             ("Новый источник", 100, 2))
             activity.db.close()
 
     def test_counts_and_acknowledgments_survive_restart(self):
@@ -79,6 +104,31 @@ class AccountActivityTests(unittest.TestCase):
 
 
 class PanelActivityIntegrationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_freeze_source_rename_updates_account_config(self):
+        with tempfile.TemporaryDirectory() as directory:
+            account_dir = Path(directory) / "Account"
+            account_dir.mkdir()
+            config = account_dir / "sample.json"
+            config.write_text(json.dumps({"import_source": "Партия", "added_at": 100}),
+                              encoding="utf-8")
+            activity = AccountActivity(directory)
+            account = SimpleNamespace(
+                name="sample", me=SimpleNamespace(id=12), client=SimpleNamespace(),
+                import_metadata={"import_source": "Партия", "added_at": 100}, freeze=None)
+            activity.observe(account)
+            request = SimpleNamespace(json=AsyncMock(return_value={
+                "source": "Партия", "new_source": "Новый источник"}))
+            with (patch.object(main, "ACCOUNT_ACTIVITY", activity),
+                  patch.object(main, "ACCOUNTS", {"sample": account}),
+                  patch.object(main, "ACCOUNT_DIR", account_dir)):
+                response = await main.api_freeze_source_rename(request)
+            self.assertEqual(response.status, 200)
+            self.assertEqual(account.import_metadata["import_source"], "Новый источник")
+            self.assertEqual(json.loads(config.read_text(encoding="utf-8"))["import_source"],
+                             "Новый источник")
+            self.assertEqual(activity.freeze_report()["sources"][0]["source"], "Новый источник")
+            activity.db.close()
+
     async def test_cs3bet_toggle_starts_and_cancels_poller_and_requests(self):
         with tempfile.TemporaryDirectory() as directory:
             preferences = PanelSettings(directory)

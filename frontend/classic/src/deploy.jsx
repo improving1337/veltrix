@@ -191,6 +191,7 @@ function DeployImport({reloadAccounts}) {
   }
   function importFiles(options={}) {
     return action.run(async()=>{
+      const batch=files.length>1||files.some(file=>/\.zip$/i.test(file.name))
       setMessage('')
       setUploadErrors([])
       setConnectionProgress(null)
@@ -241,10 +242,8 @@ function DeployImport({reloadAccounts}) {
                 setConnectionProgress(connection)
               }
               if (connection.error) throw new Error(connection.error)
-              for (const item of imported.slice(firstImported)) {
-                item.connected=connection.connected
-                updateImportRow(item.id,{session:'Загружена'})
-              }
+              for (const item of imported.slice(firstImported))
+                updateImportRow(item.id,{session:'Сохранена, проверена'})
             } catch (error) {
               setConnectionProgress(null)
               failures.push(`${file.name} — сессии сохранены. ${error.message}`)
@@ -255,20 +254,24 @@ function DeployImport({reloadAccounts}) {
           failures.push(`${file.name} — ${error.message}`)
         }
       }
-      setUploadErrors(failures)
       setFiles([])
       setDevice(null)
-      if (!imported.length) return
-      const first=imported[0]
-      setMessage(batch?`Загружено аккаунтов: ${imported.length}.`:
-        first.connected?'Сессия добавлена и подключена.':'Сессия добавлена.')
+      if (!imported.length) {setUploadErrors(failures);return}
       const accounts=await reloadAccounts()
-      const accountNumbers=new Map(accounts?.items?.map(account=>[account.name,account.phone]))
-      for (const {account,id} of imported) {
-        const phone=accountNumbers.get(account)
+      const accountDetails=new Map(accounts?.items?.map(account=>[account.name,account]))
+      for (const item of imported) {
+        const {account,id}=item
+        const details=accountDetails.get(account)
+        const phone=details?.phone
         const number=phone?'+'+phone.replace(/^\+/,''):null
-        updateImportRow(id,{phone:number||account})
+        item.connected=details?.connected??Boolean(item.connected)
+        updateImportRow(id,{phone:number||account,session:item.connected?'Подключена':'Не подключена'})
+        if (!item.connected&&details?.last_error)
+          failures.push((number||account)+' — '+details.last_error)
       }
+      setUploadErrors(failures)
+      setMessage(batch?'Загружено аккаунтов: '+imported.length+'. Подключено: '+imported.filter(item=>item.connected).length+'.':
+        imported[0].connected?'Сессия добавлена и подключена.':'Сессия сохранена, но не подключена. Проверьте прокси и статус в профиле.')
       if (!reissue&&!enable2fa) return
       const result=await post('/api/2fa/reissue-imported',{
         names:imported.map(({account})=>account),
