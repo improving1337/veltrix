@@ -70,7 +70,7 @@ export const flags = {general:'Общий', autopilot:'Автопилот', publ
 export const fullName = a => [a?.first_name,a?.last_name].filter(Boolean).join(' ') || a?.name || '—'
 export const url = encodeURIComponent
 export const accountPath = name => '/api/accounts/' + url(name)
-export const connected = items => items.filter(account => account.connected && !account.frozen)
+export const connected = items => items.filter(account => account.available && account.id && !account.frozen)
 const numbers = new Intl.NumberFormat('ru-RU', {maximumFractionDigits:2})
 export const num = n => n == null || !Number.isFinite(+n) ? '—' : numbers.format(+n)
 export function durationClock(seconds) {

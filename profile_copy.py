@@ -408,7 +408,8 @@ class ProfileCopies:
             seen = {target}
             for reader in local:
                 ident = self.target(reader)
-                if ident not in seen and reader.client is not acc.client and reader.client.is_connected():
+                if ident not in seen and reader.client is not acc.client and (
+                        reader.client.available() if callable(getattr(type(reader.client), 'available', None)) else reader.client.is_connected()):
                     seen.add(ident)
                     workers.append(reader)
                 if len(workers) >= limit:

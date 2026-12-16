@@ -1,4 +1,5 @@
 """Local per-session Telegram RPC counters and acknowledged account changes."""
+import asyncio
 import sqlite3
 import time
 from collections import Counter, defaultdict, deque
@@ -231,35 +232,80 @@ class TrackedTelegramClient(TelegramClient):
     account_name = None
     activity_identity = None
     issue_handler = None
+    demand_enabled = None
+    demand_connect = None
+    demand_idle_seconds = 5
+
+    def available(self):
+        return bool(self.demand_enabled and self.demand_enabled()) or bool(self.is_connected())
+
+    def _schedule_idle_disconnect(self):
+        previous = getattr(self, '_demand_idle_task', None)
+        if previous is not None:
+            previous.cancel()
+        if not (self.demand_enabled and self.demand_enabled()):
+            return
+
+        async def idle():
+            try:
+                await asyncio.sleep(self.demand_idle_seconds)
+                if getattr(self, '_demand_calls', 0) == 0 and self.is_connected():
+                    self._demand_disconnecting = True
+                    try:
+                        await self.disconnect()
+                    finally:
+                        self._demand_disconnecting = False
+            except asyncio.CancelledError:
+                pass
+
+        self._demand_idle_task = asyncio.create_task(idle())
 
     async def _call(self, sender, request, ordered=False, flood_sleep_threshold=None):
+        demand = bool(self.demand_enabled and self.demand_enabled())
+        if demand:
+            idle = getattr(self, '_demand_idle_task', None)
+            if idle is not None:
+                if getattr(self, '_demand_disconnecting', False):
+                    await idle
+                else:
+                    idle.cancel()
+            if not self.is_connected():
+                if not self.demand_connect or not await self.demand_connect():
+                    raise ConnectionError('Не удалось подключить аккаунт Telegram')
+            self._demand_calls = getattr(self, '_demand_calls', 0) + 1
         activity = self.activity
-        if activity is None:
-            return await super()._call(sender, request, ordered, flood_sleep_threshold)
-        batch = request if isinstance(request, (tuple, list)) else [request]
-        actions = [type(item).__name__.startswith(ACTION_PREFIXES)
-                   or isinstance(item, GetMessagesViewsRequest) and item.increment for item in batch]
         try:
-            result = await super()._call(sender, request, ordered, flood_sleep_threshold)
-        except MultiError as exc:
-            for error, action, item in zip(exc.exceptions, actions, batch):
-                if error:
-                    self.record_error(activity, error)
-                elif action:
-                    activity.count(self.account_name, actions=1)
-                    activity.remember(self.activity_identity, item)
-            raise
-        except (RPCError, OSError, TimeoutError) as exc:
-            self.record_error(activity, exc)
-            raise
-        else:
-            activity.count(self.account_name, actions=sum(actions))
-            for item, action in zip(batch, actions):
-                if action:
-                    activity.remember(self.activity_identity, item)
-            return result
+            if activity is None:
+                return await super()._call(sender, request, ordered, flood_sleep_threshold)
+            batch = request if isinstance(request, (tuple, list)) else [request]
+            actions = [type(item).__name__.startswith(ACTION_PREFIXES)
+                       or isinstance(item, GetMessagesViewsRequest) and item.increment for item in batch]
+            try:
+                result = await super()._call(sender, request, ordered, flood_sleep_threshold)
+            except MultiError as exc:
+                for error, action, item in zip(exc.exceptions, actions, batch):
+                    if error:
+                        self.record_error(activity, error)
+                    elif action:
+                        activity.count(self.account_name, actions=1)
+                        activity.remember(self.activity_identity, item)
+                raise
+            except (RPCError, OSError, TimeoutError) as exc:
+                self.record_error(activity, exc)
+                raise
+            else:
+                activity.count(self.account_name, actions=sum(actions))
+                for item, action in zip(batch, actions):
+                    if action:
+                        activity.remember(self.activity_identity, item)
+                return result
+            finally:
+                activity.count(self.account_name, requests=len(batch))
         finally:
-            activity.count(self.account_name, requests=len(batch))
+            if demand:
+                self._demand_calls -= 1
+                if self._demand_calls == 0:
+                    self._schedule_idle_disconnect()
 
 
     def record_error(self, activity, exc):

@@ -461,7 +461,7 @@ class BulkGame:
         data=await request.json()
         if not isinstance(data,dict):raise web.HTTPBadRequest(text='Expected object')
         names=data.get('accounts')
-        clients={n:c for n,c in self.clients().items() if c and (not hasattr(c,'is_connected') or c.is_connected())}
+        clients={n:c for n,c in self.clients().items() if c and (c.available() if callable(getattr(type(c), 'available', None)) else not hasattr(c,'is_connected') or c.is_connected())}
         if names is not None:
             if not isinstance(names,list) or not all(isinstance(n,str) and n in clients for n in names):
                 raise web.HTTPBadRequest(text='Unknown account selection')
@@ -525,7 +525,7 @@ class BulkGame:
             while queue and not halt.is_set() and not self.job['stop_requested']:
                 item = queue.pop(0)
                 client=self.clients().get(item['account'])
-                if client is None or (hasattr(client,'is_connected') and not client.is_connected()):
+                if client is None or not (client.available() if callable(getattr(type(client), 'available', None)) else not hasattr(client,'is_connected') or client.is_connected()):
                     item.update(state='skipped',note='Аккаунт отключён');self.save()
                     if not self.continue_on_error:halt.set()
                     continue
@@ -661,7 +661,7 @@ class BulkGame:
                 return web.json_response({'error':'Сохранённая очередь не найдена'},status=404)
             if self.job['running']:return web.json_response({'error':'Сначала остановите очередь'},status=409)
             clients=self.clients()
-            source=next(((n,c) for n,c in clients.items() if c and (not hasattr(c,'is_connected') or c.is_connected())),None)
+            source=next(((n,c) for n,c in clients.items() if c and (c.available() if callable(getattr(type(c), 'available', None)) else not hasattr(c,'is_connected') or c.is_connected())),None)
             if source is None:return web.json_response({'error':'Нет подключённого аккаунта для чтения матчей'},status=409)
             try:matches=await self.fetch_matches(*source)
             except Exception as exc:return web.json_response({'error':error_message(exc)},status=400)

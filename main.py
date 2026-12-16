@@ -96,8 +96,10 @@ class Account:
         self.last_error = ""
         self.next_retry_at = None
         self.freeze = None
+        self.freeze_checked_at = 0
         self.import_metadata = {}
         self.device_options = {}
+        self.demand_lock = asyncio.Lock()
 
     @property
     def label(self):
@@ -331,17 +333,33 @@ def is_frozen(acc):
     return bool((getattr(acc, 'freeze', None) or {}).get('frozen'))
 
 
+def on_demand():
+    return bool(PANEL_PREFERENCES and PANEL_PREFERENCES.values['connect_on_demand'])
+
+
+def account_available(acc):
+    return (acc.me is not None and acc.error_kind not in ('session', 'proxy', 'other')
+            and not is_frozen(acc) and (on_demand() or acc.client.is_connected()))
+
+
+def account_selectable(acc):
+    return account_available(acc) or (on_demand() and acc.me is None and acc.error_kind is None)
+
+
 def service_clients(general_only=False):
     return {name: acc.client for name, acc in ACCOUNTS.items()
-            if acc.me is not None and acc.client.is_connected() and not is_frozen(acc)
+            if account_available(acc)
             and (not general_only or general_account(name))}
 
 
 def ser_account(a):
     me = a.me
     connected = bool(me is not None and a.client.is_connected())
-    status = "Соединение потеряно" if not connected and a.status == "онлайн" else a.status
-    return {"name": a.name, "flag": flag_for(a.name), "connected": connected, "spam_status": SPAM_STATUS.get(str(me.id)) if me else None, "status": status,
+    status = ("Готов к работе" if on_demand() and not connected and a.status == "онлайн"
+              else "Соединение потеряно" if not connected and a.status == "онлайн" else a.status)
+    return {"name": a.name, "flag": flag_for(a.name), "connected": connected,
+            "available": account_selectable(a), "on_demand": on_demand(),
+            "spam_status": SPAM_STATUS.get(str(me.id)) if me else None, "status": status,
             "id": me.id if me else None, "phone": (me.phone or "") if me else "",
             "frozen": is_frozen(a), "freeze": getattr(a, 'freeze', None),
             "first_name": (me.first_name or "") if me else "", "last_name": (me.last_name or "") if me else "",
@@ -775,6 +793,35 @@ def load_accounts():
             acc.proxy_url = proxy_url
             acc.import_metadata = {key: cfg[key] for key in ("import_source", "added_at") if key in cfg}
             acc.automatic_2fa = cfg.get("automatic_2fa") is not False
+            cached = cfg.get('cached_me')
+            if not isinstance(cached, dict) and ACCOUNT_ACTIVITY:
+                row = ACCOUNT_ACTIVITY.db.execute(
+                    "SELECT identity FROM report_sessions WHERE name = ? AND lost IS NULL ORDER BY rowid DESC LIMIT 1",
+                    (name,)).fetchone()
+                if row and row[0].startswith('id:'):
+                    cached = {'id': row[0][3:]}
+            if isinstance(cached, dict):
+                try:
+                    acc.me = types.User(id=int(cached['id']), is_self=True,
+                        access_hash=int(cached['access_hash']) if cached.get('access_hash') else None,
+                        phone=cached.get('phone'), first_name=cached.get('first_name'),
+                        last_name=cached.get('last_name'), username=cached.get('username'))
+                    acc.status = 'онлайн'
+                except (KeyError, ValueError, TypeError):
+                    pass
+            if on_demand() and acc.me is None:
+                acc.status = 'Ожидает первого действия'
+            async def demand_connect(target=acc):
+                async with target.demand_lock:
+                    if target.client.is_connected():
+                        return True
+                    if target.connecting:
+                        while target.connecting:
+                            await asyncio.sleep(.1)
+                        return target.client.is_connected()
+                    return await connect_account(target)
+            client.demand_enabled = on_demand
+            client.demand_connect = demand_connect
         except Exception as exc:
             ACCOUNT_LOAD_ERRORS[name] = f"ошибка открытия сессии [{type(exc).__name__}]: {exc}"[:240]
             print(f"[LOAD] {name}: {ACCOUNT_LOAD_ERRORS[name]}", flush=True)
@@ -785,6 +832,10 @@ def load_accounts():
                    else account_flags.GENERAL)
         ACCOUNT_FLAGS.register((acc.name for acc in new), default)
     ACCOUNTS.update((acc.name, acc) for acc in new)
+    for acc in new:
+        for key in (acc.name, getattr(acc.me, 'id', None), getattr(acc.me, 'phone', None)):
+            if key:
+                INDEX[norm(key)] = acc
     for session_file in sorted(SESSION_DIR.glob("*.session")):
         name = session_file.stem
         if name not in ACCOUNTS and not (ACCOUNT_DIR / f"{name}.json").is_file():
@@ -900,7 +951,7 @@ async def check_account_freeze(client):
 
 async def connect_account(acc):
     """One connection attempt with explicit failure cause and bounded wall-clock time."""
-    if acc.me is not None:
+    if acc.me is not None and acc.client.is_connected():
         return True
     if acc.connecting:
         return False
@@ -916,8 +967,9 @@ async def connect_account(acc):
             await asyncio.wait_for(acc.client.connect(), timeout=45)
             # get_me() raises real session errors, unlike is_user_authorized().
             me = await asyncio.wait_for(acc.client.get_me(), timeout=30)
-            if me is not None:
+            if me is not None and time.time() - acc.freeze_checked_at > 3600:
                 acc.freeze = await check_account_freeze(acc.client)
+                acc.freeze_checked_at = time.time()
         if me is None:
             _failed_connect(acc, UNAUTHORIZED_SESSION, "session", session_lost=True)
             try:
@@ -928,6 +980,14 @@ async def connect_account(acc):
         if ACCOUNT_FLAGS:
             ACCOUNT_FLAGS.bind(acc.name, me.id)
         acc.me = me
+        config = ACCOUNT_DIR / f'{acc.name}.json'
+        try:
+            settings = account_security.read_json(config)
+            settings['cached_me'] = {key: getattr(me, key, None) for key in
+                                     ('id', 'access_hash', 'phone', 'first_name', 'last_name', 'username')}
+            account_security.private_json(config, settings)
+        except (OSError, ValueError) as exc:
+            logging.warning('[TELEGRAM] %s: не удалось сохранить данные аккаунта: %s', acc.name, exc)
         if ACCOUNT_ACTIVITY:
             ACCOUNT_ACTIVITY.observe(acc)
             ACCOUNT_ACTIVITY.resolve(acc.name, ["session", "proxy"])
@@ -946,6 +1006,18 @@ async def connect_account(acc):
             if key:
                 INDEX[norm(key)] = acc
         print(f"[{acc.label}] {acc.status} (попытка {acc.connect_attempts}): ID {me.id}", flush=True)
+        if on_demand():
+            acc.client._schedule_idle_disconnect()
+            if SECURITY.state.get('enabled', True):
+                asyncio.create_task(SECURITY.check(acc), name=f'security-check-{acc.name}')
+            if inbox_enabled():
+                async def catch_up():
+                    try:
+                        await load_recent_dialogs(acc, 20, INBOX_GENERATION)
+                        publish({'type': 'read'})
+                    except Exception as exc:
+                        logging.warning('[INBOX] %s: %s: %s', acc.name, type(exc).__name__, exc)
+                asyncio.create_task(catch_up(), name=f'inbox-catchup-{acc.name}')
         return True
     except asyncio.CancelledError:
         raise
@@ -1033,6 +1105,9 @@ async def reconnect_failed_accounts(poll_seconds=3):
     inflight = {}
     try:
         while True:
+            if on_demand():
+                await asyncio.sleep(poll_seconds)
+                continue
             now = time.time()
             for acc in list(ACCOUNTS.values()):
                 if acc.me is not None or acc.connecting or acc.error_kind != "temporary":
@@ -1260,6 +1335,18 @@ async def inbox_mw(request, handler):
 
 
 @web.middleware
+async def demand_account_mw(request, handler):
+    if on_demand():
+        name = request.match_info.get('acc')
+        acc = ACCOUNTS.get(name) if name else None
+        if (acc and acc.me is None and acc.error_kind is None
+                and not request.path.endswith(('/flag', '/proxy', '/activity'))
+                and request.method != 'DELETE'):
+            await connect_account(acc)
+    return await handler(request)
+
+
+@web.middleware
 async def error_mw(request, handler):
     try:
         return await handler(request)
@@ -1388,7 +1475,7 @@ async def api_accounts(request):
         return web.json_response({"items": [{key: value for key, value in ser_account(account).items() if key in fields}
                                              for account in ACCOUNTS.values()]})
     for acc in ACCOUNTS.values():
-        if acc.me is not None:
+        if acc.me is not None and (not on_demand() or acc.client.is_connected()):
             schedule_account_profile_refresh(acc)
     if ACCOUNT_ACTIVITY:
         for name, error in ACCOUNT_LOAD_ERRORS.items():
@@ -2854,7 +2941,7 @@ async def api_inbox_read_all(request):
 
     async def acknowledge(key, card):
         acc = ACCOUNTS.get(card['account'])
-        if not acc or not acc.me or not acc.client.is_connected():
+        if not acc or not account_available(acc):
             return False
         async with sem:
             if not inbox_enabled():
@@ -2907,7 +2994,7 @@ async def api_inbox_load(request):
     except (TypeError, ValueError):
         count = 20
     count = max(1, min(100, count))
-    accs = [ACCOUNTS[n] for n in names if n in ACCOUNTS and ACCOUNTS[n].me is not None]
+    accs = [ACCOUNTS[n] for n in names if n in ACCOUNTS and account_selectable(ACCOUNTS[n])]
     if not accs:
         fail("Выбери хотя бы один подключённый аккаунт")
     total, errors = 0, []
@@ -2916,6 +3003,9 @@ async def api_inbox_load(request):
         if not inbox_enabled() or generation != INBOX_GENERATION:
             break
         try:
+            if not acc.client.is_connected() and not await connect_account(acc):
+                errors.append(f'{acc.name}: {acc.last_error or "не удалось подключиться"}')
+                continue
             total += await load_recent_dialogs(acc, count, generation)
         except FloodWaitError as exc:
             errors.append(f"{acc.name}: FloodWait {exc.seconds} сек.")
@@ -3607,6 +3697,7 @@ async def main():
     console.start()
     TEMPLATE_AVATARS.mkdir(exist_ok=True)
     preferences = PANEL_PREFERENCES = panel_settings.PanelSettings(BASE_DIR)
+    SECURITY.on_demand = on_demand
     ACCOUNT_FLAGS = account_flags.AccountFlags(BASE_DIR)
     ACCOUNT_ACTIVITY = account_activity.AccountActivity(BASE_DIR)
     ACCOUNT_ACTIVITY.prune()
@@ -3621,7 +3712,8 @@ async def main():
     PASSWORD_FILE.chmod(0o600)
     tunnel_token = env_value("CLOUDFLARED_TOKEN", BASE_DIR)
     tunnel_only = bool(tunnel_token) and env_value("CLOUDFLARED_LOCAL_ONLY", BASE_DIR) != "0"
-    app = web.Application(middlewares=[cloudflare_tunnel.origin_scheme, auth_mw, error_mw, inbox_mw],
+    app = web.Application(middlewares=[cloudflare_tunnel.origin_scheme, auth_mw, error_mw, inbox_mw,
+                                       demand_account_mw],
                           client_max_size=15 * 1024 * 1024)
     app[cloudflare_tunnel.TRUST_LOCAL_PROXY] = bool(tunnel_token)
     updater = panel_update.PanelUpdate(BASE_DIR, stop)
@@ -3778,7 +3870,7 @@ async def main():
 
     def public_account_count():
         return len({account.me.id for name, account in ACCOUNTS.items()
-                    if account.me and account.client.is_connected() and not is_frozen(account)
+                    if account_available(account)
                     and flag_for(name) == account_flags.PUBLIC})
 
     def comment_candidates():
@@ -3787,7 +3879,7 @@ async def main():
             "first_name": acc.me.first_name, "last_name": acc.me.last_name, "username": acc.me.username,
             "label": display_name(acc.me) or name,
         } for name, acc in ACCOUNTS.items()
-            if acc.me and acc.client.is_connected() and not is_frozen(acc)
+            if account_available(acc)
             and SPAM_STATUS.get(str(acc.me.id), {}).get("label") == "Отсутствует"}
 
     automatic_multi.register(app, service_clients, BASE_DIR,
@@ -3798,7 +3890,7 @@ async def main():
     app[channels.ORDER_JOBS_DIRECTORY] = BASE_DIR / "order_jobs"
     app[channels.ORDER_ACCOUNT_CONNECTING] = (
         lambda name: name in ACCOUNTS and not is_frozen(ACCOUNTS[name])
-        and ACCOUNTS[name].error_kind not in ("session", "other"))
+        and ACCOUNTS[name].error_kind not in ("session", "proxy", "other"))
     app[channels.ORDER_ACCOUNT_IDS] = lambda: {n: a.me.id for n, a in ACCOUNTS.items() if a.me is not None}
     app[channels.ORDER_ACCOUNT_ALLOWED] = general_account
     app[channels.ORDER_ACCOUNT_METADATA] = lambda name: {
@@ -3812,10 +3904,17 @@ async def main():
     async def apply_preferences(previous, current):
         if previous["cs3bet_enabled"] != current["cs3bet_enabled"]:
             await sync_cs3bet()
+        if previous['connect_on_demand'] != current['connect_on_demand']:
+            if current['connect_on_demand']:
+                for acc in ACCOUNTS.values():
+                    if acc.client.is_connected():
+                        acc.client._schedule_idle_disconnect()
+            else:
+                asyncio.create_task(connect_initial_accounts(), name='telegram-connect-all')
         publish({"type": "settings"})
 
     preferences.on_change = apply_preferences
-    presence.keeper.configure(general_clients, BASE_DIR / "presence.json")
+    presence.keeper.configure(lambda: {} if on_demand() else general_clients(), BASE_DIR / "presence.json")
     presence.register(app)
     presence.keeper.start()
     app.on_shutdown.append(stop_http_background)
@@ -3839,7 +3938,7 @@ async def main():
         history_ready.set()
 
     connect_task = (asyncio.create_task(connect_initial_and_enable_history(), name="telegram-initial-connect")
-                    if ACCOUNTS else None)
+                    if ACCOUNTS and not on_demand() else None)
     if connect_task is None:
         history_ready.set()
     retry_task = asyncio.create_task(reconnect_failed_accounts(), name="telegram-auto-reconnect")

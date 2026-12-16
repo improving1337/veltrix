@@ -300,7 +300,9 @@ class VpnSubscriptions:
         async with self.issue_lock:
             flag = self.settings['account_flag']
             live = {str(account.me.id): account for account in self.accounts().values()
-                    if account.me is not None and account.client.is_connected() and self.eligible(account)
+                    if account.me is not None and getattr(account, 'error_kind', None) not in ('session', 'proxy', 'other')
+                    and (account.client.available() if callable(getattr(type(account.client), 'available', None)) else account.client.is_connected())
+                    and self.eligible(account)
                     and (self.account_flag(account) == flag if flag else self.account_flag(account) != AUTOPILOT)}
             for account_id, record in self.records.items():
                 if account_id in live and not record.get('excluded') and record.get('issued_at') is None:

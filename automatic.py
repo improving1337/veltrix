@@ -963,7 +963,8 @@ class Monitor:
         """One session per real Telegram user, even when aliases are connected."""
         chosen = {}
         for name, client in sorted(self.clients().items()):
-            if not client or (hasattr(client, 'is_connected') and not client.is_connected()):
+            if not client or (callable(getattr(type(client), 'available', None)) and not client.available()) or (
+                    not callable(getattr(type(client), 'available', None)) and hasattr(client, 'is_connected') and not client.is_connected()):
                 continue
             identity = self.account_identity(name, client)
             if identity not in chosen:

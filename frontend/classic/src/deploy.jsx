@@ -320,14 +320,14 @@ function DeployImport({reloadAccounts}) {
         const details=accountDetails.get(account)
         const phone=details?.phone
         const number=phone?'+'+phone.replace(/^\+/,''):null
-        item.connected=details?.connected??Boolean(item.connected)
-        updateImportRow(id,{phone:number||account,session:item.connected?'Подключена':'Не подключена'})
+        item.connected=details?.available??Boolean(item.connected)
+        updateImportRow(id,{phone:number||account,session:item.connected?'Готова к работе':'Не подключена'})
         if (!item.connected&&details?.last_error)
           failures.push((number||account)+' — '+details.last_error)
       }
       setUploadErrors(failures)
-      setMessage(batch?'Загружено аккаунтов: '+imported.length+'. Подключено: '+imported.filter(item=>item.connected).length+'.':
-        imported[0].connected?'Сессия добавлена и подключена.':'Сессия сохранена, но не подключена. Проверьте прокси и статус в профиле.')
+      setMessage(batch?'Загружено аккаунтов: '+imported.length+'. Готово к работе: '+imported.filter(item=>item.connected).length+'.':
+        imported[0].connected?'Сессия добавлена и готова к работе.':'Сессия сохранена, но недоступна. Проверьте прокси и статус в профиле.')
       if (!reissue&&!enable2fa) return
       const result=await post('/api/2fa/reissue-imported',{
         names:imported.map(({account})=>account),

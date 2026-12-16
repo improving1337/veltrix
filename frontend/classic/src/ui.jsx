@@ -71,7 +71,7 @@ export function AccountAvatar({account, size = 'sm', ...props}) {
 }
 export function AccountState({account}) {
   const status = account.status === 'онлайн' ? 'Соединение потеряно' : account.status || 'Отключён'
-  const values = account.frozen ? ['destructive','Заморожен'] : account.connected ? ['success','Активен'] : ['neutral',status]
+  const values = account.frozen ? ['destructive','Заморожен'] : account.connected ? ['success','Подключён'] : account.available && account.id ? ['success','Готов к работе'] : ['neutral',status]
   return <Badge variant="soft" color={values[0]}>{values[1]}</Badge>
 }
 export function FormActions({children}) {

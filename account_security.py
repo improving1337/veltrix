@@ -174,7 +174,7 @@ class AccountSecurity:
 
     async def run(self):
         while True:
-            if self.state.get("enabled", True):
+            if self.state.get("enabled", True) and not (getattr(self, 'on_demand', None) and self.on_demand()):
                 for account in list(self.accounts().values()):
                     try:
                         await self.check(account)

@@ -54,7 +54,7 @@ export function Cs3bet({accounts}) {
     }},
     {id:'username',header:'Username',accessorFn:account=>account.username?'@'+account.username:'—'},
     {id:'balance',header:'Баланс',accessorFn:account=>account.game.balance==null?undefined:Number(account.game.balance),sortUndefined:'last',cell:({getValue})=>num(getValue())},
-    {id:'access',header:'Статус',accessorFn:account=>account.frozen?'Заморожен':!account.connected?'Отключён':'Доступен'},
+    {id:'access',header:'Статус',accessorFn:account=>account.frozen?'Заморожен':!account.available?'Отключён':'Доступен'},
     {id:'checked',header:'Проверено (МСК)',accessorFn:account=>account.game.balance_ts??account.game.ts,cell:({getValue})=>moscow(getValue())},
     {id:'actions',header:'Действия',cell:({row})=>eligible.has(row.original.name)?<FormActions>{can('cs3bet.bet')&&<Button variant="outline" size="sm" onClick={()=>open('bet',row.original.name)}>Ставка</Button>}
       {can('cs3bet.miniapp')&&<Button variant="outline" size="sm" disabled={action.busy} title="Открыть Mini App" onClick={()=>miniApp(row.original)}><ExternalLink/>Mini App</Button>}</FormActions>:null},

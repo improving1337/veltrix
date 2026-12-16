@@ -17,7 +17,7 @@ import {PageHeader} from './page-header'
 const columns = [
   ['username','Юзернейм',a=>a.username?'@'+a.username:'—'],
   ['flag','Метка',a=>flags[a.flag]||flags.general],
-  ['status','Статус',a=>a.frozen?'Заморожен':a.connected?'Активен':a.status==='онлайн'?'Соединение потеряно':a.status||'Отключён'],
+  ['status','Статус',a=>a.frozen?'Заморожен':a.connected?'Подключён':a.available&&a.id?'Готов к работе':a.status==='онлайн'?'Соединение потеряно':a.status||'Отключён'],
   ['phone','Телефон',a=>a.phone||'—'],
   ['birthday','День рождения',a=>a.profile_meta?.birthday||'—'],
   ['avatar_count','Аватарки',a=>a.profile_meta?.avatar_count??null],
@@ -270,9 +270,9 @@ export function Profiles({parameters,navigate,settings,query}) {
   const wide=useWide()
   const account=rows.find(a=>a.name===selected)
   const frozen=new Set(rows.filter(a=>a.frozen).map(a=>a.id||a.name))
-  const active=new Set(rows.filter(a=>a.connected&&!frozen.has(a.id||a.name)).map(a=>a.id||a.name))
+  const active=new Set(rows.filter(a=>a.available&&a.id&&!frozen.has(a.id||a.name)).map(a=>a.id))
   const data=rows.filter(a=>(tag==='all'||(a.flag||'general')===tag)&&
-    (status==='all'||status===(frozen.has(a.id||a.name)?'frozen':a.connected?'active':'offline')))
+    (status==='all'||status===(frozen.has(a.id||a.name)?'frozen':a.available&&a.id?'active':'offline')))
   const schema=useMemo(()=>{
     const optional=columns.filter(([id])=>wide||id===mobile)
     return [...(wide?[dataTableSelectColumn()]:[]),{
@@ -287,7 +287,7 @@ export function Profiles({parameters,navigate,settings,query}) {
       ...(id==='birthday'||id==='last_avatar'?{sortingFn:dateSort(id)}:{}),
       cell:({row,getValue})=>id==='status'?<AccountState account={row.original}/>:id==='flag'?
         <Badge color={row.original.flag==='public'?'info':row.original.flag==='autopilot'?'primary':'neutral'} variant="soft">{getValue()}</Badge>:
-        id==='spam_status'&&canCheckSpam&&row.original.connected&&!row.original.frozen&&!row.original.spam_status&&!spamResults[row.original.name]?
+        id==='spam_status'&&canCheckSpam&&row.original.available&&!row.original.frozen&&!row.original.spam_status&&!spamResults[row.original.name]?
           <button type="button" className="cursor-pointer text-start underline-offset-4 hover:underline focus-visible:underline"
             disabled={!!spamPending} aria-label={'Проверить спамбан · '+fullName(row.original)} onClick={()=>{
               const {name}=row.original
@@ -349,7 +349,7 @@ function Profile({account,settings,reload,back,deleted}) {
   const confirm=useConfirm()
   const [view,setView]=useState('profile')
   const [feedback,setFeedback]=useState('')
-  const details=useData(account.connected?base+'/full':null)
+  const details=useData(account.available?base+'/full':null)
   const [form,setForm]=useState({first_name:account.first_name||'',last_name:account.last_name||'',username:account.username||'',
     bio:account.profile_meta?.bio||'',birthday:account.profile_meta?.birthday||''})
   const [edited,setEdited]=useState({})
@@ -384,12 +384,12 @@ function Profile({account,settings,reload,back,deleted}) {
           <div key={label} className="min-w-0"><dt className="text-muted-foreground">{label}</dt><dd className="break-words">{value||'—'}</dd></div>)}
       </dl>
     </Card>
-    <FormActions>{tabs.map(([id,label])=><Button key={id} size="sm" variant={view===id?'solid':'outline'} onClick={()=>setView(id)} disabled={!account.connected&&!['profile','activity','actions'].includes(id)}>{label}</Button>)}</FormActions>
+    <FormActions>{tabs.map(([id,label])=><Button key={id} size="sm" variant={view===id?'solid':'outline'} onClick={()=>setView(id)} disabled={!account.available&&!['profile','activity','actions'].includes(id)}>{label}</Button>)}</FormActions>
     <Problem message={action.error||(view==='profile'&&details.error)}/>
     {feedback&&<p className="text-sm text-success-text" role="status">{feedback}</p>}
     {view==='profile'&&<>
       {editProfile&&<ProfileProxy base={base} current={account.proxy} reload={reload}/>}
-      {account.connected&&<section className="grid gap-4 xl:grid-cols-2">
+      {account.available&&<section className="grid gap-4 xl:grid-cols-2">
         <Card title="Данные профиля">
           <form className="grid gap-3 sm:grid-cols-2" onSubmit={event=>{
             event.preventDefault()
@@ -417,7 +417,7 @@ function Profile({account,settings,reload,back,deleted}) {
           if(await confirm({title:'Удалить этот аккаунт?',text:fullName(account),danger:true,label:'Удалить'})){await del(base);deleted()}
         })}><Trash2/>Удалить</Button>}/>}
     </>}
-    {view==='actions'&&can('accounts.leave')&&<ProfileActions base={base} disabled={!account.connected||account.frozen}/>}
+    {view==='actions'&&can('accounts.leave')&&<ProfileActions base={base} disabled={!account.available||account.frozen}/>}
     {view==='activity'&&<ProfileActivity base={base}/>}
     {view==='media'&&<ProfileMedia base={base} reload={reload}/>}
     {view==='copy'&&editProfile&&<ProfileCopy base={base} settings={settings} reload={reload}/>}
@@ -697,7 +697,7 @@ function Security({account,reload}) {
     <div className="grid gap-4">
       <Input label="Пароль 2FA панели" type="password" value={item?.password||''} readOnly placeholder="Пароль не сохранён"/>
       <FormActions>
-        <Button variant="outline" disabled={action.busy||active||!account.connected||item?.needs_password} onClick={()=>action.run(async()=>{
+        <Button variant="outline" disabled={action.busy||active||!account.available||item?.needs_password} onClick={()=>action.run(async()=>{
           if(!await confirm({title:'Перевыпустить сессию?',text:'Панель проверит вход в новую сессию перед заменой текущей.'}))return
           await reissueAccountSession(account.name)
           setReissuing(true);await inventory.reload()

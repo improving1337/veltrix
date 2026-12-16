@@ -315,7 +315,8 @@ class Scenarios:
 
     def connected(self):
         return {acc.me.id: (name, acc) for name, acc in self.accounts().items()
-                if acc.me is not None and acc.client.is_connected()}
+                if acc.me is not None and getattr(acc, 'error_kind', None) not in ('session', 'proxy', 'other')
+                and (acc.client.available() if callable(getattr(type(acc.client), 'available', None)) else acc.client.is_connected())}
 
     def image_path(self, image):
         if not isinstance(image, str) or not IMAGE_ID.fullmatch(image):

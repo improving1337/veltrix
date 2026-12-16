@@ -154,7 +154,8 @@ class ChannelJoiner:
 
     # ---------- план ----------
     def _alive(self):
-        return {n: c for n, c in self.get_clients().items() if c and c.is_connected()}
+        return {n: c for n, c in self.get_clients().items()
+                if c and (c.available() if callable(getattr(type(c), 'available', None)) else c.is_connected())}
 
     async def eligible(self, extra):
         matches = plan_options.account_filter(extra, self.account_metadata)
@@ -380,7 +381,7 @@ class ChannelJoiner:
                 item["note"] = "аккаунт зарезервирован для Автопилота"
                 return None
             client = self.get_clients().get(name)
-            if client and client.is_connected():
+            if client and (client.available() if callable(getattr(type(client), 'available', None)) else client.is_connected()):
                 expected_id = item.get("telegram_id")
                 if expected_id is not None and self.account_ids().get(name) != expected_id:
                     item["note"] = "под этим именем подключён другой Telegram-аккаунт"

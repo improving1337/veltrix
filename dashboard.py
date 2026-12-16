@@ -42,7 +42,9 @@ class Dashboard:
         accounts = self.accounts()
         frozen = {a.me.id if a.me else a.name for a in accounts.values()
                   if (getattr(a, 'freeze', None) or {}).get('frozen')}
-        active = {a.me.id for a in accounts.values() if a.me and a.client.is_connected() and a.me.id not in frozen}
+        active = {a.me.id for a in accounts.values() if a.me and a.me.id not in frozen
+                  and getattr(a, 'error_kind', None) not in ('session', 'proxy', 'other')
+                  and (a.client.available() if callable(getattr(type(a.client), 'available', None)) else a.client.is_connected())}
         balances = []
         for name, row in self.balances().items():
             if name not in accounts:

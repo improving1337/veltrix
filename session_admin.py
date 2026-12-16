@@ -106,10 +106,11 @@ class SessionAdmin:
                 continue
             record = self.records.setdefault(account.name, {'received_at': time.time()})
             me = account.me
-            working = bool(me and account.client.is_connected())
+            working = bool(me and (account.client.available() if callable(getattr(type(account.client), 'available', None))
+                                   else account.client.is_connected()))
             if working:
                 record['phone'], record['telegram_id'] = me.phone or '', str(me.id)
-                if time.time()-record.get('checked_at', 0) > 60 and account.name not in self.date_tasks:
+                if account.client.is_connected() and time.time()-record.get('checked_at', 0) > 60 and account.name not in self.date_tasks:
                     record['checked_at'] = time.time()
                     task = asyncio.create_task(self.refresh_date(account, record))
                     self.date_tasks[account.name] = task
@@ -150,7 +151,8 @@ class SessionAdmin:
             account = self.accounts().get(name)
             if account is None:
                 return web.json_response({'error': 'Аккаунт не найден'}, status=404)
-            if not account.me or not account.client.is_connected():
+            if not account.me or not (account.client.available() if callable(getattr(type(account.client), 'available', None))
+                                      else account.client.is_connected()):
                 return web.json_response({'error': 'Аккаунт не подключён'}, status=409)
             try:
                 result = await self.call(account.client(functions.account.GetAuthorizationsRequest()))
@@ -195,7 +197,8 @@ class SessionAdmin:
             known_id = str(me.id) if me else self.records.get(account.name, {}).get('telegram_id')
             if known_id != identity:
                 continue
-            if not account.client.is_connected():
+            if not (account.client.available() if callable(getattr(type(account.client), 'available', None))
+                    else account.client.is_connected()):
                 raise RuntimeError('PanelSessionUnavailable')
             for attempt in range(3):
                 authorizations = (await self.call(account.client(
