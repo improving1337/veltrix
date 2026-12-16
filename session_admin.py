@@ -70,10 +70,18 @@ class SessionAdmin:
     def import_stage(result, stage):
         if result is None:
             return
-        result['stage'] = stage
+        now = time.monotonic()
         steps = result.setdefault('steps', [])
-        if not steps or steps[-1] != stage:
-            steps.append(stage)
+        if steps and steps[-1] == stage:
+            return
+        seconds = result.setdefault('step_seconds', [None] * len(steps))
+        if steps and result.get('_stage_started') is not None:
+            seconds[-1] = round(now - result['_stage_started'], 1)
+        steps.append(stage)
+        seconds.append(None)
+        result['stage'] = stage
+        result['_stage_started'] = now
+        result.setdefault('_job_started', now)
 
     def owned(self, account):
         record = self.records.get(account.name, {})
@@ -241,8 +249,8 @@ class SessionAdmin:
                                   **({'proxy': parse_proxy(proxy_url)} if proxy_url else {}),
                                   **getattr(source, 'device_options', {}))
             item['client'] = client
-            me = await self.call(source.client.get_me())
-            if not me or me.id != source.me.id or not me.phone:
+            me = source.me
+            if not me or not me.phone:
                 raise RuntimeError('PhoneUnavailable')
             # Only messages newer than this request and newer than the previous service message qualify.
             previous = await self.call(source.client.get_messages(777000, limit=1))
@@ -274,7 +282,7 @@ class SessionAdmin:
                         break
                 if code:
                     break
-                await asyncio.sleep(2)
+                await asyncio.sleep(1)
             if not code:
                 raise RuntimeError('CodeNotReceivedUseDeploy')
             self.import_stage(item.get('result'), 'Проверяю код')
@@ -446,7 +454,10 @@ class SessionAdmin:
                         self.import_stage(self.job['results'][source.name], 'Ошибка: '+type(exc).__name__)
                 finally:
                     if imported_job is not None:
-                        self.job['results'][names[index]]['processed'] = True
+                        result = self.job['results'][names[index]]
+                        result['processed'] = True
+                        if result.get('_job_started') is not None:
+                            result['total_elapsed'] = round(time.monotonic() - result['_job_started'], 1)
                 self.save()
         finally:
             self.job['running'] = False
@@ -545,6 +556,14 @@ class SessionAdmin:
         if not is_builtin_admin(request):
             return web.json_response({'error': 'Доступно только пользователю admin'}, status=403)
         job = self.job if self.job and self.job.get('imported') else None
+        if job:
+            now = time.monotonic()
+            for name, result in job['results'].items():
+                if job['running'] and job['current'] == name and result.get('_stage_started') is not None:
+                    result['stage_elapsed'] = round(now - result['_stage_started'], 1)
+                    result['total_elapsed'] = round(now - result['_job_started'], 1)
+                else:
+                    result['stage_elapsed'] = None
         return web.json_response({'job': job}, headers={'Cache-Control': 'no-store'})
 
     async def password(self, request):

@@ -159,8 +159,10 @@ class AccountProxyUpdateTests(unittest.IsolatedAsyncioTestCase):
     async def test_proxy_health_check_shares_concurrent_probe(self):
         started = asyncio.Event()
         release = asyncio.Event()
+        calls = []
 
         async def check(value):
+            calls.append(value)
             started.set()
             await release.wait()
             return True
@@ -172,6 +174,8 @@ class AccountProxyUpdateTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(health.inflight), 1)
         release.set()
         self.assertEqual(await asyncio.gather(*checks), [True, True])
+        self.assertTrue(await health.verify(proxy))
+        self.assertEqual(calls, [proxy])
 
     async def test_replace_failed_proxy_updates_every_account_in_group(self):
         import main

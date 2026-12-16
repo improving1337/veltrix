@@ -166,11 +166,18 @@ const importResultColumns=[
   {accessorKey:'phone',header:'Аккаунт',enableHiding:false,enableSorting:false},
   {accessorKey:'session',header:'Новая сессия',enableHiding:false,enableSorting:false,
     cell:({row})=><div className="min-w-40">
-      <span role="status">{row.original.session}</span>
+      <span role="status">{row.original.session}
+        {row.original.sessionElapsed!=null&&' · '+row.original.sessionElapsed.toLocaleString('ru-RU')+' сек'}
+        {row.original.sessionElapsed==null&&row.original.sessionTotal!=null&&
+          ' · всего '+row.original.sessionTotal.toLocaleString('ru-RU')+' сек'}
+      </span>
       {row.original.sessionSteps?.length>1&&<details className="mt-1 text-xs text-muted-foreground">
         <summary className="cursor-pointer">Пройденные этапы</summary>
         <ol className="mt-1 list-decimal space-y-0.5 pl-4">
-          {row.original.sessionSteps.map((step,index)=><li key={index}>{step}</li>)}
+          {row.original.sessionSteps.map((step,index)=><li key={index}>{step}
+            {row.original.sessionStepSeconds?.[index]!=null&&
+              ' · '+row.original.sessionStepSeconds[index].toLocaleString('ru-RU')+' сек'}
+          </li>)}
         </ol>
       </details>}
     </div>},
@@ -215,6 +222,9 @@ function DeployImport({reloadAccounts}) {
           result.new_session?'Новая сессия создана':finished?'Ошибка':active?'В работе':'В очереди')
         : '—',
       sessionSteps:resultJob.reissue?result.steps||[]:[],
+      sessionStepSeconds:resultJob.reissue?result.step_seconds||[]:[],
+      sessionElapsed:resultJob.reissue?result.stage_elapsed:null,
+      sessionTotal:resultJob.reissue?result.total_elapsed:null,
       otherSessions:resultJob.close_others
         ? result.other_sessions_error
             ? result.other_sessions_closed?'Ошибка · завершено: '+result.other_sessions_closed:'Ошибка'
@@ -283,7 +293,7 @@ function DeployImport({reloadAccounts}) {
               let connection=await api(path)
               setConnectionProgress(connection)
               while (connection.running) {
-                await new Promise(resolve=>setTimeout(resolve,2000))
+                await new Promise(resolve=>setTimeout(resolve,1000))
                 connection=await api(path)
                 setConnectionProgress(connection)
               }
@@ -383,7 +393,8 @@ function DeployImport({reloadAccounts}) {
       </details>
       <Problem message={action.error}/>
       {connectionProgress&&!connectionProgress.error&&<p role="timer" className="text-sm text-muted-foreground tabular-nums">
-        Проверено {connectionProgress.checked} из {connectionProgress.total} · онлайн {connectionProgress.connected} · Осталось {' '}
+        Проверено {connectionProgress.checked} из {connectionProgress.total} · онлайн {connectionProgress.connected}
+        {' '}· Подключение {durationClock(connectionProgress.elapsed)} · Осталось {' '}
         {connectionProgress.running?(connectionRate>0?durationClock(60*Math.max(0,connectionProgress.total-connectionProgress.checked)/connectionRate):'--:--:--'):'00:00:00'}
         {' '}({num(connectionRate)} акк./мин)
       </p>}

@@ -58,6 +58,7 @@ class SessionAdminTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_reissue_preserves_identity_and_marks_new_key(self):
         await self.manager.replace(self.source)
+        self.source.client.get_me.assert_not_awaited()
         self.retire.assert_awaited_once_with(self.source)
         new=next(iter(self.accounts.values()))
         self.assertTrue(self.manager.owned(new))
@@ -102,6 +103,26 @@ class SessionAdminTests(unittest.IsolatedAsyncioTestCase):
                         result['steps'].index('Проверяю код'))
         self.assertLess(result['steps'].index('Проверяю код'),
                         result['steps'].index('Сохраняю новую сессию'))
+
+    async def test_import_stage_records_elapsed_seconds(self):
+        result = {}
+        with patch('session_admin.time.monotonic', side_effect=[100, 103.5]):
+            self.manager.import_stage(result, 'Запрашиваю код')
+            self.manager.import_stage(result, 'Ожидаю код')
+        self.assertEqual(result['step_seconds'], [3.5, None])
+
+    async def test_import_progress_reports_time_for_current_stage_only(self):
+        self.manager.job = {'imported': True, 'running': True, 'current': 'imported',
+                            'results': {'imported': {'_stage_started': 100, '_job_started': 90}}}
+        with patch('session_admin.is_builtin_admin', return_value=True), patch(
+                'session_admin.time.monotonic', return_value=104):
+            response = await self.manager.imported_progress(Request({}))
+        self.assertIn('"stage_elapsed": 4', response.text)
+        self.manager.job['running'] = False
+        with patch('session_admin.is_builtin_admin', return_value=True), patch(
+                'session_admin.time.monotonic', return_value=200):
+            response = await self.manager.imported_progress(Request({}))
+        self.assertIn('"stage_elapsed": null', response.text)
 
     async def test_reissue_uses_source_proxy_and_persists_it(self):
         import json

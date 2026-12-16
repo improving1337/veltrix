@@ -3321,7 +3321,7 @@ async def api_upload_start(request):
         account_proxy.parse_proxy(proxy_url)
     except ValueError as exc:
         fail(str(exc))
-    if not await PROXY_HEALTH.verify(proxy_url, fresh=True):
+    if not await PROXY_HEALTH.verify(proxy_url):
         fail("Прокси не подключается к Telegram. Укажите рабочий прокси.", web.HTTPServiceUnavailable)
     if UPLOAD_JOB.get("status") == "running":
         fail("Загрузка уже выполняется")
@@ -3646,7 +3646,7 @@ async def main():
 
     deploy = account_deploy.AccountDeploy(BASE_DIR, lambda: ACCOUNTS, connect_new_accounts,
                                          client_factory=new_login_client,
-                                         proxy_check=lambda value: PROXY_HEALTH.verify(value, fresh=True))
+                                         proxy_check=PROXY_HEALTH.verify)
     deploy.register(app)
     SECURITY.register(app)
 
