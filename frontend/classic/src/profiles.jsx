@@ -18,6 +18,7 @@ const columns = [
   ['username','Юзернейм',a=>a.username?'@'+a.username:'—'],
   ['flag','Метка',a=>flags[a.flag]||flags.general],
   ['status','Статус',a=>a.frozen?'Заморожен':a.connected?'Подключён':a.available&&a.id?'Готов к работе':a.status==='онлайн'?'Соединение потеряно':a.status||'Отключён'],
+  ['probe','Проверка сессии',a=>a.probe?.checked_at?`${a.probe.message} · ${moscow(a.probe.checked_at)}`:'Ожидает проверки'],
   ['phone','Телефон',a=>a.phone||'—'],
   ['birthday','День рождения',a=>a.profile_meta?.birthday||'—'],
   ['avatar_count','Аватарки',a=>a.profile_meta?.avatar_count??null],
@@ -380,7 +381,8 @@ function Profile({account,settings,reload,back,deleted}) {
       </div>
       <dl className="mt-4 grid gap-2 text-sm sm:grid-cols-3">
         {[['Источник',account.import_source||'None'],['Дата добавления (МСК)',moscow(account.added_at)],
-          ['Устройство',account.device],['Прокси Telegram',account.proxy]].map(([label,value])=>
+          ['Устройство',account.device],['Прокси Telegram',account.proxy],
+          ['Проверка сессии',account.probe?.checked_at?`${account.probe.message} · ${moscow(account.probe.checked_at)}`:'Ожидает проверки']].map(([label,value])=>
           <div key={label} className="min-w-0"><dt className="text-muted-foreground">{label}</dt><dd className="break-words">{value||'—'}</dd></div>)}
       </dl>
     </Card>

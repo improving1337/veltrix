@@ -47,6 +47,7 @@ import account_music_manager
 import account_activity
 import account_deploy
 import account_proxy
+import account_probe
 import account_language
 import account_flags
 import message_photos
@@ -110,6 +111,7 @@ ACCOUNTS: dict[str, Account] = {}
 ACCOUNT_FLAGS = None
 PANEL_PREFERENCES = None
 ACCOUNT_ACTIVITY = None
+ACCOUNT_PROBE = None
 ACCOUNT_LEAVE_JOBS = {}
 INBOX_GENERATION = 0
 ACCOUNT_LOAD_ERRORS: dict[str, str] = {}  # malformed JSON, absent/corrupted session files
@@ -380,6 +382,7 @@ def ser_account(a):
             "error_kind": a.error_kind,
             "last_error": a.last_error,
             "next_retry_at": a.next_retry_at,
+            "probe": ACCOUNT_PROBE.info(a.name) if ACCOUNT_PROBE else None,
             "security": SECURITY.info(a.name),
             "session_owned": SESSION_ADMIN.owned(a) if SESSION_ADMIN else False,
             "import_source": getattr(a, "import_metadata", {}).get("import_source"),
@@ -959,9 +962,9 @@ async def check_account_freeze(client):
     return freeze
 
 
-async def connect_account(acc):
+async def connect_account(acc, *, force_check=False):
     """One connection attempt with explicit failure cause and bounded wall-clock time."""
-    if acc.me is not None and acc.client.is_connected():
+    if not force_check and acc.me is not None and acc.client.is_connected():
         return True
     if acc.connecting:
         return False
@@ -977,9 +980,11 @@ async def connect_account(acc):
             await asyncio.wait_for(acc.client.connect(), timeout=45)
             # get_me() raises real session errors, unlike is_user_authorized().
             me = await asyncio.wait_for(acc.client.get_me(), timeout=30)
-            if me is not None and time.time() - acc.freeze_checked_at > 3600:
-                acc.freeze = await check_account_freeze(acc.client)
-                acc.freeze_checked_at = time.time()
+            if me is not None and (force_check or time.time() - acc.freeze_checked_at > 3600):
+                freeze = await check_account_freeze(acc.client)
+                if freeze is not None:
+                    acc.freeze = freeze
+                    acc.freeze_checked_at = time.time()
         if me is None:
             _failed_connect(acc, UNAUTHORIZED_SESSION, "session", session_lost=True)
             try:
@@ -1056,6 +1061,29 @@ async def connect_account(acc):
         return False
     finally:
         acc.connecting = False
+
+
+async def probe_account(acc):
+    """Verify one account through its configured Telegram client and proxy."""
+    if ACCOUNTS.get(acc.name) is not acc:
+        return {'ok': False, 'kind': 'removed', 'message': 'Аккаунт удалён'}
+    async with acc.demand_lock:
+        for _ in range(900):
+            if not acc.connecting:
+                break
+            await asyncio.sleep(.1)
+        if acc.connecting:
+            return {'ok': False, 'kind': 'busy', 'message': 'Проверка отложена: аккаунт занят'}
+        started = time.time()
+        if not await connect_account(acc, force_check=True):
+            return {'ok': False, 'kind': acc.error_kind or 'error',
+                    'message': acc.last_error or 'Не удалось проверить сессию'}
+        if is_frozen(acc):
+            return {'ok': False, 'kind': 'frozen', 'message': 'Аккаунт заморожен'}
+        if acc.freeze_checked_at < started:
+            return {'ok': False, 'kind': 'unknown',
+                    'message': 'Сессия работает; статус заморозки не получен'}
+        return {'ok': True, 'kind': 'ok', 'message': 'Сессия работает, заморозки нет'}
 
 
 async def monitor_account_proxies(poll_seconds=30):
@@ -3693,7 +3721,7 @@ async def stop_http_background(app):
 
 
 async def main():
-    global PANEL_PASSWORD, SESSION_ADMIN, ACCOUNT_FLAGS, PANEL_PREFERENCES, ACCOUNT_ACTIVITY
+    global PANEL_PASSWORD, SESSION_ADMIN, ACCOUNT_FLAGS, PANEL_PREFERENCES, ACCOUNT_ACTIVITY, ACCOUNT_PROBE
     print("[START] Скрипт запущен.", flush=True)
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -3713,6 +3741,7 @@ async def main():
     ACCOUNT_ACTIVITY.prune()
     sort_incoming()
     load_accounts()
+    ACCOUNT_PROBE = account_probe.AccountProbe(BASE_DIR, lambda: ACCOUNTS, probe_account)
     if not ACCOUNTS:
         print("[!] Аккаунтов пока нет — добавь их во вкладке «Загрузка» или положи файлы в папку Sorting.", flush=True)
     else:
@@ -3953,6 +3982,7 @@ async def main():
         history_ready.set()
     retry_task = asyncio.create_task(reconnect_failed_accounts(), name="telegram-auto-reconnect")
     proxy_task = asyncio.create_task(monitor_account_proxies(), name="telegram-proxy-monitor")
+    probe_task = asyncio.create_task(ACCOUNT_PROBE.run(), name="telegram-daily-account-probe")
     if connect_task:
         print("[TELEGRAM] Подключения запущены в фоне (не более 4 одновременно).", flush=True)
     print("[TELEGRAM] Автоповтор временных сетевых ошибок включён; ошибки сессий показываются без повторов.", flush=True)
@@ -3960,7 +3990,7 @@ async def main():
         await stop.wait()
     finally:
         print("[STOP] Останавливаю панель.", flush=True)
-        tasks = [retry_task, proxy_task]
+        tasks = [retry_task, proxy_task, probe_task]
         if tunnel_task:
             tasks.append(tunnel_task)
         for task in tasks:
