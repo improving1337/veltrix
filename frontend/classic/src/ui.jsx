@@ -70,7 +70,8 @@ export function AccountAvatar({account, size = 'sm', ...props}) {
   return <Avatar src={account.connected ? accountPath(account.name)+'/avatar?v='+url(account.avatar_ver || 0) : undefined} alt={fullName(account)} fallback={fullName(account).slice(0,2).toUpperCase()} size={size} {...props}/>
 }
 export function AccountState({account}) {
-  const values = account.frozen ? ['destructive','Заморожен'] : account.connected ? ['success','Активен'] : ['neutral',account.status || 'Отключён']
+  const status = account.status === 'онлайн' ? 'Соединение потеряно' : account.status || 'Отключён'
+  const values = account.frozen ? ['destructive','Заморожен'] : account.connected ? ['success','Активен'] : ['neutral',status]
   return <Badge variant="soft" color={values[0]}>{values[1]}</Badge>
 }
 export function FormActions({children}) {

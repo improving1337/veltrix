@@ -17,7 +17,7 @@ import {PageHeader} from './page-header'
 const columns = [
   ['username','Юзернейм',a=>a.username?'@'+a.username:'—'],
   ['flag','Метка',a=>flags[a.flag]||flags.general],
-  ['status','Статус',a=>a.frozen?'Заморожен':a.connected?'Активен':a.status||'Отключён'],
+  ['status','Статус',a=>a.frozen?'Заморожен':a.connected?'Активен':a.status==='онлайн'?'Соединение потеряно':a.status||'Отключён'],
   ['phone','Телефон',a=>a.phone||'—'],
   ['birthday','День рождения',a=>a.profile_meta?.birthday||'—'],
   ['avatar_count','Аватарки',a=>a.profile_meta?.avatar_count??null],

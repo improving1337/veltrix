@@ -40,7 +40,8 @@ class AccountFlagTests(unittest.IsolatedAsyncioTestCase):
             with patch.multiple(main, ACCOUNT_FLAGS=self.flags, PANEL_PREFERENCES=self.prefs, ACCOUNTS=accounts,
                                 ACCOUNT_DIR=folders['Account'], SESSION_DIR=folders['Session'],
                                 ACCOUNT_LOAD_ERRORS={}), patch.object(
-                                    main.account_activity, "TrackedTelegramClient", side_effect=lambda *a, **kw: SimpleNamespace()):
+                                    main.account_activity, "TrackedTelegramClient",
+                                    side_effect=lambda *a, **kw: SimpleNamespace(is_connected=lambda: True)):
                 self.assertEqual([acc.name for acc in add_session('existing')], ['existing'])
                 response = await client.post('/settings', json={'autopilot_for_new_accounts': True})
                 self.assertEqual(response.status, 200)

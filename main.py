@@ -333,12 +333,15 @@ def is_frozen(acc):
 
 def service_clients(general_only=False):
     return {name: acc.client for name, acc in ACCOUNTS.items()
-            if acc.me is not None and not is_frozen(acc) and (not general_only or general_account(name))}
+            if acc.me is not None and acc.client.is_connected() and not is_frozen(acc)
+            and (not general_only or general_account(name))}
 
 
 def ser_account(a):
     me = a.me
-    return {"name": a.name, "flag": flag_for(a.name), "connected": bool(me is not None and a.client.is_connected()), "spam_status": SPAM_STATUS.get(str(me.id)) if me else None, "status": a.status,
+    connected = bool(me is not None and a.client.is_connected())
+    status = "Соединение потеряно" if not connected and a.status == "онлайн" else a.status
+    return {"name": a.name, "flag": flag_for(a.name), "connected": connected, "spam_status": SPAM_STATUS.get(str(me.id)) if me else None, "status": status,
             "id": me.id if me else None, "phone": (me.phone or "") if me else "",
             "frozen": is_frozen(a), "freeze": getattr(a, 'freeze', None),
             "first_name": (me.first_name or "") if me else "", "last_name": (me.last_name or "") if me else "",
