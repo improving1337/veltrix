@@ -112,6 +112,7 @@ ACCOUNT_FLAGS = None
 PANEL_PREFERENCES = None
 ACCOUNT_ACTIVITY = None
 ACCOUNT_PROBE = None
+PROBE_ONLINE_SECONDS = 30
 ACCOUNT_LEAVE_JOBS = {}
 INBOX_GENERATION = 0
 ACCOUNT_LOAD_ERRORS: dict[str, str] = {}  # malformed JSON, absent/corrupted session files
@@ -1068,22 +1069,43 @@ async def probe_account(acc):
     if ACCOUNTS.get(acc.name) is not acc:
         return {'ok': False, 'kind': 'removed', 'message': 'Аккаунт удалён'}
     async with acc.demand_lock:
-        for _ in range(900):
-            if not acc.connecting:
-                break
-            await asyncio.sleep(.1)
-        if acc.connecting:
-            return {'ok': False, 'kind': 'busy', 'message': 'Проверка отложена: аккаунт занят'}
-        started = time.time()
-        if not await connect_account(acc, force_check=True):
-            return {'ok': False, 'kind': acc.error_kind or 'error',
-                    'message': acc.last_error or 'Не удалось проверить сессию'}
-        if is_frozen(acc):
-            return {'ok': False, 'kind': 'frozen', 'message': 'Аккаунт заморожен'}
-        if acc.freeze_checked_at < started:
-            return {'ok': False, 'kind': 'unknown',
-                    'message': 'Сессия работает; статус заморозки не получен'}
-        return {'ok': True, 'kind': 'ok', 'message': 'Сессия работает, заморозки нет'}
+        idle_seconds = getattr(acc.client, 'demand_idle_seconds', 5)
+        if on_demand():
+            acc.client.demand_idle_seconds = max(idle_seconds, PROBE_ONLINE_SECONDS + 5)
+        try:
+            for _ in range(900):
+                if not acc.connecting:
+                    break
+                await asyncio.sleep(.1)
+            if acc.connecting:
+                return {'ok': False, 'kind': 'busy', 'message': 'Проверка отложена: аккаунт занят'}
+            started = time.time()
+            if not await connect_account(acc, force_check=True):
+                return {'ok': False, 'kind': acc.error_kind or 'error',
+                        'message': acc.last_error or 'Не удалось проверить сессию'}
+            if is_frozen(acc):
+                return {'ok': False, 'kind': 'frozen', 'message': 'Аккаунт заморожен'}
+            if acc.freeze_checked_at < started:
+                return {'ok': False, 'kind': 'unknown',
+                        'message': 'Сессия работает; статус заморозки не получен'}
+            online_error = None
+            offline_error = None
+            try:
+                online_error = await presence.keeper.hold(acc.name, acc.client, 'daily')
+                if not online_error:
+                    await asyncio.sleep(PROBE_ONLINE_SECONDS)
+            finally:
+                offline_error = await presence.keeper.release(acc.name, acc.client)
+            if online_error:
+                return {'ok': False, 'kind': 'presence', 'message': 'Сессия работает; не удалось выйти в сеть'}
+            if offline_error:
+                return {'ok': False, 'kind': 'presence', 'message': 'Сессия работает; не удалось завершить онлайн-статус'}
+            return {'ok': True, 'kind': 'ok', 'message': 'Сессия работает, заморозки нет; был в сети 30 с'}
+        finally:
+            if on_demand():
+                acc.client.demand_idle_seconds = idle_seconds
+                if acc.client.is_connected():
+                    acc.client._schedule_idle_disconnect()
 
 
 async def monitor_account_proxies(poll_seconds=30):

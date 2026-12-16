@@ -3,11 +3,13 @@ import tempfile
 import time
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from telethon import types
+from telethon.tl.functions.account import UpdateStatusRequest
 
 import main
+from presence import PresenceKeeper
 from account_probe import AccountProbe, DAY_SECONDS
 
 
@@ -71,10 +73,51 @@ class ProbeTests(unittest.IsolatedAsyncioTestCase):
             target.freeze_checked_at = time.time() + 1
             return True
 
-        with patch.object(main, 'ACCOUNTS', {'one': account}), patch.object(main, 'connect_account', connect):
+        with patch.object(main, 'ACCOUNTS', {'one': account}), \
+             patch.object(main, 'connect_account', connect), \
+             patch.object(main, 'PROBE_ONLINE_SECONDS', 0), \
+             patch.object(main, 'on_demand', return_value=False), \
+             patch.object(main.presence.keeper, 'hold', new=AsyncMock(return_value=None)), \
+             patch.object(main.presence.keeper, 'release', new=AsyncMock(return_value=None)):
             self.assertEqual((await main.probe_account(account))['kind'], 'ok')
             frozen[0] = True
             self.assertEqual((await main.probe_account(account))['kind'], 'frozen')
+
+    async def test_probe_sends_online_then_offline_and_holds_connection(self):
+        requests = []
+
+        class Client:
+            demand_idle_seconds = 5
+            is_connected = lambda self: True
+            _schedule_idle_disconnect = Mock()
+
+            async def __call__(self, request):
+                requests.append(request)
+
+        client = Client()
+        account = main.Account('one', client)
+
+        async def connect(target, *, force_check=False):
+            self.assertTrue(force_check)
+            self.assertEqual(client.demand_idle_seconds, 35)
+            target.me = SimpleNamespace(id=1)
+            target.freeze = {'frozen': False}
+            target.freeze_checked_at = time.time() + 1
+            return True
+
+        keeper = PresenceKeeper()
+        with patch.object(main, 'ACCOUNTS', {'one': account}), \
+             patch.object(main, 'connect_account', connect), \
+             patch.object(main, 'on_demand', return_value=True), \
+             patch.object(main.presence, 'keeper', keeper), \
+             patch.object(main.asyncio, 'sleep', new_callable=AsyncMock) as sleep:
+            result = await main.probe_account(account)
+        self.assertTrue(result['ok'])
+        self.assertEqual([request.offline for request in requests], [False, True])
+        self.assertTrue(all(isinstance(request, UpdateStatusRequest) for request in requests))
+        sleep.assert_awaited_once_with(30)
+        self.assertEqual(client.demand_idle_seconds, 5)
+        client._schedule_idle_disconnect.assert_called_once()
 
     async def test_force_check_refreshes_connected_session_and_freeze(self):
         client = AsyncMock()

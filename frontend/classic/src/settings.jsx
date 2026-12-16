@@ -92,7 +92,7 @@ function PanelSettings({data,reload,editable}) {
       <Check checked={form.force_russian_sessions} onChange={value=>set('force_russian_sessions',value)}>Запускать все сессии Telegram с русским языком</Check>
       <Check checked={form.connect_on_demand!==false} onChange={value=>set('connect_on_demand',value)}>Подключать аккаунты по требованию</Check>
       <p className="text-sm text-muted-foreground">При включении аккаунт подключается для действия и отключается после короткого простоя. Новые сообщения появятся при следующем подключении этого аккаунта.</p>
-      <p className="text-sm text-muted-foreground">Проверка сессий распределена на сутки: панель последовательно подключает каждый аккаунт, проверяет авторизацию и заморозку через его прокси. Интервал между проверками — примерно 86400 секунд / число аккаунтов, независимо от метки.</p>
+      <p className="text-sm text-muted-foreground">Проверка сессий распределена на сутки: панель последовательно подключает каждый аккаунт через его прокси, проверяет авторизацию и заморозку, выводит в сеть на 30 секунд и отправляет статус выхода. Интервал между проверками — примерно 86400 секунд / число аккаунтов, независимо от метки.</p>
       <p className="text-sm text-muted-foreground">Для уже загруженных аккаунтов настройка применяется после перезапуска панели.</p>
       <Problem message={action.error}/>
       {saved&&<p className="text-sm text-success-text" role="status">Настройки сохранены.</p>}
