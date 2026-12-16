@@ -90,7 +90,7 @@ function PanelSettings({data,reload,editable}) {
       <Check disabled={form.inbox_enabled===false} checked={form.inbox_russian_only} onChange={value=>set('inbox_russian_only',value)}>Показывать диалоги с русскими словами в последнем сообщении и сообщения Telegram (777000)</Check>
       <Check checked={form.autopilot_for_new_accounts} onChange={value=>set('autopilot_for_new_accounts',value)}>Назначать «Автопилот» новым аккаунтам</Check>
       <Check checked={form.force_russian_sessions} onChange={value=>set('force_russian_sessions',value)}>Запускать все сессии Telegram с русским языком</Check>
-      <Check checked={form.connect_on_demand!==false} onChange={value=>set('connect_on_demand',value)}>Подключать аккаунты по требованию</Check>
+      <p>Аккаунты подключаются только для выполнения действий и отключаются после них. Фоновые выходы в сеть отключены.</p>
       <p className="text-sm text-muted-foreground">При включении аккаунт подключается для действия и отключается после короткого простоя. Новые сообщения появятся при следующем подключении этого аккаунта.</p>
       <p className="text-sm text-muted-foreground">Проверка сессий распределена на сутки: панель последовательно подключает каждый аккаунт через его прокси, проверяет авторизацию и заморозку, выводит в сеть на 8 секунд и отключается. Интервал между проверками — примерно 86400 секунд / число аккаунтов, независимо от метки.</p>
       <p className="text-sm text-muted-foreground">Для уже загруженных аккаунтов настройка применяется после перезапуска панели.</p>

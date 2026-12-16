@@ -337,7 +337,7 @@ def is_frozen(acc):
 
 
 def on_demand():
-    return bool(PANEL_PREFERENCES and PANEL_PREFERENCES.values['connect_on_demand'])
+    return True
 
 
 def account_available(acc):
@@ -836,6 +836,7 @@ def load_accounts():
                     return await connect_account(target)
             client.demand_enabled = on_demand
             client.demand_connect = demand_connect
+            client.demand_available = lambda target=acc: not is_frozen(target) and target.error_kind not in ('session', 'proxy', 'other')
         except Exception as exc:
             ACCOUNT_LOAD_ERRORS[name] = f"ошибка открытия сессии [{type(exc).__name__}]: {exc}"[:240]
             print(f"[LOAD] {name}: {ACCOUNT_LOAD_ERRORS[name]}", flush=True)
@@ -924,8 +925,9 @@ def record_runtime_account_issue(name, error):
     if error in account_activity.FREEZE_ERRORS:
         acc.freeze = {"frozen": True}
         acc.status = "Заморожен"
-        ACCOUNT_ACTIVITY.observe(acc)
-        ACCOUNT_ACTIVITY.issue(name, "frozen")
+        if ACCOUNT_ACTIVITY:
+            ACCOUNT_ACTIVITY.observe(acc)
+            ACCOUNT_ACTIVITY.issue(name, "frozen")
     else:
         _failed_connect(acc, DEAD_REASONS.get(error, "Требуется повторный вход"), "session",
                         session_lost=error in account_activity.SESSION_ERRORS)
@@ -969,7 +971,10 @@ async def connect_account(acc, *, force_check=False):
         return True
     if acc.connecting:
         return False
+    if not force_check and (is_frozen(acc) or acc.error_kind == 'session'):
+        return False
     acc.connecting = True
+    acc.client._validation_task = asyncio.current_task()
     acc.connect_attempts += 1
     acc.next_retry_at = None
     acc.status = f"подключение · попытка {acc.connect_attempts}"
@@ -1022,18 +1027,6 @@ async def connect_account(acc, *, force_check=False):
             if key:
                 INDEX[norm(key)] = acc
         print(f"[{acc.label}] {acc.status} (попытка {acc.connect_attempts}): ID {me.id}", flush=True)
-        if on_demand():
-            acc.client._schedule_idle_disconnect()
-            if not force_check and SECURITY.state.get('enabled', True):
-                asyncio.create_task(SECURITY.check(acc), name=f'security-check-{acc.name}')
-            if not force_check and inbox_enabled():
-                async def catch_up():
-                    try:
-                        await load_recent_dialogs(acc, 20, INBOX_GENERATION)
-                        publish({'type': 'read'})
-                    except Exception as exc:
-                        logging.warning('[INBOX] %s: %s: %s', acc.name, type(exc).__name__, exc)
-                asyncio.create_task(catch_up(), name=f'inbox-catchup-{acc.name}')
         return True
     except asyncio.CancelledError:
         raise
@@ -1061,7 +1054,10 @@ async def connect_account(acc, *, force_check=False):
             pass
         return False
     finally:
+        acc.client._validation_task = None
         acc.connecting = False
+        if getattr(acc.client, '_operation_owner', None) is None and acc.client.is_connected():
+            await acc.client.disconnect()
 
 
 async def probe_account(acc):
@@ -3578,8 +3574,6 @@ def account_tasks(app, acc, user):
     copied = app[PROFILE_COPIES].status(acc) if acc.me else None
     if copied and copied["state"] in ("waiting", "running"):
         tasks.append({"label": "Запланированная смена аватарки"})
-    if acc.me and not is_frozen(acc) and general_account(acc.name) and presence.keeper.info(acc.name)["next"]:
-        tasks.append({"label": "Выход в онлайн по расписанию"})
     job = ACCOUNT_LEAVE_JOBS.get(acc.name)
     if user.can("accounts.leave") and job and job["running"]:
         tasks.append({"label": "Массовая отписка"})
@@ -4005,15 +3999,14 @@ async def main():
         history_ready.set()
     retry_task = asyncio.create_task(reconnect_failed_accounts(), name="telegram-auto-reconnect")
     proxy_task = asyncio.create_task(monitor_account_proxies(), name="telegram-proxy-monitor")
-    probe_task = asyncio.create_task(ACCOUNT_PROBE.run(), name="telegram-daily-account-probe")
     if connect_task:
         print("[TELEGRAM] Подключения запущены в фоне (не более 4 одновременно).", flush=True)
-    print("[TELEGRAM] Автоповтор временных сетевых ошибок включён; ошибки сессий показываются без повторов.", flush=True)
+    print("[TELEGRAM] Подключение только при действии; фоновые выходы в сеть отключены.", flush=True)
     try:
         await stop.wait()
     finally:
         print("[STOP] Останавливаю панель.", flush=True)
-        tasks = [retry_task, proxy_task, probe_task]
+        tasks = [retry_task, proxy_task]
         if tunnel_task:
             tasks.append(tunnel_task)
         for task in tasks:

@@ -237,7 +237,7 @@ class TrackedTelegramClient(TelegramClient):
     demand_idle_seconds = 5
 
     def available(self):
-        return bool(self.demand_enabled and self.demand_enabled()) or bool(self.is_connected())
+        return not getattr(self, '_terminal_error', None) and (bool(self.demand_enabled and self.demand_enabled()) or bool(self.is_connected()))
 
     def _schedule_idle_disconnect(self, delay=None):
         previous = getattr(self, '_demand_idle_task', None)
@@ -262,57 +262,94 @@ class TrackedTelegramClient(TelegramClient):
         self._demand_idle_task = asyncio.create_task(idle())
 
     async def _call(self, sender, request, ordered=False, flood_sleep_threshold=None):
-        demand = bool(self.demand_enabled and self.demand_enabled())
-        if demand:
+        if not (self.demand_enabled and self.demand_enabled()):
+            return await self._tracked_call(sender, request, ordered, flood_sleep_threshold)
+        # Connection validation calls get_me() through this same method. It must
+        # neither acquire the lock again nor disconnect its caller's connection.
+        task = asyncio.current_task()
+        if (getattr(self, '_operation_owner', None) is task
+                or getattr(self, '_validation_task', None) is task):
+            return await self._tracked_call(sender, request, ordered, flood_sleep_threshold)
+        if not hasattr(self, '_operation_lock'):
+            self._operation_lock = asyncio.Lock()
+        async with self._operation_lock:
+            if (getattr(self, 'demand_available', None) and not self.demand_available()):
+                raise ConnectionError('Аккаунт недоступен')
+            if getattr(self, '_terminal_error', None):
+                raise ConnectionError('Аккаунт недоступен: ' + self._terminal_error)
+            self._operation_owner = task
             idle = getattr(self, '_demand_idle_task', None)
             if idle is not None:
-                if getattr(self, '_demand_disconnecting', False):
-                    await idle
-                else:
-                    idle.cancel()
-            if not self.is_connected():
-                if not self.demand_connect or not await self.demand_connect():
-                    raise ConnectionError('Не удалось подключить аккаунт Telegram')
-            self._demand_calls = getattr(self, '_demand_calls', 0) + 1
-        activity = self.activity
-        try:
-            if activity is None:
-                return await super()._call(sender, request, ordered, flood_sleep_threshold)
-            batch = request if isinstance(request, (tuple, list)) else [request]
-            actions = [type(item).__name__.startswith(ACTION_PREFIXES)
-                       or isinstance(item, GetMessagesViewsRequest) and item.increment for item in batch]
+                idle.cancel()
+            from telethon.tl.functions.account import UpdateStatusRequest
             try:
-                result = await super()._call(sender, request, ordered, flood_sleep_threshold)
-            except MultiError as exc:
-                for error, action, item in zip(exc.exceptions, actions, batch):
-                    if error:
-                        self.record_error(activity, error)
-                    elif action:
-                        activity.count(self.account_name, actions=1)
-                        activity.remember(self.activity_identity, item)
-                raise
-            except (RPCError, OSError, TimeoutError) as exc:
-                self.record_error(activity, exc)
-                raise
-            else:
-                activity.count(self.account_name, actions=sum(actions))
-                for item, action in zip(batch, actions):
-                    if action:
-                        activity.remember(self.activity_identity, item)
-                return result
+                if not self.is_connected():
+                    if not self.demand_connect or not await self.demand_connect():
+                        raise ConnectionError('Не удалось подключить аккаунт Telegram')
+                if getattr(self, 'demand_available', None) and not self.demand_available():
+                    raise ConnectionError('Аккаунт недоступен')
+                if getattr(self, '_terminal_error', None):
+                    raise ConnectionError('Аккаунт недоступен: ' + self._terminal_error)
+                # demand_connect may have replaced the sender while reconnecting.
+                sender = getattr(self, '_sender', sender)
+                await self._tracked_call(sender, UpdateStatusRequest(offline=False))
+                return await self._tracked_call(sender, request, ordered, flood_sleep_threshold)
             finally:
-                activity.count(self.account_name, requests=len(batch))
+                try:
+                    if self.is_connected():
+                        try:
+                            await self._tracked_call(self._sender, UpdateStatusRequest(offline=True))
+                        except Exception:
+                            # A revoked session cannot send an offline update.
+                            pass
+                finally:
+                    try:
+                        if self.is_connected():
+                            await self.disconnect()
+                    finally:
+                        self._operation_owner = None
+
+    async def _tracked_call(self, sender, request, ordered=False, flood_sleep_threshold=None):
+        activity = self.activity
+        if activity is None:
+            try:
+                return await super()._call(sender, request, ordered, flood_sleep_threshold)
+            except (RPCError, OSError, TimeoutError) as exc:
+                self.record_error(None, exc)
+                raise
+        batch = request if isinstance(request, (tuple, list)) else [request]
+        actions = [type(item).__name__.startswith(ACTION_PREFIXES)
+                   or isinstance(item, GetMessagesViewsRequest) and item.increment for item in batch]
+        try:
+            result = await super()._call(sender, request, ordered, flood_sleep_threshold)
+        except MultiError as exc:
+            for error, action, item in zip(exc.exceptions, actions, batch):
+                if error:
+                    self.record_error(activity, error)
+                elif action:
+                    activity.count(self.account_name, actions=1)
+                    activity.remember(self.activity_identity, item)
+            raise
+        except (RPCError, OSError, TimeoutError) as exc:
+            self.record_error(activity, exc)
+            raise
+        else:
+            activity.count(self.account_name, actions=sum(actions))
+            for item, action in zip(batch, actions):
+                if action:
+                    activity.remember(self.activity_identity, item)
+            return result
         finally:
-            if demand:
-                self._demand_calls -= 1
-                if self._demand_calls == 0:
-                    self._schedule_idle_disconnect()
+            activity.count(self.account_name, requests=len(batch))
 
 
     def record_error(self, activity, exc):
         error = type(exc).__name__
         limited = error.startswith(("Flood", "PeerFlood", "SlowMode", "Frozen", "ChatWriteForbidden",
                                     "UserBannedInChannel"))
-        activity.count(self.account_name, errors=1, restrictions=int(limited))
+        if activity is not None:
+            activity.count(self.account_name, errors=1, restrictions=int(limited))
+        if error in SESSION_ERRORS | FREEZE_ERRORS:
+            self._terminal_error = error
         if self.issue_handler and error in SESSION_ERRORS | FREEZE_ERRORS:
             self.issue_handler(self.account_name, error)

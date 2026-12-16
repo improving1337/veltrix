@@ -53,7 +53,7 @@ class OnDemandTests(unittest.IsolatedAsyncioTestCase):
             monitor = Monitor(f'{directory}/automatic.json', lambda: {'ready': client})
             self.assertIs(monitor.client(random_reader=True), client)
 
-    async def test_request_wakes_and_idle_disconnects(self):
+    async def test_each_request_connects_goes_online_then_offline_and_disconnects(self):
         client = TrackedTelegramClient(StringSession(), 2040, 'b18441a1ff607e10a989891a5462e627')
         connected = False
         calls = 0
@@ -76,7 +76,10 @@ class OnDemandTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(TelegramClient, '_call', new_callable=AsyncMock) as rpc:
             await client._call(None, object())
             self.assertEqual(calls, 1)
-            self.assertEqual(rpc.await_count, 1)
+            self.assertEqual(rpc.await_count, 3)
+            self.assertFalse(connected)
+            self.assertFalse(rpc.await_args_list[0].args[1].offline)
+            self.assertTrue(rpc.await_args_list[2].args[1].offline)
             await asyncio.sleep(.03)
             self.assertFalse(connected)
             await client._call(None, object())
@@ -87,3 +90,65 @@ class OnDemandTests(unittest.IsolatedAsyncioTestCase):
             client._schedule_idle_disconnect(delay=0)
             await asyncio.sleep(.01)
             self.assertFalse(connected)
+
+    async def test_terminal_service_errors_block_queued_requests_and_reduce_active_count(self):
+        from telethon import types
+        from telethon.errors import SessionRevokedError, FrozenMethodInvalidError
+        from telethon.tl.functions.account import UpdateStatusRequest
+        import dashboard
+        for error_type in (SessionRevokedError, FrozenMethodInvalidError):
+            with self.subTest(error=error_type.__name__):
+                client = TrackedTelegramClient(StringSession(), 2040, 'b18441a1ff607e10a989891a5462e627')
+                connected = False
+                events = []
+
+                async def connect():
+                    nonlocal connected
+                    connected = True
+                    events.append('connect')
+                    return True
+
+                async def disconnect():
+                    nonlocal connected
+                    events.append('disconnect')
+                    connected = False
+
+                async def rpc(sender, request, *args):
+                    if isinstance(request, UpdateStatusRequest):
+                        events.append('offline' if request.offline else 'online')
+                        return True
+                    events.append('action')
+                    raise error_type(request=None)
+
+                client.demand_enabled = lambda: True
+                client.demand_connect = connect
+                client.is_connected = lambda: connected
+                client.disconnect = disconnect
+                client.issue_handler = main.record_runtime_account_issue
+                client.account_name = 'sample'
+                account = main.Account('sample', client)
+                account.me = types.User(123, first_name='Test')
+                with tempfile.TemporaryDirectory() as directory, patch.dict(main.ACCOUNTS, {'sample': account}, clear=True), \
+                     patch.object(main, 'ACCOUNT_ACTIVITY', None), \
+                     patch.object(TelegramClient, '_call', side_effect=rpc):
+                    overview = dashboard.Dashboard(directory, lambda: main.ACCOUNTS, lambda: {})
+                    self.assertEqual(overview.snapshot({})['active'], 1)
+                    self.assertTrue(main.account_available(account))
+                    with self.assertRaises(error_type):
+                        await client._call(None, object())
+                    self.assertEqual(events, ['connect', 'online', 'action', 'offline', 'disconnect'])
+                    self.assertEqual(overview.snapshot({})['active'], 0)
+                    self.assertFalse(main.account_selectable(account))
+                    self.assertFalse(client.available())
+                    self.assertEqual(main.order_clients(), {})
+                    self.assertTrue(main.is_frozen(account) or account.error_kind == 'session')
+                    with self.assertRaises(ConnectionError):
+                        await client._call(None, object())
+                    self.assertEqual(events.count('connect'), 1)
+
+    async def test_periodic_presence_cannot_start(self):
+        import presence
+        keeper = presence.PresenceKeeper()
+        keeper.start()
+        self.assertIsNone(keeper.task)
+        self.assertIsNone(keeper.info('sample')['next'])
