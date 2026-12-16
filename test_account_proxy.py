@@ -1,12 +1,16 @@
 import asyncio
 import json
+import logging
 import tempfile
 import unittest
+from collections import defaultdict
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
-from account_proxy import ProxyHealth, parse_proxy, probe_proxy, proxy_label
+from python_socks import ProxyConnectionError
+from telethon.network.connection.tcpfull import ConnectionTcpFull
+from account_proxy import ProxyHealth, parse_proxy, probe_proxy, proxy_for_session, proxy_label
 
 
 class AccountProxyTests(unittest.TestCase):
@@ -22,8 +26,32 @@ class AccountProxyTests(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 parse_proxy(value)
 
+    def test_standalone_session_uses_saved_proxy_and_rejects_bad_config(self):
+        proxy_url = "http://user:password@127.0.0.1:3128"
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "one.json"
+            self.assertIsNone(proxy_for_session("Session/one.session", directory))
+            config.write_text(json.dumps({"proxy": proxy_url}))
+            self.assertEqual(proxy_for_session("Session/one.session", directory), parse_proxy(proxy_url))
+            config.write_text(json.dumps({"proxy": "not-a-proxy"}))
+            with self.assertRaises(ValueError):
+                proxy_for_session("Session/one.session", directory)
+
 
 class AccountProxyUpdateTests(unittest.IsolatedAsyncioTestCase):
+    async def test_telethon_does_not_open_direct_socket_after_proxy_failure(self):
+        proxy = parse_proxy("http://user:password@127.0.0.1:3128")
+        connection = ConnectionTcpFull("149.154.167.50", 443, 2,
+                                       loggers=defaultdict(lambda: logging.getLogger("test")),
+                                       proxy=proxy)
+        with patch.object(connection, "_proxy_connect",
+                          new=AsyncMock(side_effect=ProxyConnectionError("failed"))), patch(
+                              "telethon.network.connection.connection.asyncio.open_connection",
+                              new=AsyncMock()) as direct:
+            with self.assertRaises(ProxyConnectionError):
+                await connection._connect(timeout=1)
+            direct.assert_not_awaited()
+
     async def test_probe_uses_proxy_for_telegram_endpoint(self):
         proxy_url = "http://user:password@127.0.0.1:3128"
         socket = SimpleNamespace(close=Mock())

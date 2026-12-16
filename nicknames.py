@@ -2,9 +2,11 @@
 import asyncio
 import csv
 import os
+from pathlib import Path
 
 from telethon import TelegramClient
 from telethon.errors import FloodWaitError
+from account_proxy import proxy_for_session
 
 API_ID = 2040
 API_HASH = "b18441a1ff607e10a989891a5462e627"
@@ -31,7 +33,8 @@ async def main():
         print("Укажи TG_API_ID и TG_API_HASH в переменных окружения.")
         return
 
-    async with TelegramClient(SESSION, API_ID, API_HASH) as client:
+    async with TelegramClient(SESSION, API_ID, API_HASH,
+                              proxy=proxy_for_session(SESSION, Path(__file__).parent / "Account")) as client:
         entity = await client.get_entity(CHAT)
 
         with open(

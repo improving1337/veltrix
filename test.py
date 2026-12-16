@@ -1,8 +1,10 @@
 
 import asyncio
 import re
+from pathlib import Path
 
 from telethon import TelegramClient
+from account_proxy import proxy_for_session
 from telethon.errors import RPCError
 from telethon.tl.functions.messages import (
     SendReactionRequest,
@@ -45,6 +47,7 @@ async def main():
         SESSION_NAME.removesuffix(".session"),
         API_ID,
         API_HASH,
+        proxy=proxy_for_session(SESSION_NAME, Path(__file__).parent / "Account"),
     ) as client:
         try:
             entity = await client.get_entity(channel)

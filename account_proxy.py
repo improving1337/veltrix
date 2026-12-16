@@ -1,6 +1,8 @@
 """Validation and Telethon settings for per-account Telegram proxies."""
 import asyncio
+import json
 import time
+from pathlib import Path
 from urllib.parse import unquote, urlsplit
 from python_socks.async_.asyncio import Proxy
 
@@ -31,6 +33,18 @@ def proxy_label(value):
     if ":" in host:
         host = f"[{host}]"
     return f"{scheme}://{host}:{port}"
+
+
+def proxy_for_session(session, account_dir):
+    """Use the panel's saved proxy when a standalone script opens its session."""
+    config = Path(account_dir) / (Path(session).stem + ".json")
+    if not config.exists():
+        return None
+    settings = json.loads(config.read_text(encoding="utf-8-sig"))
+    if not isinstance(settings, dict):
+        raise ValueError("Некорректный файл настроек аккаунта")
+    value = settings.get("proxy")
+    return parse_proxy(value) if value else None
 
 
 async def probe_proxy(value, *, timeout=8):
