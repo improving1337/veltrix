@@ -130,7 +130,16 @@ function DeployPhonePrefix({current,reload}) {
 
 const importResultColumns=[
   {accessorKey:'phone',header:'Аккаунт',enableHiding:false,enableSorting:false},
-  {accessorKey:'session',header:'Новая сессия',enableHiding:false,enableSorting:false},
+  {accessorKey:'session',header:'Новая сессия',enableHiding:false,enableSorting:false,
+    cell:({row})=><div className="min-w-40">
+      <span role="status">{row.original.session}</span>
+      {row.original.sessionSteps?.length>1&&<details className="mt-1 text-xs text-muted-foreground">
+        <summary className="cursor-pointer">Пройденные этапы</summary>
+        <ol className="mt-1 list-decimal space-y-0.5 pl-4">
+          {row.original.sessionSteps.map((step,index)=><li key={index}>{step}</li>)}
+        </ol>
+      </details>}
+    </div>},
   {accessorKey:'otherSessions',header:'Другие сессии',enableHiding:false,enableSorting:false},
   {accessorKey:'protection',header:'Защита',enableHiding:false,enableSorting:false},
   {accessorKey:'password',header:'Пароль 2FA',enableHiding:false,enableSorting:false},
@@ -167,8 +176,10 @@ function DeployImport({reloadAccounts}) {
     return {...row,
       phone:result.phone?'+'+result.phone.replace(/^\+/,''):row.phone,
       session:resultJob.reissue
-        ? result.new_session?'Новая':finished?'Ошибка':active?'В работе':'В очереди'
+        ? result.stage||(
+          result.new_session?'Новая сессия создана':finished?'Ошибка':active?'В работе':'В очереди')
         : '—',
+      sessionSteps:resultJob.reissue?result.steps||[]:[],
       otherSessions:resultJob.close_others
         ? result.other_sessions_error
             ? result.other_sessions_closed?'Ошибка · завершено: '+result.other_sessions_closed:'Ошибка'

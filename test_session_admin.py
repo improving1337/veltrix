@@ -1,3 +1,4 @@
+import asyncio
 import tempfile
 import unittest
 from pathlib import Path
@@ -66,6 +67,40 @@ class SessionAdminTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(restarted.owned(new))
         new.client.session.auth_key.key=b'replaced-external-key'
         self.assertFalse(restarted.owned(new))
+
+    async def test_imported_reissue_reports_live_stages_and_history(self):
+        self.source.automatic_security = False
+        requesting = asyncio.Event()
+        continue_request = asyncio.Event()
+        factory = self.manager.factory
+
+        def held_factory(*args, **kwargs):
+            client = factory(*args, **kwargs)
+
+            async def send_code(*args, **kwargs):
+                requesting.set()
+                await continue_request.wait()
+                return NS(phone_code_hash='hash')
+
+            client.send_code_request = send_code
+            return client
+
+        self.manager.factory = held_factory
+        with patch('session_admin.is_builtin_admin', return_value=True):
+            response = await self.manager.start_imported(Request({
+                'names': ['imported'], 'reissue': True, 'enable_2fa': False}))
+        self.assertEqual(response.status, 200)
+        await asyncio.wait_for(requesting.wait(), 1)
+        result = self.manager.job['results']['imported']
+        self.assertEqual(result['stage'], 'Запрашиваю код')
+        self.assertIn('Подключаю новую сессию', result['steps'])
+        continue_request.set()
+        await asyncio.wait_for(self.manager.task, 2)
+        self.assertEqual(result['stage'], 'Готово: новая сессия работает')
+        self.assertLess(result['steps'].index('Ожидаю код'),
+                        result['steps'].index('Проверяю код'))
+        self.assertLess(result['steps'].index('Проверяю код'),
+                        result['steps'].index('Сохраняю новую сессию'))
 
     async def test_reissue_uses_source_proxy_and_persists_it(self):
         import json

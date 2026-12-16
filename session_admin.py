@@ -41,6 +41,15 @@ class SessionAdmin:
     def save(self):
         private_json(self.path, self.records)
 
+    @staticmethod
+    def import_stage(result, stage):
+        if result is None:
+            return
+        result['stage'] = stage
+        steps = result.setdefault('steps', [])
+        if not steps or steps[-1] != stage:
+            steps.append(stage)
+
     def owned(self, account):
         record = self.records.get(account.name, {})
         return bool(record.get('owned_key') and record['owned_key'] == fingerprint(account.client))
@@ -201,6 +210,7 @@ class SessionAdmin:
             item['automatic_2fa'] = automatic_2fa
         item['protect_new'] = protect_new
         try:
+            self.import_stage(item.get('result'), 'Проверяю исходную сессию')
             proxy_url = getattr(source, 'proxy_url', None)
             client = self.factory(str(directory/'new'), 2040, 'b18441a1ff607e10a989891a5462e627', flood_sleep_threshold=0,
                                   **({'proxy': parse_proxy(proxy_url)} if proxy_url else {}),
@@ -213,8 +223,11 @@ class SessionAdmin:
             previous = await self.call(source.client.get_messages(777000, limit=1))
             last_id = previous[0].id if previous else 0
             requested_at = datetime.now(timezone.utc)
+            self.import_stage(item.get('result'), 'Подключаю новую сессию')
             await self.call(client.connect())
+            self.import_stage(item.get('result'), 'Запрашиваю код')
             sent = await self.call(client.send_code_request('+'+me.phone.lstrip('+')))
+            self.import_stage(item.get('result'), 'Ожидаю код')
             record['status'] = 'Ожидание нового кода Telegram'
             if self.job and self.job.get('imported'):
                 self.job['activity'] = f'Жду код для {source.name}.'
@@ -239,11 +252,13 @@ class SessionAdmin:
                 await asyncio.sleep(2)
             if not code:
                 raise RuntimeError('CodeNotReceivedUseDeploy')
+            self.import_stage(item.get('result'), 'Проверяю код')
             if self.job and self.job.get('imported'):
                 self.job['activity'] = f'Проверяю вход для {source.name}.'
             try:
                 await self.call(client.sign_in(phone=me.phone, code=code, phone_code_hash=sent.phone_code_hash))
             except errors.SessionPasswordNeededError:
+                self.import_stage(item.get('result'), 'Проверяю пароль 2FA')
                 password = self.security.passwords.get(str(me.id), {}).get('password')
                 if password:
                     try:
@@ -253,6 +268,7 @@ class SessionAdmin:
                 if not password:
                     self.pending[source.name] = item
                     record['status'] = 'Нужен текущий пароль 2FA'
+                    self.import_stage(item.get('result'), 'Нужен текущий пароль 2FA')
                     self.save()
                     return
             await self.finish(item)
@@ -266,11 +282,13 @@ class SessionAdmin:
 
     async def finish(self, item):
         source, client = item['source'], item['client']
+        self.import_stage(item.get('result'), 'Проверяю новую сессию')
         if self.accounts().get(source.name) is not source:
             raise RuntimeError('SourceAccountRemoved')
         me = await self.call(client.get_me())
         if not me or me.id != source.me.id or fingerprint(client) == fingerprint(source.client):
             raise RuntimeError('IndependentAuthorizationNotConfirmed')
+        self.import_stage(item.get('result'), 'Сохраняю новую сессию')
         await self.call(client.disconnect())
         client.session.close()
         name = 'own_'+str(me.id)+'_'+uuid.uuid4().hex[:8]
@@ -292,16 +310,19 @@ class SessionAdmin:
         except Exception:
             config.unlink(missing_ok=True)
             raise
+        self.import_stage(item.get('result'), 'Подключаю новую сессию в панели')
         await self.connect_new()
         new = self.accounts().get(name)
         if not new or not new.me or new.me.id != me.id:
             self.records.setdefault(source.name, {})['status'] = 'Новая сессия сохранена, подключение не подтверждено; исходная сохранена'
+            self.import_stage(item.get('result'), 'Сохранена, подключение не подтверждено')
             self.save()
             return
         self.mark_owned(new)
         if item.get('result') is not None:
             item['result']['new_session'] = True
         if item.get('protect_new'):
+            self.import_stage(item.get('result'), 'Завершаю исходную сессию')
             try:
                 if not await self.call(source.client.log_out()):
                     raise RuntimeError('LogoutNotConfirmed')
@@ -313,7 +334,9 @@ class SessionAdmin:
                 raise
             if item.get('result') is not None:
                 item['result']['protected'] = True
+        self.import_stage(item.get('result'), 'Завершаю перевыпуск')
         await self.retire(source)
+        self.import_stage(item.get('result'), 'Готово: новая сессия работает')
         self.records[new.name]['status'] = ('Новая сессия работает; исходная завершена' if item.get('protect_new')
                                             else 'Новая сессия работает; отзыв старых контролируется фоновой защитой')
         self.save()
@@ -338,13 +361,17 @@ class SessionAdmin:
                         or (self.owned(source) and not force)):
                     if imported_job is not None:
                         self.job['errors'] += 1
-                        self.job['results'][names[index]]['processed'] = True
+                        result = self.job['results'][names[index]]
+                        result['processed'] = True
+                        self.import_stage(result, 'Пропущено: аккаунт недоступен')
                     continue
                 try:
                     async with self.security.lock:
                         if imported_job is not None:
                             if enable_2fa:
                                 self.job['activity'] = f'Проверяю и включаю 2FA для {source.name}.'
+                                if reissue:
+                                    self.import_stage(self.job['results'][source.name], 'Проверяю 2FA')
                                 record = self.records.setdefault(source.name, {'received_at': time.time()})
                                 try:
                                     await self.security.ensure_2fa(
@@ -361,6 +388,7 @@ class SessionAdmin:
                                 if close_others:
                                     self.job['activity'] = f'Проверяю другие сессии для {source.name}.'
                                     result = self.job['results'][source.name]
+                                    self.import_stage(result, 'Проверяю другие сессии')
                                     try:
                                         await self.close_other_sessions_before_reissue(source, result)
                                     except Exception as exc:
@@ -383,9 +411,14 @@ class SessionAdmin:
                     self.records.setdefault(source.name, {})['retry_at'] = time.time()+exc.seconds
                     self.records[source.name]['status'] = f'Ограничение Telegram: повтор не раньше чем через {exc.seconds} сек.'
                     self.job['errors'] += 1
+                    if imported_job is not None and reissue:
+                        self.import_stage(self.job['results'][source.name],
+                                          f'Ограничение Telegram: подождать {exc.seconds} сек.')
                 except Exception as exc:
                     self.records.setdefault(source.name, {})['status'] = 'Не перевыпущена: '+type(exc).__name__
                     self.job['errors'] += 1
+                    if imported_job is not None and reissue:
+                        self.import_stage(self.job['results'][source.name], 'Ошибка: '+type(exc).__name__)
                 finally:
                     if imported_job is not None:
                         self.job['results'][names[index]]['processed'] = True
@@ -459,6 +492,7 @@ class SessionAdmin:
                 identity = str(me.id) if me else record.get('telegram_id')
                 results[name] = {'phone': getattr(me, 'phone', None) or record.get('phone') or '',
                                  'new_session': False, 'processed': False,
+                                 'stage': 'В очереди', 'steps': [],
                                  'protected': False, 'protection_error': '',
                                  'other_sessions_checked': False, 'other_sessions_closed': 0,
                                  'other_sessions_error': '',
@@ -466,6 +500,8 @@ class SessionAdmin:
                 if account is None or getattr(account, 'automatic_security', True) or not account.me or name in self.pending:
                     skipped.append(name)
                     results[name]['processed'] = True
+                    if reissue:
+                        self.import_stage(results[name], 'Пропущено: аккаунт недоступен')
                 else:
                     eligible.append(name)
             imported_job = {'id': uuid.uuid4().hex, 'imported': True, 'running': bool(eligible),
@@ -494,8 +530,10 @@ class SessionAdmin:
             if not item or time.time() >= item['expires']:
                 return web.json_response({'error': 'Запрос истёк или отсутствует'}, status=410)
             try:
+                self.import_stage(item.get('result'), 'Проверяю введённый пароль 2FA')
                 await self.call(item['client'].sign_in(password=str(data.get('password', ''))))
             except errors.PasswordHashInvalidError:
+                self.import_stage(item.get('result'), 'Неверный пароль 2FA')
                 return web.json_response({'error': 'Неверный пароль 2FA'}, status=400)
             await self.finish(item)
             self.pending.pop(name, None)
