@@ -1593,6 +1593,29 @@ async def delete_account(name):
     return {"ok": True, "removed": removed}
 
 
+async def retire_replaced_account(source):
+    """Archive an imported account after its replacement was confirmed."""
+    destination = BASE_DIR / 'security' / 'retired' / source.name
+    destination.mkdir(parents=True, mode=0o700, exist_ok=True)
+    await cancel_account_leave(source.name)
+    ACCOUNT_LEAVE_JOBS.pop(source.name, None)
+    # Telethon.log_out() disconnects, deletes the session file and sets session to None.
+    session = source.client.session
+    if session is not None:
+        await asyncio.wait_for(source.client.disconnect(), 10)
+        session.close()
+    for folder, suffix in ((ACCOUNT_DIR, '.json'), (SESSION_DIR, '.session'), (SESSION_DIR, '.session-journal')):
+        path = folder / (source.name + suffix)
+        if path.exists():
+            shutil.move(str(path), destination / (path.name + '.' + secrets.token_hex(4)))
+    ACCOUNTS.pop(source.name, None)
+    if ACCOUNT_FLAGS:
+        ACCOUNT_FLAGS.forget(source.name)
+    for key in [key for key, value in INDEX.items() if value is source]:
+        INDEX.pop(key, None)
+    invalidate_account_profile(source)
+
+
 async def api_my_avatar(request):
     acc = get_acc(request)
     resp = await cached_image(("me", acc.name), lambda: acc.client.download_profile_photo("me", file=bytes))
@@ -3627,26 +3650,8 @@ async def main():
     deploy.register(app)
     SECURITY.register(app)
 
-    async def retire_session(source):
-        # Called only after the independent replacement is saved and connected.
-        destination = BASE_DIR/'security'/'retired'/source.name
-        destination.mkdir(parents=True, mode=0o700, exist_ok=True)
-        await cancel_account_leave(source.name)
-        ACCOUNT_LEAVE_JOBS.pop(source.name, None)
-        await asyncio.wait_for(source.client.disconnect(), 10)
-        source.client.session.close()
-        for folder, suffix in ((ACCOUNT_DIR, '.json'), (SESSION_DIR, '.session'), (SESSION_DIR, '.session-journal')):
-            path = folder/(source.name+suffix)
-            if path.exists():
-                shutil.move(str(path), destination/(path.name+'.'+secrets.token_hex(4)))
-        ACCOUNTS.pop(source.name, None)
-        ACCOUNT_FLAGS.forget(source.name)
-        for key in [k for k, value in INDEX.items() if value is source]:
-            INDEX.pop(key, None)
-        invalidate_account_profile(source)
-
     sessions = session_admin.SessionAdmin(BASE_DIR, lambda: ACCOUNTS, SECURITY, connect_new_accounts,
-                                          retire_session, factory=new_login_client)
+                                          retire_replaced_account, factory=new_login_client)
     SESSION_ADMIN = sessions
     sessions.register(app)
     deploy.on_created = lambda name: sessions.mark_owned(ACCOUNTS[name]) if name in ACCOUNTS else None

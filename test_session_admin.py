@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, patch
 from session_admin import SessionAdmin
 from account_security import AccountSecurity
 from test_account_deploy import session_bytes
+import main
 
 
 class Request:
@@ -128,6 +129,26 @@ class SessionAdminTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result['new_session'])
         self.assertTrue(result['protected'])
         self.assertEqual(self.new.sign_in.await_count, 1)
+
+    async def test_successful_logout_with_removed_session_finishes_reissue(self):
+        async def log_out():
+            self.source.client.session = None
+            return True
+
+        self.source.client.log_out = AsyncMock(side_effect=log_out)
+        result = {}
+        self.manager.job = {'imported': True, 'results': {'imported': result}}
+        self.manager.retire = main.retire_replaced_account
+        with patch.multiple(
+                main, BASE_DIR=self.root, ACCOUNT_DIR=self.root / 'Account',
+                SESSION_DIR=self.root / 'Session', ACCOUNTS=self.accounts,
+                ACCOUNT_FLAGS=None, ACCOUNT_LEAVE_JOBS={}, INDEX={},
+                ACCOUNT_PROFILE_CACHE={}, ACCOUNT_PHOTOS={}, CACHE={}):
+            await self.manager.replace(self.source, protect_new=True)
+        self.assertTrue(result['protected'])
+        self.assertEqual(result['stage'], 'Готово: новая сессия работает')
+        self.assertNotIn('imported', self.accounts)
+        self.assertEqual(len(self.accounts), 1)
 
     async def test_failed_logout_keeps_source_available_and_reports_failure(self):
         self.source.client.log_out = AsyncMock(return_value=False)
