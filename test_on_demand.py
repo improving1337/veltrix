@@ -152,3 +152,54 @@ class OnDemandTests(unittest.IsolatedAsyncioTestCase):
         keeper.start()
         self.assertIsNone(keeper.task)
         self.assertIsNone(keeper.info('sample')['next'])
+
+    async def test_real_connection_validation_does_not_wait_on_its_own_operation_lock(self):
+        from pathlib import Path
+        from telethon import types, functions
+        from types import SimpleNamespace
+        client = TrackedTelegramClient(StringSession(), 2040, 'b18441a1ff607e10a989891a5462e627')
+        connected = False
+        validation = object()
+        action = functions.channels.GetFullChannelRequest(types.InputChannel(42, 43))
+        result = SimpleNamespace(full_chat=SimpleNamespace(
+            available_reactions=types.ChatReactionsSome([types.ReactionEmoji('👍')])))
+        user = types.User(123, first_name='Test')
+        account = main.Account('sample', client)
+        account.handler_registered = True
+
+        async def connect():
+            nonlocal connected
+            connected = True
+
+        async def disconnect():
+            nonlocal connected
+            connected = False
+
+        async def get_me():
+            return await client._call(client._sender, validation)
+
+        async def rpc(sender, request, *args):
+            if request is validation:
+                return user
+            if isinstance(request, functions.help.GetAppConfigRequest):
+                return SimpleNamespace(config=types.JsonObject([]))
+            return result if isinstance(request, functions.channels.GetFullChannelRequest) else True
+
+        client.demand_enabled = lambda: True
+        client.demand_connect = lambda: main.connect_account(account)
+        client.is_connected = lambda: connected
+        client.connect = connect
+        client.disconnect = disconnect
+        client.get_me = get_me
+        client.get_input_entity = AsyncMock(return_value=action.channel)
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.multiple(main, ACCOUNT_DIR=Path(directory), ACCOUNT_ACTIVITY=None,
+                            ACCOUNT_FLAGS=None, INDEX={}, ACCOUNT_CONNECT_SEMAPHORE=asyncio.Semaphore(1)), \
+             patch.object(TelegramClient, '_call', side_effect=rpc) as calls:
+            monitor = Monitor(Path(directory) / 'automatic.json', lambda: {'sample': client})
+            monitor.state['channel'] = 'https://t.me/example'
+            self.assertEqual(await asyncio.wait_for(monitor.channel_reactions(), 1), {'👍'})
+            self.assertIs(account.me, user)
+            self.assertIsNone(account.error_kind)
+            self.assertFalse(connected)
+            self.assertEqual(calls.await_count, 5)  # identity, freeze check, online, action, offline

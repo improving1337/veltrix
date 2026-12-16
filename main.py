@@ -942,7 +942,8 @@ FROZEN_ERRORS = (FrozenMethodInvalidError, FrozenParticipantMissingError)
 async def check_account_freeze(client):
     """Read Telegram's per-account app config, using the full response."""
     try:
-        result = await asyncio.wait_for(client(functions.help.GetAppConfigRequest(hash=0)), timeout=12)
+        async with asyncio.timeout(12):
+            result = await client(functions.help.GetAppConfigRequest(hash=0))
     except FROZEN_ERRORS:
         return {'frozen': True}
     except (RPCError, OSError):
@@ -983,9 +984,13 @@ async def connect_account(acc, *, force_check=False):
             if getattr(acc, "proxy_url", None) and not await PROXY_HEALTH.verify(acc.proxy_url):
                 _failed_connect(acc, "Прокси не подключается к Telegram — укажите новый", "proxy")
                 return False
-            await asyncio.wait_for(acc.client.connect(), timeout=45)
+            # Keep validation in the operation's task: wait_for(coroutine)
+            # creates another task, which would wait on our own operation lock.
+            async with asyncio.timeout(45):
+                await acc.client.connect()
             # get_me() raises real session errors, unlike is_user_authorized().
-            me = await asyncio.wait_for(acc.client.get_me(), timeout=30)
+            async with asyncio.timeout(30):
+                me = await acc.client.get_me()
             if me is not None and (force_check or time.time() - acc.freeze_checked_at > 3600):
                 freeze = await check_account_freeze(acc.client)
                 if freeze is not None:
