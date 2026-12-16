@@ -83,3 +83,7 @@ class OnDemandTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(calls, 2)
             await asyncio.sleep(.03)
             self.assertFalse(connected)
+            await client._call(None, object())
+            client._schedule_idle_disconnect(delay=0)
+            await asyncio.sleep(.01)
+            self.assertFalse(connected)

@@ -99,7 +99,7 @@ class ProbeTests(unittest.IsolatedAsyncioTestCase):
 
         async def connect(target, *, force_check=False):
             self.assertTrue(force_check)
-            self.assertEqual(client.demand_idle_seconds, 35)
+            self.assertEqual(client.demand_idle_seconds, 13)
             target.me = SimpleNamespace(id=1)
             target.freeze = {'frozen': False}
             target.freeze_checked_at = time.time() + 1
@@ -115,9 +115,9 @@ class ProbeTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result['ok'])
         self.assertEqual([request.offline for request in requests], [False, True])
         self.assertTrue(all(isinstance(request, UpdateStatusRequest) for request in requests))
-        sleep.assert_awaited_once_with(30)
+        sleep.assert_awaited_once_with(8)
         self.assertEqual(client.demand_idle_seconds, 5)
-        client._schedule_idle_disconnect.assert_called_once()
+        client._schedule_idle_disconnect.assert_called_once_with(delay=0)
 
     async def test_force_check_refreshes_connected_session_and_freeze(self):
         client = AsyncMock()
@@ -127,13 +127,19 @@ class ProbeTests(unittest.IsolatedAsyncioTestCase):
         account.me = types.User(1, first_name='Cached')
         account.handler_registered = True
         freeze = AsyncMock(return_value={'frozen': True})
+        client._schedule_idle_disconnect = Mock()
+        security = SimpleNamespace(state={'enabled': True}, check=AsyncMock())
         with patch.multiple(main, ACCOUNT_CONNECT_SEMAPHORE=asyncio.Semaphore(1),
-                            ACCOUNT_FLAGS=None, ACCOUNT_ACTIVITY=None, INDEX={}), \
+                            ACCOUNT_FLAGS=None, ACCOUNT_ACTIVITY=None, INDEX={}, SECURITY=security), \
              patch.object(main, 'check_account_freeze', freeze), \
-             patch.object(main, 'on_demand', return_value=False):
+             patch.object(main, 'on_demand', return_value=True), \
+             patch.object(main, 'inbox_enabled', return_value=True), \
+             patch.object(main, 'load_recent_dialogs', new_callable=AsyncMock) as dialogs:
             self.assertTrue(await main.connect_account(account, force_check=True))
         client.get_me.assert_awaited_once()
         freeze.assert_awaited_once_with(client)
+        security.check.assert_not_awaited()
+        dialogs.assert_not_awaited()
         self.assertTrue(main.is_frozen(account))
 
     async def test_failed_session_is_recorded_without_blocking_next_account(self):

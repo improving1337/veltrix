@@ -18,7 +18,6 @@ const columns = [
   ['username','Юзернейм',a=>a.username?'@'+a.username:'—'],
   ['flag','Метка',a=>flags[a.flag]||flags.general],
   ['status','Статус',a=>a.frozen?'Заморожен':a.connected?'Подключён':a.available&&a.id?'Готов к работе':a.status==='онлайн'?'Соединение потеряно':a.status||'Отключён'],
-  ['probe','Проверка сессии',a=>a.probe?.checked_at?`${a.probe.message} · ${moscow(a.probe.checked_at)}`:'Ожидает проверки'],
   ['phone','Телефон',a=>a.phone||'—'],
   ['birthday','День рождения',a=>a.profile_meta?.birthday||'—'],
   ['avatar_count','Аватарки',a=>a.profile_meta?.avatar_count??null],
@@ -267,7 +266,10 @@ export function Profiles({parameters,navigate,settings,query}) {
     })
   }
   const [inventory,setInventory]=useState(false)
-  const [mobile,setMobile]=useState(()=>localStorage.getItem('veltrix-accounts-column')||'username')
+  const [mobile,setMobile]=useState(()=>{
+    const saved=localStorage.getItem('veltrix-accounts-column')
+    return columns.some(([id])=>id===saved)?saved:'username'
+  })
   const wide=useWide()
   const account=rows.find(a=>a.name===selected)
   const frozen=new Set(rows.filter(a=>a.frozen).map(a=>a.id||a.name))

@@ -239,16 +239,17 @@ class TrackedTelegramClient(TelegramClient):
     def available(self):
         return bool(self.demand_enabled and self.demand_enabled()) or bool(self.is_connected())
 
-    def _schedule_idle_disconnect(self):
+    def _schedule_idle_disconnect(self, delay=None):
         previous = getattr(self, '_demand_idle_task', None)
         if previous is not None:
             previous.cancel()
         if not (self.demand_enabled and self.demand_enabled()):
             return
+        seconds = self.demand_idle_seconds if delay is None else delay
 
         async def idle():
             try:
-                await asyncio.sleep(self.demand_idle_seconds)
+                await asyncio.sleep(seconds)
                 if getattr(self, '_demand_calls', 0) == 0 and self.is_connected():
                     self._demand_disconnecting = True
                     try:

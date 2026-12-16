@@ -112,7 +112,7 @@ ACCOUNT_FLAGS = None
 PANEL_PREFERENCES = None
 ACCOUNT_ACTIVITY = None
 ACCOUNT_PROBE = None
-PROBE_ONLINE_SECONDS = 30
+PROBE_ONLINE_SECONDS = 8
 ACCOUNT_LEAVE_JOBS = {}
 INBOX_GENERATION = 0
 ACCOUNT_LOAD_ERRORS: dict[str, str] = {}  # malformed JSON, absent/corrupted session files
@@ -1024,9 +1024,9 @@ async def connect_account(acc, *, force_check=False):
         print(f"[{acc.label}] {acc.status} (попытка {acc.connect_attempts}): ID {me.id}", flush=True)
         if on_demand():
             acc.client._schedule_idle_disconnect()
-            if SECURITY.state.get('enabled', True):
+            if not force_check and SECURITY.state.get('enabled', True):
                 asyncio.create_task(SECURITY.check(acc), name=f'security-check-{acc.name}')
-            if inbox_enabled():
+            if not force_check and inbox_enabled():
                 async def catch_up():
                     try:
                         await load_recent_dialogs(acc, 20, INBOX_GENERATION)
@@ -1100,12 +1100,13 @@ async def probe_account(acc):
                 return {'ok': False, 'kind': 'presence', 'message': 'Сессия работает; не удалось выйти в сеть'}
             if offline_error:
                 return {'ok': False, 'kind': 'presence', 'message': 'Сессия работает; не удалось завершить онлайн-статус'}
-            return {'ok': True, 'kind': 'ok', 'message': 'Сессия работает, заморозки нет; был в сети 30 с'}
+            return {'ok': True, 'kind': 'ok',
+                    'message': f'Сессия работает, заморозки нет; был в сети {PROBE_ONLINE_SECONDS} с'}
         finally:
             if on_demand():
                 acc.client.demand_idle_seconds = idle_seconds
                 if acc.client.is_connected():
-                    acc.client._schedule_idle_disconnect()
+                    acc.client._schedule_idle_disconnect(delay=0)
 
 
 async def monitor_account_proxies(poll_seconds=30):
