@@ -1251,7 +1251,9 @@ class Monitor:
     def client(self, *, random_reader=False):
         values = tuple(self.clients().values())
         if random_reader:
-            values = tuple(client for client in values if getattr(client, 'is_connected', lambda: True)())
+            values = tuple(client for client in values if (
+                client.available() if callable(getattr(type(client), 'available', None))
+                else getattr(client, 'is_connected', lambda: True)()))
         if not values:
             raise RuntimeError('Нет подключённого аккаунта для чтения канала')
         if random_reader:

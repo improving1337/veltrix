@@ -7,6 +7,7 @@ from telethon import TelegramClient
 from telethon.sessions import StringSession
 
 from account_activity import TrackedTelegramClient
+from automatic import Monitor
 from panel_settings import PanelSettings
 import main
 import posts
@@ -38,6 +39,19 @@ class OnDemandTests(unittest.IsolatedAsyncioTestCase):
             account.error_kind = 'temporary'
             account.next_retry_at = 0
             self.assertEqual(main.order_clients(), {'legacy': client})
+
+    async def test_autopilot_reader_uses_ready_account_without_live_connection(self):
+        class Client:
+            def available(self):
+                return True
+
+            def is_connected(self):
+                return False
+
+        client = Client()
+        with tempfile.TemporaryDirectory() as directory:
+            monitor = Monitor(f'{directory}/automatic.json', lambda: {'ready': client})
+            self.assertIs(monitor.client(random_reader=True), client)
 
     async def test_request_wakes_and_idle_disconnects(self):
         client = TrackedTelegramClient(StringSession(), 2040, 'b18441a1ff607e10a989891a5462e627')
