@@ -445,6 +445,7 @@ function ProfileProxy({base,current,reload}) {
       <Input label="Новый прокси" value={value} maxLength={512} required autoComplete="off"
         placeholder="http://логин:пароль@хост:порт" onChange={event=>setValue(event.target.value)}/>
       <FormActions><Button type="submit" disabled={action.busy||!value.trim()}>Сохранить и переподключить</Button></FormActions>
+      {action.busy&&<p role="status" className="text-sm text-muted-foreground">Проверяю новый прокси и переподключаю аккаунт…</p>}
       <Problem message={action.error}/>
       {message&&<p role="status" className="text-sm text-muted-foreground">{message}</p>}
     </form>

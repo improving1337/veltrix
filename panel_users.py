@@ -104,6 +104,10 @@ def allowed(request, user):
         return False
     if path.startswith("/api/deploy/") or path.startswith("/api/upload/"):
         return user.can("upload.phone" if path.rsplit("/", 1)[-1] in {"phone", "verify", "cancel"} else "upload.import")
+    if path == "/api/proxy/check":
+        return request.method == "POST" and user.can_any("upload.phone", "upload.import", "accounts.edit")
+    if path == "/api/proxy/replace-failed":
+        return request.method == "POST" and user.can("accounts.edit")
     if path == "/api/security":
         return user.can("upload.settings")
     if path == "/api/freeze-report":

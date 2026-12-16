@@ -10,12 +10,41 @@ import {api,durationClock,num,post,upload,useAction,useData,url} from './api'
 import {Check,FormActions,Picker,Problem,TextArea,useConfirm} from './ui'
 import {PageHeader} from './page-header'
 
+function useProxyCheck(proxy) {
+  const value=proxy.trim()
+  const [checked,setChecked]=useState({value:'',state:'empty',message:''})
+  useEffect(()=>{
+    if(!value) return
+    let active=true
+    setChecked({value,state:'checking',message:'Проверяю подключение через прокси…'})
+    const timer=setTimeout(async()=>{
+      try {
+        const result=await post('/api/proxy/check',{proxy:value})
+        if(active)setChecked({value,state:result.works?'ok':'failed',message:result.message})
+      } catch(error) {
+        if(active)setChecked({value,state:'failed',message:error.message})
+      }
+    },400)
+    return ()=>{active=false;clearTimeout(timer)}
+  },[value])
+  return value?checked.value===value?checked:{value,state:'checking',message:'Проверяю подключение через прокси…'}
+    :{value:'',state:'empty',message:''}
+}
+
+function ProxyStatus({check}) {
+  if(check.state==='empty')return null
+  return <p role="status" className={'text-sm '+(check.state==='failed'?'text-destructive-text':'text-muted-foreground')}>
+    {check.state==='ok'?'✓ ':''}{check.message}
+  </p>
+}
+
 export function Deploy({settings,reloadSettings,reloadAccounts}) {
   const can=useCan()
   const phoneAllowed=can('upload.phone')
   const [phone,setPhone]=useState('')
   const [source,setSource]=useState('')
   const [proxy,setProxy]=useState('')
+  const proxyCheck=useProxyCheck(proxy)
   const [step,setStep]=useState('phone')
   const [token,setToken]=useState('')
   const [code,setCode]=useState('')
@@ -26,6 +55,10 @@ export function Deploy({settings,reloadSettings,reloadAccounts}) {
   const confirm=useConfirm()
   function reset() {setPhone('');setStep('phone');setToken('');setCode('');setPassword('')}
   function submitLogin(pasted) {
+    if(step==='phone'&&proxyCheck.state!=='ok'){
+      setMessage('Дождитесь проверки рабочего прокси.')
+      return
+    }
     action.run(async()=>{
       setMessage('')
       if(step==='phone'){
@@ -59,7 +92,7 @@ export function Deploy({settings,reloadSettings,reloadAccounts}) {
     event.preventDefault()
     if(step==='phone')setPhone(value)
     else setCode(value)
-    if(valid)submitLogin(value)
+    if(valid&&(step!=='phone'||proxyCheck.state==='ok'))submitLogin(value)
   })
   useEffect(()=>{
     const onPaste=event=>handlePaste(event)
@@ -77,10 +110,11 @@ export function Deploy({settings,reloadSettings,reloadAccounts}) {
           {step==='phone'&&<Input label="Прокси Telegram" value={proxy} maxLength={512} required
             placeholder="http://логин:пароль@хост:порт" autoComplete="off"
             onChange={event=>setProxy(event.target.value)}/>}
+          {step==='phone'&&<ProxyStatus check={proxyCheck}/>}
           {step==='code'&&<Input label="Код из Telegram" name="code" value={code} onChange={event=>setCode(event.target.value)} autoComplete="one-time-code" inputMode="numeric" required autoFocus/>}
           {step==='password'&&<Input label="Пароль 2FA" value={password} onChange={event=>setPassword(event.target.value)} type="password" autoComplete="current-password" required autoFocus/>}
           <FormActions>
-            <Button type="submit" disabled={action.busy}>{step==='phone'?'Получить код':step==='code'?'Подтвердить код':'Войти с 2FA'}</Button>
+            <Button type="submit" disabled={action.busy||(step==='phone'&&proxyCheck.state!=='ok')}>{step==='phone'?'Получить код':step==='code'?'Подтвердить код':'Войти с 2FA'}</Button>
             {step!=='phone'&&<Button type="button" variant="outline" disabled={action.busy} onClick={()=>action.run(async()=>{await post('/api/deploy/cancel',{token});reset();setMessage('Вход отменён')})}>Отменить</Button>}
           </FormActions>
           <Problem message={action.error}/>
@@ -153,6 +187,7 @@ function DeployImport({reloadAccounts}) {
   const [device,setDevice]=useState(null)
   const [source,setSource]=useState('')
   const [proxy,setProxy]=useState('')
+  const proxyCheck=useProxyCheck(proxy)
   const [parallel,setParallel]=useState('2')
   const [uploadErrors,setUploadErrors]=useState([])
   const [importRows,setImportRows]=useState([])
@@ -304,6 +339,7 @@ function DeployImport({reloadAccounts}) {
       <Input label="Прокси Telegram" value={proxy} maxLength={512} required
         placeholder="http://логин:пароль@хост:порт" autoComplete="off"
         disabled={action.busy||running} onChange={event=>setProxy(event.target.value)}/>
+      <ProxyStatus check={proxyCheck}/>
       <details className="rounded-lg border border-divider p-3">
         <summary className="cursor-pointer text-sm font-medium">{zipAllowed?'Файл Telethon .session или ZIP':'Файл Telethon .session'}</summary>
         {zipAllowed&&<p className="mt-2 text-sm text-muted-foreground">Можно выбрать один или несколько ZIP. Панель импортирует файлы .session и прочитает сведения об устройстве из одноимённых JSON в тех же папках.</p>}
@@ -328,7 +364,7 @@ function DeployImport({reloadAccounts}) {
               action.setError(allowed?'':'Имя JSON должно совпадать с именем файла .session.')
               setDevice(allowed?file:null)
             }}/>}
-          <Button disabled={!files.length||!proxy.trim()||action.busy} onClick={()=>zipAllowed
+          <Button disabled={!files.length||proxyCheck.state!=='ok'||action.busy} onClick={()=>zipAllowed
             ? setImportOptions({reissue:false,enable2fa:false,protectNew:false,closeOthers:false})
             : importFiles()}><FileUp/>Импортировать</Button>
         </div>
@@ -339,7 +375,7 @@ function DeployImport({reloadAccounts}) {
         <div className="mt-3 grid gap-3">
           <TextArea label="Ссылки, по одной на строку" rows={4} value={links} onChange={event=>setLinks(event.target.value)} placeholder="https://drive.google.com/file/d/.../view"/>
           <FormActions>
-            <Button disabled={!links.trim()||!proxy.trim()||running||action.busy} onClick={()=>action.run(async()=>{await post('/api/upload/start',{links,source,proxy:proxy.trim()});await job.reload()})}>Скачать и добавить</Button>
+            <Button disabled={!links.trim()||proxyCheck.state!=='ok'||running||action.busy} onClick={()=>action.run(async()=>{await post('/api/upload/start',{links,source,proxy:proxy.trim()});await job.reload()})}>Скачать и добавить</Button>
             {running&&<Button variant="outline" color="destructive" disabled={action.busy} onClick={()=>action.run(async()=>{await post('/api/upload/stop');await job.reload()})}>Остановить</Button>}
           </FormActions>
           {state?.items?.length>0&&<SortableTable columns={columns} data={state.items} getRowId={row=>row.url}/>}
@@ -368,7 +404,7 @@ function DeployImport({reloadAccounts}) {
         : 'Выбранные действия выполнятся после успешного импорта сессии.'}
       footer={<>
         <Button type="button" variant="outline" onClick={()=>setImportOptions(null)}>Отмена</Button>
-        <Button type="button" onClick={()=>{const options=importOptions;setImportOptions(null);importFiles(options)}}>Начать импорт</Button>
+        <Button type="button" disabled={proxyCheck.state!=='ok'} onClick={()=>{const options=importOptions;setImportOptions(null);importFiles(options)}}>Начать импорт</Button>
       </>}>
       <div className="grid gap-2">
         <div className="rounded-lg border border-divider px-3 py-2">

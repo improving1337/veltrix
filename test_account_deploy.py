@@ -51,8 +51,10 @@ class DeployTests(unittest.IsolatedAsyncioTestCase):
         self.accounts = {}
         self.now = 100
         self.connect = AsyncMock(return_value=(1, 1))
+        self.proxy_check = AsyncMock(return_value=True)
         self.deploy = AccountDeploy(self.root, lambda: self.accounts, self.connect,
-                                    client_factory=FakeClient, clock=lambda: self.now)
+                                    client_factory=FakeClient, clock=lambda: self.now,
+                                    proxy_check=self.proxy_check)
         self.identity = ("admin", None)
 
         @web.middleware
@@ -81,6 +83,13 @@ class DeployTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status, 200)
         self.assertNotIn('private-hash', json.dumps(body))
         return body['token']
+
+    async def test_unreachable_proxy_blocks_code_request(self):
+        self.proxy_check.return_value = False
+        response, body = await self.post('phone', {'phone': '+79991234567'})
+        self.assertEqual(response.status, 503)
+        self.assertIn('Прокси', body['error'])
+        self.assertEqual(self.deploy.pending, {})
 
     async def test_phone_code_login_persists_public_api(self):
         token = await self.login()

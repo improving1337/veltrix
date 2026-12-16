@@ -15,7 +15,7 @@ from pathlib import Path
 from aiohttp import web
 from telethon import TelegramClient, errors
 
-from account_proxy import parse_proxy
+from account_proxy import parse_proxy, probe_proxy
 from account_security import private_json
 from panel_users import is_builtin_admin
 
@@ -107,12 +107,14 @@ def publish_session(source, destination):
 
 
 class AccountDeploy:
-    def __init__(self, directory, accounts, connect_new, client_factory=TelegramClient, clock=time.time):
+    def __init__(self, directory, accounts, connect_new, client_factory=TelegramClient,
+                 clock=time.time, proxy_check=probe_proxy):
         self.directory = Path(directory)
         self.accounts = accounts
         self.connect_new = connect_new
         self.client_factory = client_factory
         self.clock = clock
+        self.proxy_check = proxy_check
         self.on_created = None
         self.pending = {}
         self.lock = asyncio.Lock()
@@ -162,6 +164,8 @@ class AccountDeploy:
             phone = "+" + phone
         if not re.fullmatch(r"\+[1-9][0-9]{6,14}", phone):
             return fail("Введите номер в международном формате: +79991234567")
+        if not await self.proxy_check(proxy_url):
+            return fail("Прокси не подключается к Telegram. Укажите рабочий прокси.", 503)
         async with self.lock:
             if len(self.pending) >= 20:
                 return fail("Слишком много незавершённых входов. Отмените их или подождите 10 минут.", 429)
@@ -324,6 +328,8 @@ class AccountDeploy:
                     parse_proxy(proxy_url)
                 except ValueError as exc:
                     return fail(str(exc))
+                if not await self.proxy_check(proxy_url):
+                    return fail("Прокси не подключается к Telegram. Укажите рабочий прокси.", 503)
                 if zipped:
                     try:
                         entries = await asyncio.to_thread(extract_session_archive, source, temporary)

@@ -24,6 +24,7 @@ from datetime import datetime
 from pathlib import Path
 
 from aiohttp import web
+from python_socks import ProxyError
 from telethon import TelegramClient, events, functions, types, utils
 from telethon.errors import (BotResponseTimeoutError, ChannelPrivateError, FloodWaitError,
                              FrozenMethodInvalidError, FrozenParticipantMissingError, RPCError,
@@ -91,7 +92,7 @@ class Account:
         self.avatar_ver = 0
         self.connecting = False
         self.connect_attempts = 0
-        self.error_kind = None  # temporary / session / other
+        self.error_kind = None  # temporary / session / proxy / other
         self.last_error = ""
         self.next_retry_at = None
         self.freeze = None
@@ -132,6 +133,7 @@ ACCOUNT_PHOTO_TTL = 4 * 60
 # Shared bound for startup, automatic retries, and newly imported accounts.
 ACCOUNT_CONNECT_SEMAPHORE = asyncio.Semaphore(5)
 ACCOUNT_RETRY_DELAYS = (10, 25, 60, 120, 300)
+PROXY_HEALTH = account_proxy.ProxyHealth()
 SESSION_ADMIN = None
 SECURITY = account_security.AccountSecurity(BASE_DIR, lambda: ACCOUNTS)
 
@@ -352,6 +354,8 @@ def ser_account(a):
             "import_source": getattr(a, "import_metadata", {}).get("import_source"),
             "added_at": getattr(a, "import_metadata", {}).get("added_at"),
             "proxy": account_proxy.proxy_label(getattr(a, "proxy_url", None)),
+            "proxy_group": (hashlib.sha256(a.proxy_url.encode()).hexdigest()[:16]
+                            if getattr(a, "proxy_url", None) else None),
             "device": (getattr(a, "device_options", {}).get("device_model")
                        or getattr(getattr(a.client, "_init_request", None), "device_model", None))}
 
@@ -828,7 +832,7 @@ def explain_connect_error(exc):
 def _failed_connect(acc, text, kind, retry_after=None, *, session_lost=False):
     if ACCOUNT_ACTIVITY and session_lost:
         ACCOUNT_ACTIVITY.observe(acc, session_lost=True)
-    if ACCOUNT_ACTIVITY and kind in ("session", "frozen"):
+    if ACCOUNT_ACTIVITY and kind in ("session", "frozen", "proxy"):
         ACCOUNT_ACTIVITY.issue(acc.name, kind)
     acc.me = None
     acc.last_error = text
@@ -903,6 +907,9 @@ async def connect_account(acc):
     acc.status = f"подключение · попытка {acc.connect_attempts}"
     try:
         async with ACCOUNT_CONNECT_SEMAPHORE:
+            if getattr(acc, "proxy_url", None) and not await PROXY_HEALTH.verify(acc.proxy_url):
+                _failed_connect(acc, "Прокси не подключается к Telegram — укажите новый", "proxy")
+                return False
             await asyncio.wait_for(acc.client.connect(), timeout=45)
             # get_me() raises real session errors, unlike is_user_authorized().
             me = await asyncio.wait_for(acc.client.get_me(), timeout=30)
@@ -920,7 +927,7 @@ async def connect_account(acc):
         acc.me = me
         if ACCOUNT_ACTIVITY:
             ACCOUNT_ACTIVITY.observe(acc)
-            ACCOUNT_ACTIVITY.resolve(acc.name, ["session"])
+            ACCOUNT_ACTIVITY.resolve(acc.name, ["session", "proxy"])
             if is_frozen(acc):
                 ACCOUNT_ACTIVITY.issue(acc.name, "frozen")
             elif acc.freeze is not None:
@@ -946,14 +953,16 @@ async def connect_account(acc):
         _failed_connect(acc, "Заморожен", "frozen")
         return False
     except Exception as exc:
-        kind = classify_connect_error(exc)
+        kind = "proxy" if getattr(acc, "proxy_url", None) and isinstance(exc, ProxyError) else classify_connect_error(exc)
         retry_after = None
         if type(exc).__name__ == "FloodWaitError":
             try:
                 retry_after = max(1, int(exc.seconds))
             except (ValueError, TypeError, AttributeError):
                 pass
-        _failed_connect(acc, explain_connect_error(exc), kind, retry_after,
+        message = ("Прокси не подключается к Telegram — укажите новый" if kind == "proxy"
+                   else explain_connect_error(exc))
+        _failed_connect(acc, message, kind, retry_after,
                         session_lost=type(exc).__name__ in account_activity.SESSION_ERRORS)
         try:
             await asyncio.wait_for(acc.client.disconnect(), timeout=10)
@@ -962,6 +971,35 @@ async def connect_account(acc):
         return False
     finally:
         acc.connecting = False
+
+
+async def monitor_account_proxies(poll_seconds=30):
+    """Disconnect accounts using a failed proxy; leave them offline until it is replaced."""
+    semaphore = asyncio.Semaphore(5)
+
+    async def check(proxy_url):
+        async with semaphore:
+            return proxy_url, await PROXY_HEALTH.verify(proxy_url, fresh=True)
+
+    while True:
+        proxies = {acc.proxy_url for acc in ACCOUNTS.values()
+                   if getattr(acc, "proxy_url", None) and acc.error_kind != "proxy"}
+        for proxy_url, works in await asyncio.gather(*(check(value) for value in proxies)):
+            if works:
+                continue
+            # A single transient timeout should not disconnect every account sharing this proxy.
+            if await PROXY_HEALTH.verify(proxy_url, fresh=True):
+                continue
+            for acc in list(ACCOUNTS.values()):
+                if (getattr(acc, "proxy_url", None) != proxy_url or acc.error_kind == "proxy"
+                        or acc.connecting):
+                    continue
+                try:
+                    await asyncio.wait_for(acc.client.disconnect(), 10)
+                except Exception:
+                    pass
+                _failed_connect(acc, "Прокси не подключается к Telegram — укажите новый", "proxy")
+        await asyncio.sleep(poll_seconds)
 
 
 async def connect_initial_accounts(max_parallel=4):
@@ -1372,6 +1410,18 @@ async def api_account_flag(request):
     return web.json_response({"flags": {key: flag_for(key) for key in ACCOUNTS}})
 
 
+async def api_proxy_check(request):
+    data = await request.json()
+    try:
+        proxy_url = data.get("proxy", "").strip() if isinstance(data, dict) else None
+        account_proxy.parse_proxy(proxy_url)
+    except (ValueError, AttributeError) as exc:
+        fail(str(exc) if isinstance(exc, ValueError) else "Укажите адрес прокси")
+    works = await PROXY_HEALTH.verify(proxy_url, fresh=True)
+    return web.json_response({"works": works, "message": (
+        "Прокси подключается к Telegram" if works else "Прокси не подключается к Telegram")})
+
+
 async def api_account_proxy(request):
     name = request.match_info["acc"]
     acc = ACCOUNTS.get(name)
@@ -1383,6 +1433,8 @@ async def api_account_proxy(request):
         proxy = account_proxy.parse_proxy(proxy_url)
     except (ValueError, AttributeError) as exc:
         fail(str(exc) if isinstance(exc, ValueError) else "Укажите адрес прокси")
+    if not await PROXY_HEALTH.verify(proxy_url, fresh=True):
+        fail("Прокси не подключается к Telegram. Укажите рабочий прокси.", web.HTTPServiceUnavailable)
     async with SECURITY.lock:
         if acc.connecting:
             fail("Дождитесь завершения подключения аккаунта", web.HTTPConflict)
@@ -1399,6 +1451,52 @@ async def api_account_proxy(request):
         acc.proxy_url = proxy_url
         connected = await connect_account(acc)
     return web.json_response({"proxy": account_proxy.proxy_label(proxy_url), "connected": connected})
+
+
+async def api_replace_failed_proxies(request):
+    data = await request.json()
+    names = data.get("names") if isinstance(data, dict) else None
+    try:
+        proxy_url = data.get("proxy", "").strip() if isinstance(data, dict) else None
+        proxy = account_proxy.parse_proxy(proxy_url)
+    except (ValueError, AttributeError) as exc:
+        fail(str(exc) if isinstance(exc, ValueError) else "Укажите адрес прокси")
+    if not isinstance(names, list) or not names or len(names) > 500 or any(
+            not isinstance(name, str) or not name for name in names):
+        fail("Выберите аккаунты с недоступным прокси")
+    names = list(dict.fromkeys(names))
+    if not await PROXY_HEALTH.verify(proxy_url, fresh=True):
+        fail("Новый прокси не подключается к Telegram", web.HTTPServiceUnavailable)
+    async with SECURITY.lock:
+        targets = [ACCOUNTS.get(name) for name in names]
+        if any(acc is None or acc.error_kind != "proxy" or acc.connecting for acc in targets):
+            fail("Список аккаунтов изменился. Обновите страницу.", web.HTTPConflict)
+        old_proxy = targets[0].proxy_url
+        if any(acc.proxy_url != old_proxy for acc in targets):
+            fail("Выберите аккаунты с одним старым прокси")
+        for acc in targets:
+            try:
+                await asyncio.wait_for(acc.client.disconnect(), 10)
+            except Exception:
+                fail("Не удалось отключить старое соединение", web.HTTPServiceUnavailable)
+        for acc in targets:
+            config = ACCOUNT_DIR / f"{acc.name}.json"
+            settings = account_security.read_json(config)
+            settings["proxy"] = proxy_url
+            account_security.private_json(config, settings)
+            acc.client.set_proxy(proxy)
+            acc.proxy_url = proxy_url
+            acc.me = None
+            acc.error_kind = None
+            acc.status = "Подключение через новый прокси"
+    semaphore = asyncio.Semaphore(4)
+
+    async def connect_one(acc):
+        async with semaphore:
+            return await connect_account(acc)
+
+    results = await asyncio.gather(*(connect_one(acc) for acc in targets))
+    return web.json_response({"total": len(targets), "connected": sum(results)})
 
 
 async def api_delete_account(request):
@@ -3197,6 +3295,8 @@ async def api_upload_start(request):
         account_proxy.parse_proxy(proxy_url)
     except ValueError as exc:
         fail(str(exc))
+    if not await PROXY_HEALTH.verify(proxy_url, fresh=True):
+        fail("Прокси не подключается к Telegram. Укажите рабочий прокси.", web.HTTPServiceUnavailable)
     if UPLOAD_JOB.get("status") == "running":
         fail("Загрузка уже выполняется")
     items, seen = [], set()
@@ -3519,7 +3619,8 @@ async def main():
         return TelegramClient(*args, **kwargs)
 
     deploy = account_deploy.AccountDeploy(BASE_DIR, lambda: ACCOUNTS, connect_new_accounts,
-                                         client_factory=new_login_client)
+                                         client_factory=new_login_client,
+                                         proxy_check=lambda value: PROXY_HEALTH.verify(value, fresh=True))
     deploy.register(app)
     SECURITY.register(app)
 
@@ -3589,6 +3690,8 @@ async def main():
         web.post("/api/accounts/{acc}/apply-template", api_apply_template),
         web.get("/", index),
         web.get("/api/accounts", api_accounts),
+        web.post("/api/proxy/check", api_proxy_check),
+        web.post("/api/proxy/replace-failed", api_replace_failed_proxies),
         web.get("/api/freeze-report", api_freeze_report),
         web.post("/api/freeze-report/source/rename", api_freeze_source_rename),
         web.post("/api/freeze-report/source/hide", api_freeze_source_hide),
@@ -3729,6 +3832,7 @@ async def main():
     if connect_task is None:
         history_ready.set()
     retry_task = asyncio.create_task(reconnect_failed_accounts(), name="telegram-auto-reconnect")
+    proxy_task = asyncio.create_task(monitor_account_proxies(), name="telegram-proxy-monitor")
     if connect_task:
         print("[TELEGRAM] Подключения запущены в фоне (не более 4 одновременно).", flush=True)
     print("[TELEGRAM] Автоповтор временных сетевых ошибок включён; ошибки сессий показываются без повторов.", flush=True)
@@ -3736,7 +3840,7 @@ async def main():
         await stop.wait()
     finally:
         print("[STOP] Останавливаю панель.", flush=True)
-        tasks = [retry_task]
+        tasks = [retry_task, proxy_task]
         if tunnel_task:
             tasks.append(tunnel_task)
         for task in tasks:

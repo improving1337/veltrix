@@ -12,6 +12,7 @@ import {LocaleProvider} from '@dashral/ui/lib/locale'
 import {post,useAction,useData} from './api'
 import {Button} from '@dashral/ui/components/button'
 import {Dialog} from '@dashral/ui/components/dialog'
+import {Input} from '@dashral/ui/components/input'
 import {ConfirmProvider,Empty,Loading,Problem} from './ui'
 import {labels,Shell} from './shell'
 import {AccessContext} from './access'
@@ -137,19 +138,58 @@ function App() {
 function AccountNotices({query}) {
   const notices=query.data?.notices||[]
   const [dismissed,setDismissed]=useState([])
+  const [dismissedProxy,setDismissedProxy]=useState([])
+  const [newProxies,setNewProxies]=useState({})
+  const [workingGroup,setWorkingGroup]=useState(null)
   const action=useAction()
   const pending=notices.filter(item=>!dismissed.includes(item.id))
   const sessions=[...new Set(pending.filter(item=>item.kind==='session').map(item=>item.account))]
   const frozen=[...new Set(pending.filter(item=>item.kind==='frozen').map(item=>item.account))]
-  return <Dialog open={!!pending.length} showCloseButton={false} onOpenChange={()=>{}} title="Изменения в аккаунтах"
+  const proxyNotices=[...new Set(pending.filter(item=>item.kind==='proxy').map(item=>item.account))]
+  const groups=new Map()
+  for(const account of query.data?.items||[]){
+    if(account.error_kind!=='proxy'||!account.proxy_group||dismissedProxy.includes(account.proxy_group))continue
+    const group=groups.get(account.proxy_group)||{key:account.proxy_group,label:account.proxy,names:[]}
+    group.names.push(account.name)
+    groups.set(account.proxy_group,group)
+  }
+  const failedProxies=[...groups.values()]
+  return <Dialog open={!!pending.length||failedProxies.length>0} showCloseButton={false} onOpenChange={()=>{}} title="Изменения в аккаунтах"
     footer={<Button disabled={action.busy} onClick={()=>action.run(async()=>{
       const ids=pending.map(item=>item.id)
-      await post('/api/account-notices/ack',{ids})
+      if(ids.length)await post('/api/account-notices/ack',{ids})
       setDismissed(previous=>[...previous,...ids])
+      setDismissedProxy(previous=>[...previous,...failedProxies.map(group=>group.key)])
       await query.reload()
-    })}>Понятно</Button>}>
+    })}>{failedProxies.length?'Позже':'Понятно'}</Button>}>
     {sessions.length>0&&<div><p className="font-medium">Пропали сессии аккаунтов — {sessions.length}</p><p className="break-words text-sm text-muted-foreground">{sessions.join(', ')}</p></div>}
     {frozen.length>0&&<div className="mt-2"><p className="font-medium">Заморозились аккаунты — {frozen.length}</p><p className="break-words text-sm text-muted-foreground">{frozen.join(', ')}</p></div>}
+    {proxyNotices.length>0&&failedProxies.length===0&&<div className="mt-2">
+      <p className="font-medium">Прокси был недоступен — {proxyNotices.length}</p>
+      <p className="break-words text-sm text-muted-foreground">{proxyNotices.join(', ')}</p>
+    </div>}
+    {failedProxies.map(group=><form key={group.key} className="mt-3 grid gap-2 rounded-lg border border-divider p-3"
+      onSubmit={event=>{
+        event.preventDefault()
+        setWorkingGroup(group.key)
+        action.run(async()=>{
+          try{
+            await post('/api/proxy/replace-failed',{names:group.names,proxy:(newProxies[group.key]||'').trim()})
+            await query.reload()
+          }finally{setWorkingGroup(null)}
+        })
+      }}>
+      <p className="font-medium">Прокси недоступен: {group.label}</p>
+      <p className="break-words text-sm text-muted-foreground">
+        Аккаунты временно отключены ({group.names.length}): {group.names.join(', ')}
+      </p>
+      <Input label="Новый прокси" value={newProxies[group.key]||''} required
+        placeholder="http://логин:пароль@хост:порт" autoComplete="off"
+        onChange={event=>setNewProxies(previous=>({...previous,[group.key]:event.target.value}))}/>
+      <Button type="submit" disabled={action.busy||!newProxies[group.key]?.trim()}>
+        {workingGroup===group.key?'Проверяю прокси и подключаю…':'Проверить и заменить'}
+      </Button>
+    </form>)}
     <Problem message={action.error}/>
   </Dialog>
 }
