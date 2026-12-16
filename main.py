@@ -3652,6 +3652,9 @@ async def main():
 
     sessions = session_admin.SessionAdmin(BASE_DIR, lambda: ACCOUNTS, SECURITY, connect_new_accounts,
                                           retire_replaced_account, factory=new_login_client)
+    for name in sessions.recover_failed_retirements():
+        ACCOUNT_LOAD_ERRORS.pop(name, None)
+        ACCOUNT_FLAGS.forget(name)
     SESSION_ADMIN = sessions
     sessions.register(app)
     deploy.on_created = lambda name: sessions.mark_owned(ACCOUNTS[name]) if name in ACCOUNTS else None

@@ -41,6 +41,31 @@ class SessionAdmin:
     def save(self):
         private_json(self.path, self.records)
 
+    def recover_failed_retirements(self):
+        """Archive source configs left behind by the old post-logout cleanup bug."""
+        recovered = []
+        for name, record in self.records.items():
+            if (not isinstance(name, str) or Path(name).name != name or name in ('.', '..')
+                    or not isinstance(record, dict)
+                    or record.get('status') != 'Не перевыпущена: AttributeError'
+                    or self.accounts().get(name) is not None):
+                continue
+            config = self.root / 'Account' / (name + '.json')
+            session = self.root / 'Session' / (name + '.session')
+            if not config.is_file() or session.exists():
+                continue
+            destination = self.root / 'security' / 'retired' / name
+            destination.mkdir(parents=True, mode=0o700, exist_ok=True)
+            shutil.move(str(config), destination / (config.name + '.' + uuid.uuid4().hex[:8]))
+            journal = self.root / 'Session' / (name + '.session-journal')
+            if journal.is_file():
+                shutil.move(str(journal), destination / (journal.name + '.' + uuid.uuid4().hex[:8]))
+            record['status'] = 'Исходная запись убрана после завершения сессии'
+            recovered.append(name)
+        if recovered:
+            self.save()
+        return recovered
+
     @staticmethod
     def import_stage(result, stage):
         if result is None:

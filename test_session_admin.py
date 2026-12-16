@@ -150,6 +150,29 @@ class SessionAdminTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('imported', self.accounts)
         self.assertEqual(len(self.accounts), 1)
 
+    async def test_restart_archives_old_config_left_by_logout_error(self):
+        config = self.root / 'Account' / 'imported.json'
+        config.write_text('{"app_id": 2040}')
+        self.manager.records['imported'] = {'status': 'Не перевыпущена: AttributeError'}
+        self.manager.save()
+        self.accounts.clear()
+        self.assertEqual(self.manager.recover_failed_retirements(), ['imported'])
+        self.assertFalse(config.exists())
+        self.assertEqual(len(list((self.root / 'security' / 'retired' / 'imported').glob('imported.json.*'))), 1)
+        self.assertEqual(self.manager.recover_failed_retirements(), [])
+        self.assertEqual(self.manager.records['imported']['status'],
+                         'Исходная запись убрана после завершения сессии')
+
+    async def test_restart_keeps_source_when_session_file_still_exists(self):
+        config = self.root / 'Account' / 'imported.json'
+        session = self.root / 'Session' / 'imported.session'
+        config.write_text('{"app_id": 2040}')
+        session.write_bytes(b'session')
+        self.manager.records['imported'] = {'status': 'Не перевыпущена: AttributeError'}
+        self.accounts.clear()
+        self.assertEqual(self.manager.recover_failed_retirements(), [])
+        self.assertTrue(config.exists())
+
     async def test_failed_logout_keeps_source_available_and_reports_failure(self):
         self.source.client.log_out = AsyncMock(return_value=False)
         result = {}
