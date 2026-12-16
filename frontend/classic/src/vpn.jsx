@@ -1,6 +1,5 @@
 import {useCan} from './access'
 import {useState} from 'react'
-import {getCountryCallingCode,parsePhoneNumberFromString} from 'libphonenumber-js/min'
 import {ArrowDown, ArrowUp, Copy, ExternalLink, History, Mail, Plus, Shield, SlidersHorizontal, X} from 'lucide-react'
 import {Badge} from '@dashral/ui/components/badge'
 import {Button} from '@dashral/ui/components/button'
@@ -9,7 +8,7 @@ import SortableTable from './tables'
 import {Dialog} from '@dashral/ui/components/dialog'
 import {Input} from '@dashral/ui/components/input'
 import {accountPath,connected,del,flags,moscow,patch,post,useAction,useData,url} from './api'
-import {AccountPicker,DownloadButton,Empty,FormActions,Loading,Picker,Problem,useConfirm} from './ui'
+import {AccountPicker,Empty,FormActions,Loading,Picker,Problem,useConfirm} from './ui'
 import {PageHeader} from './page-header'
 
 const recordLabel=record=>record.username?'@'+record.username:record.name
@@ -41,45 +40,10 @@ export function Tools({accounts,reloadAccounts}) {
     <FormActions>
       {modes.some(([id])=>id==='vpn')&&<Button size="sm" variant={mode==='vpn'?'solid':'outline'} onClick={()=>setMode('vpn')}><Shield/>VPN</Button>}
       {modes.some(([id])=>id==='miniapp')&&<Button size="sm" variant={mode==='miniapp'?'solid':'outline'} onClick={()=>setMode('miniapp')}><ExternalLink/>Mini App</Button>}
-      {modes.some(([id])=>id==='transfer')&&<Button size="sm" variant={mode==='transfer'?'solid':'outline'} onClick={()=>setMode('transfer')}>Экспорт</Button>}
+      {modes.some(([id])=>id==='transfer')&&<Button size="sm" variant={mode==='transfer'?'solid':'outline'} onClick={()=>setMode('transfer')}>Передача</Button>}
     </FormActions>
-    {mode==='vpn'?<Vpn/>:mode==='miniapp'?<MiniApp accounts={accounts}/>:<div className="grid gap-4">
-      <MetadataExport accounts={accounts}/>
-      <Transfer accounts={accounts} reloadAccounts={reloadAccounts}/>
-    </div>}
+    {mode==='vpn'?<Vpn/>:mode==='miniapp'?<MiniApp accounts={accounts}/>:<Transfer accounts={accounts} reloadAccounts={reloadAccounts}/>}
   </>
-}
-const countryNames=new Intl.DisplayNames(['ru'],{type:'region'})
-function accountCountry(account) {
-  try {return parsePhoneNumberFromString(account.phone.startsWith('+')?account.phone:'+'+account.phone)?.country||''}
-  catch {return ''}
-}
-function MetadataExport({accounts}) {
-  const [country,setCountry]=useState('all')
-  const [flag,setFlag]=useState('all')
-  const [count,setCount]=useState('')
-  const catalog=accounts.filter(account=>account.phone&&!account.frozen)
-  const countries=[...new Set(catalog.map(accountCountry).filter(Boolean))].sort((a,b)=>countryNames.of(a).localeCompare(countryNames.of(b),'ru'))
-  const filtered=catalog.filter(account=>(country==='all'||accountCountry(account)===country)&&
-    (flag==='all'||account.flag===flag))
-  const limit=count===''?filtered.length:Math.max(0,Math.floor(Number(count)||0))
-  const selected=filtered.slice(0,limit)
-  const rows=[['Аккаунт','Телефон','Страна','Метка','Telegram ID','Username','Имя','Фамилия','Заморожен'],
-    ...selected.map(account=>[account.name,account.phone,
-      accountCountry(account)?countryNames.of(accountCountry(account)):'Не определена',
-      flags[account.flag]||account.flag||'',account.id||'',account.username||'',
-      account.first_name||'',account.last_name||'',account.frozen?'Да':'Нет'])]
-  return <Card title="Экспорт аккаунтов" description="Скачать список и данные аккаунтов в CSV.">
-    <div className="grid gap-3">
-      <div className="grid gap-3 sm:grid-cols-3">
-        <Picker label="Страна" items={[[ 'all','Не важно'],...countries.map(code=>[code,`${countryNames.of(code)} (+${getCountryCallingCode(code)})`])]} value={country} onValueChange={setCountry}/>
-        <Picker label="Метка" items={[[ 'all','Не важно'],['public','Публичный'],['general','Общий'],['autopilot','Автопилот']]} value={flag} onValueChange={setFlag}/>
-        <Input label="Количество" type="number" min={1} max={filtered.length||undefined} placeholder="Все подходящие" value={count} onChange={event=>setCount(event.target.value)}/>
-      </div>
-      <p className="text-sm text-muted-foreground">Подходят {filtered.length} · в файле {selected.length}</p>
-      {selected.length>0&&<FormActions><DownloadButton filename="accounts.csv" rows={rows}/></FormActions>}
-    </div>
-  </Card>
 }
 function Transfer({accounts,reloadAccounts}) {
   const [flag,setFlag]=useState('general')
@@ -89,7 +53,7 @@ function Transfer({accounts,reloadAccounts}) {
   const confirm=useConfirm()
   const choices=accounts.filter(account=>account.flag===flag&&account.phone)
   const account=choices.find(account=>account.name===selected)
-  return <Card title="Передача через Telegram" description="Войдите по номеру в официальном приложении Telegram. После подтверждения входа можно убрать сессию из Veltrix.">
+  return <Card title="Передача" description="Войдите по номеру в официальном приложении Telegram. После подтверждения входа можно убрать сессию из Veltrix.">
     <div className="grid gap-3">
       <Picker label="Метка аккаунта" items={Object.entries(flags)} value={flag} onValueChange={value=>{setFlag(value);setSelected('');setDone(false)}}/>
       <AccountPicker items={choices} value={selected} onChange={value=>{setSelected(value);setDone(false)}}/>
