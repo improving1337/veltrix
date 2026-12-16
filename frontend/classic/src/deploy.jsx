@@ -100,7 +100,7 @@ export function Deploy({settings,reloadSettings,reloadAccounts}) {
     return ()=>document.removeEventListener('paste',onPaste)
   },[])
 
-  return <>
+  return <div className="grid gap-4">
     <PageHeader title="Deploy" description="Подключение аккаунтов Telegram."/>
     <div className="grid items-start gap-4 xl:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)]">
       {phoneAllowed&&      <Card title={<span className="flex items-center gap-2"><Phone className="size-4"/>Вход по номеру</span>} description="Вставьте номер или пятизначный код через Ctrl+V, чтобы сразу отправить его.">
@@ -136,7 +136,7 @@ export function Deploy({settings,reloadSettings,reloadAccounts}) {
     </div>
     {can('upload.settings')&&settings&&<DeployPhonePrefix key={settings.deploy_phone_prefix} current={settings.deploy_phone_prefix||''} reload={reloadSettings}/>}
     {can('upload.import')&&<DeployImport reloadAccounts={reloadAccounts}/>}
-  </>
+  </div>
 }
 
 function DeployPhonePrefix({current,reload}) {
