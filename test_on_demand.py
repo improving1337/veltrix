@@ -14,6 +14,50 @@ import posts
 
 
 class OnDemandTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        from types import SimpleNamespace
+        preferences = SimpleNamespace(values={'connect_on_demand': True})
+        patcher = patch.object(main, 'PANEL_PREFERENCES', preferences)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    async def test_setting_can_be_disabled_and_survives_reload(self):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as directory:
+            settings = PanelSettings(directory)
+            request = SimpleNamespace(json=AsyncMock(return_value={'connect_on_demand': False}))
+            with patch('panel_settings.access') as access:
+                access.return_value.can.return_value = True
+                access.return_value.can_any.return_value = True
+                response = await settings.update(request)
+            self.assertEqual(response.status, 200)
+            restored = PanelSettings(directory)
+            self.assertFalse(restored.get()['connect_on_demand'])
+            with patch.object(main, 'PANEL_PREFERENCES', restored):
+                self.assertFalse(main.on_demand())
+
+    async def test_disabled_mode_keeps_connection_after_request(self):
+        client = TrackedTelegramClient(StringSession(), 2040, 'b18441a1ff607e10a989891a5462e627')
+        client.demand_enabled = lambda: False
+        client.disconnect = AsyncMock()
+        client.demand_connect = AsyncMock()
+        with patch.object(TelegramClient, '_call', new_callable=AsyncMock) as rpc:
+            await client._call(None, object())
+            rpc.assert_awaited_once()
+            client.disconnect.assert_not_awaited()
+            client.demand_connect.assert_not_awaited()
+
+    async def test_switching_to_persistent_mode_cancels_idle_disconnect_effect(self):
+        client = TrackedTelegramClient(StringSession(), 2040, 'b18441a1ff607e10a989891a5462e627')
+        enabled = True
+        client.demand_enabled = lambda: enabled
+        client.is_connected = lambda: True
+        client.disconnect = AsyncMock()
+        client._schedule_idle_disconnect(delay=.01)
+        enabled = False
+        await asyncio.sleep(.03)
+        client.disconnect.assert_not_awaited()
+
     async def test_default_is_enabled(self):
         with tempfile.TemporaryDirectory() as directory:
             self.assertTrue(PanelSettings(directory).get()['connect_on_demand'])

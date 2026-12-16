@@ -20,7 +20,6 @@ class PanelSettings:
         self.path = Path(directory) / 'panel_settings.json'
         saved = json_load(self.path)
         self.values = {key: saved.get(key, default) for key, default in DEFAULTS.items()}
-        self.values['connect_on_demand'] = True
         self.on_change = None
         if 'cs3bet_enabled' not in saved:
             self.values['cs3bet_enabled'] = 'cs3bet' not in saved.get('hidden_tabs', [])
@@ -70,7 +69,6 @@ class PanelSettings:
             if type(value) is not bool:
                 return web.json_response({'error': 'Некорректное значение переключателя'}, status=400)
             values[key] = value
-        values['connect_on_demand'] = True
         prefix = payload.get('deploy_phone_prefix', values['deploy_phone_prefix'])
         if not isinstance(prefix, str) or not re.fullmatch(r'\+?[0-9]{0,14}', prefix.strip()):
             return web.json_response({'error': 'Введите префикс из цифр, можно с плюсом в начале'}, status=400)

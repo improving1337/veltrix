@@ -23,7 +23,7 @@ class FreezeDetectionTests(unittest.IsolatedAsyncioTestCase):
         account = main.Account("disconnected", client)
         account.me = types.User(11, first_name="Test")
         account.status = "онлайн"
-        with patch.object(main, "ACCOUNTS", {"disconnected": account}):
+        with patch.object(main, "ACCOUNTS", {"disconnected": account}), patch.object(main, 'on_demand', return_value=True):
             self.assertEqual(main.ser_account(account)["status"], "Готов к работе")
             self.assertFalse(main.ser_account(account)["connected"])
             self.assertEqual(main.service_clients(), {"disconnected": client})
@@ -40,7 +40,7 @@ class FreezeDetectionTests(unittest.IsolatedAsyncioTestCase):
         client.get_me.return_value = types.User(10, first_name="Test")
         acc = main.Account("frozen", client)
         acc.handler_registered = True
-        with patch.multiple(main, ACCOUNTS={"frozen": acc}, ACCOUNT_CONNECT_SEMAPHORE=asyncio.Semaphore(1),
+        with patch.object(main, 'on_demand', return_value=True), patch.multiple(main, ACCOUNTS={"frozen": acc}, ACCOUNT_CONNECT_SEMAPHORE=asyncio.Semaphore(1),
                             ACCOUNT_FLAGS=None, INDEX={}):
             self.assertTrue(await main.connect_account(acc))
             self.assertEqual(acc.status, "Заморожен")

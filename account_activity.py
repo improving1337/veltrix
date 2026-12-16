@@ -250,7 +250,9 @@ class TrackedTelegramClient(TelegramClient):
         async def idle():
             try:
                 await asyncio.sleep(seconds)
-                if getattr(self, '_demand_calls', 0) == 0 and self.is_connected():
+                if (self.demand_enabled and self.demand_enabled()
+                        and getattr(self, '_operation_owner', None) is None
+                        and getattr(self, '_demand_calls', 0) == 0 and self.is_connected()):
                     self._demand_disconnecting = True
                     try:
                         await self.disconnect()
@@ -304,7 +306,7 @@ class TrackedTelegramClient(TelegramClient):
                             pass
                 finally:
                     try:
-                        if self.is_connected():
+                        if self.is_connected() and self.demand_enabled and self.demand_enabled():
                             await self.disconnect()
                     finally:
                         self._operation_owner = None

@@ -337,7 +337,7 @@ def is_frozen(acc):
 
 
 def on_demand():
-    return True
+    return bool(PANEL_PREFERENCES and PANEL_PREFERENCES.values['connect_on_demand'])
 
 
 def account_available(acc):
@@ -1061,7 +1061,7 @@ async def connect_account(acc, *, force_check=False):
     finally:
         acc.client._validation_task = None
         acc.connecting = False
-        if getattr(acc.client, '_operation_owner', None) is None and acc.client.is_connected():
+        if on_demand() and getattr(acc.client, '_operation_owner', None) is None and acc.client.is_connected():
             await acc.client.disconnect()
 
 
@@ -4006,7 +4006,8 @@ async def main():
     proxy_task = asyncio.create_task(monitor_account_proxies(), name="telegram-proxy-monitor")
     if connect_task:
         print("[TELEGRAM] Подключения запущены в фоне (не более 4 одновременно).", flush=True)
-    print("[TELEGRAM] Подключение только при действии; фоновые выходы в сеть отключены.", flush=True)
+    print("[TELEGRAM] " + ("Подключение только при действии" if on_demand() else "Постоянное подключение")
+          + "; фоновые выходы в сеть отключены.", flush=True)
     try:
         await stop.wait()
     finally:
