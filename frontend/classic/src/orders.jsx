@@ -15,9 +15,9 @@ import {services} from './overview'
 
 const serviceChoices=Object.entries(services)
 const emojis=['❤️','👍','👎','🔥','😭','🤬','😍','💔','🤡','💩','🎉','😁','👏','🤩','💯','👌','🙏','random']
-const statusLabels={running:'В работе',done:'Готово',stopped:'Остановлен',queue:'В очереди',wait:'Ожидает',active:'Выполняется',ok:'Выполнено',err:'Ошибка',skip:'Пропущено'}
+const statusLabels={running:'В работе',done:'Готово',partial:'Не выполнен полностью',stopped:'Остановлен',queue:'В очереди',wait:'Ожидает',active:'Выполняется',ok:'Выполнено',already:'Уже подписан',err:'Ошибка',skip:'Пропущено'}
 const confirmed=job=>job.items.filter(item=>item.state==='ok').length
-const statusBadge=status=><Badge variant="soft" color={status==='done'||status==='ok'?'success':status==='err'?'destructive':status==='running'?'info':'neutral'}>{statusLabels[status]||status}</Badge>
+const statusBadge=status=><Badge variant="soft" color={status==='done'||status==='ok'?'success':['err','partial'].includes(status)?'destructive':status==='running'?'info':'neutral'}>{statusLabels[status]||status}</Badge>
 const orderKey=job=>job.service+':'+job.id
 const formDefaults={link:'',count:'1',delayFrom:'10',delayTo:'30',emoji:'❤️',reactionPercent:'100',reactionChance:'30',channels:'',postLinks:'',unique:false,freshness:'0',mode:'intervals',minutes:'120',boost:'70',finish:false,deadline:'',quiet:false,from:'',to:'',filters:[],join:'and'}
 
@@ -77,7 +77,7 @@ function JobDetails({order,back,reload}) {
   const can=useCan()
   const action=useAction()
   const confirm=useConfirm()
-  const total=order.items.length,done=confirmed(order),running=order.status==='running'
+  const total=order.target||order.items.length,done=confirmed(order),running=order.status==='running'
   const hours=new Map()
   const count=(time,key)=>{
     if(!Number.isFinite(time))return
@@ -100,7 +100,7 @@ function JobDetails({order,back,reload}) {
     actualProgress+=bucket?.done||0
     return {
       label:moscow(at,{day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'}),
-      planned:Math.round(100*plannedProgress/(total||1)),
+      planned:Math.min(100,Math.round(100*plannedProgress/(total||1))),
       done:at<=currentHour?Math.round(100*actualProgress/(total||1)):null,
     }
   })
@@ -122,7 +122,7 @@ function JobDetails({order,back,reload}) {
       <Button variant="outline" onClick={back}><ArrowLeft/>Заказы</Button>
     </PageHeader>
     {order.link&&<p className="mb-3 break-all text-sm text-muted-foreground">{order.link}</p>}
-    <Card title={`${done} из ${total} успешно`} action={statusBadge(order.status)}>
+    <Card title={`${done} из ${total} успешно`} description={`${order.items.length} аккаунтов в очереди и истории · запасных осталось ${order.reserve_left??0}`} action={statusBadge(order.status)}>
       <Progress value={100*done/(total||1)} aria-label="Прогресс"/>
       {running&&can('orders.'+order.service+'.manage')&&<div className="mt-4"><FormActions><Button variant="outline" disabled={action.busy} onClick={()=>command('skip')}>Ускорить текущий шаг</Button><Button variant="outline" color="destructive" disabled={action.busy} onClick={()=>command('stop')}>Остановить</Button></FormActions></div>}
     </Card>
@@ -144,6 +144,7 @@ function OrderForm({cancel,started,choices}) {
   const service=choices.some(([key])=>key===selectedService)?selectedService:choices[0][0]
   const [form,setForm]=useState(formDefaults)
   const [plans,setPlans]=useState(null)
+  const [maxInfo,setMaxInfo]=useState(null)
   const [poll,setPoll]=useState(null)
   const [votes,setVotes]=useState({})
   const action=useAction()
@@ -166,6 +167,7 @@ function OrderForm({cancel,started,choices}) {
   }
   function update(key,value) {
     discard()
+    setMaxInfo(null)
     if(key==='link'){setPoll(null);setVotes({})}
     setForm(previous=>({...previous,[key]:value}))
   }
@@ -217,7 +219,7 @@ function OrderForm({cancel,started,choices}) {
     <Card title="Параметры заказа">
       <form className="grid gap-4" onSubmit={preview}>
         <div className="grid gap-3 md:grid-cols-2">
-          <Picker label="Услуга" items={choices} value={service} onValueChange={next=>{discard();setPoll(null);setVotes({});setService(next)}}/>
+          <Picker label="Услуга" items={choices} value={service} onValueChange={next=>{discard();setMaxInfo(null);setPoll(null);setVotes({});setService(next)}}/>
           {!subentry&&valueInput('link','Ссылка Telegram',{placeholder:'https://t.me/channel/123',required:true})}
         </div>
         {subentry&&<div className="grid gap-3 md:grid-cols-2">
@@ -241,10 +243,11 @@ function OrderForm({cancel,started,choices}) {
           {service!=='polls'&&<div className="flex items-end gap-2">
             {valueInput('count','Количество аккаунтов',{type:'number',min:1,required:true,className:'w-full'})}
             <Button type="button" variant="outline" disabled={action.busy||(subentry?!form.channels.trim()||!form.postLinks.trim():!form.link.trim())} onClick={()=>action.run(async()=>{
-              const result=await post(endpoint+'/available',{link:form.link.trim(),extra:extras()});update('count',String(result.count))
+              const result=await post(endpoint+'/available',{link:form.link.trim(),extra:extras()});update('count',String(result.count));setMaxInfo(result)
             })}>Макс.</Button>
           </div>}
         </div>
+        {maxInfo&&<p className="text-sm text-muted-foreground">В расчёте {maxInfo.pool} аккаунтов; {maxInfo.eligible!=null?`после меток и фильтров — ${maxInfo.eligible}; `:''}для заказа выбрано {maxInfo.count}. {service==='channels'?'Подписка проверяется при выполнении; уже подписанные будут заменены запасными. ':''}Аккаунты с меткой «Автопилот» включаются через фильтр «Метка: Не важно».</p>}
         {service==='polls'&&<div className="grid gap-3">
           <div><Button type="button" variant="outline" disabled={action.busy||!form.link.trim()} onClick={()=>action.run(async()=>{
             discard();setPoll(await post('/api/polls/options',{link:form.link.trim()}));setVotes({})
@@ -334,6 +337,7 @@ function OrderPlan({plan,exclude,submit,cancel,disabled}) {
         <p>Шанс реакции на каждый пост {plan.reaction_chance}%</p>
         <ol className="list-decimal space-y-1 ps-5">{plan.steps.map((step,index)=><li key={index}>{step}</li>)}</ol>
       </section>}
+      {plan.replace_already&&<p className="text-sm text-muted-foreground">Подписка проверяется во время выполнения. Уже подписанный аккаунт или ошибка не засчитываются; вместо них используется запасной аккаунт, если он есть ({plan.reserve_count}). Время окончания может сдвинуться.</p>}
       {!!plan.already?.length&&<p className="text-sm text-muted-foreground">Уже выполнили действие: {plan.already.length}</p>}
       {text&&<><div><DownloadButton filename="veltrix-plan.csv" rows={[[ 'Время МСК','Аккаунт','Юзернейм',...(hasReactions?['Реакция']:[])],
         ...plan.items.map(item=>[moscow(plan.at+item.at),item.account,item.username,...(hasReactions?[item.reaction_planned?'Да':'—']:[])])]}/></div>

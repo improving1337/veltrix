@@ -157,12 +157,12 @@ class ChannelJoiner:
         return {n: c for n, c in self.get_clients().items()
                 if c and (c.available() if callable(getattr(type(c), 'available', None)) else c.is_connected())}
 
-    async def eligible(self, extra):
+    async def eligible(self, extra, *, defer_freshness=False):
         matches = plan_options.account_filter(extra, self.account_metadata)
         return await plan_options.eligible({
             name: client for name, client in self._alive().items()
             if matches(name) and self._allows_account(extra, name)
-        }, extra)
+        }, {**(extra or {}), "freshness_days": 0} if defer_freshness else extra)
 
     def _allows_account(self, extra, name):
         return (self.account_allowed is None or self.account_allowed(name)
@@ -209,19 +209,27 @@ class ChannelJoiner:
             raise ValueError("«Задержка до» не может быть меньше «Задержка от»")
         for k in [k for k, v in self.plans.items() if time.time() - v["created"] > 600]:
             self.plans.pop(k, None)
-        alive = await self.eligible(extra)
+        deferred = self.service == "channels"
+        if deferred:
+            await plan_options.eligible({}, extra)  # проверяем значение фильтра без Telegram-запросов
+        alive = await self.eligible(extra, defer_freshness=deferred)
         if not alive:
             raise ValueError("Нет подключённых аккаунтов")
 
         title = await self._title(next(iter(alive.values())), kind, key)
 
-        # смотрим, кто уже подписан: такие аккаунты в план не попадают, распределяем только остальных
-        subscribed, check_errors = await self.checked_membership(alive, kind, key)
-        free, already = self._candidates(alive, subscribed)
+        # Подписчиков проверяем только при выполнении: заранее не открываем все сессии.
+        if deferred:
+            free, already, check_errors = sorted(alive), [], 0
+        else:
+            subscribed, check_errors = await self.checked_membership(alive, kind, key)
+            free, already = self._candidates(alive, subscribed)
         requested = count
         count = min(count, len(free))   # просят больше, чем есть свободных — берём всех свободных
 
-        names = random.sample(free, count)
+        names = random.sample(free, len(free) if deferred else count)
+        reserve = names[count:] if deferred else []
+        names = names[:count]
         items = []
         at = 0
         for n in names:
@@ -231,7 +239,9 @@ class ChannelJoiner:
         pid = uuid.uuid4().hex
         plan = {"id": pid, "link": link.strip(), "kind": kind, "key": key, "title": title,
                 "items": items, "total": at, "created": time.time(), "extra": extra,
-                "already": already, "alive": len(alive), "requested": requested, "check_errors": check_errors}
+                "already": already, "alive": len(alive), "requested": requested, "check_errors": check_errors,
+                "reserve": reserve, "replacement_delay": [dmin, dmax] if deferred else None,
+                "replace_already": deferred}
         return self.store_plan(plan, extra)
 
     def _candidates(self, alive, subscribed):
@@ -299,7 +309,9 @@ class ChannelJoiner:
         out["items"] = [{k: i[k] for k in ("account", "delay", "at")} |
                         {"username": un.get(i["account"], "")} for i in p["items"]]
         out["finish_at"] = p.get("finish_at")
-        out.update(already=p.get("already", []), alive=p.get("alive", 0), requested=p.get("requested"), check_errors=p.get("check_errors", 0))
+        out.update(already=p.get("already", []), alive=p.get("alive", 0), requested=p.get("requested"),
+                   check_errors=p.get("check_errors", 0), reserve_count=len(p.get("reserve") or []),
+                   replace_already=bool(p.get("replace_already")))
         return out
 
     # ---------- запуск ----------
@@ -326,6 +338,9 @@ class ChannelJoiner:
             "items": [{"account": i["account"], "delay": i["delay"], "at": i["at"], "base_delay": i["base_delay"],
                        "telegram_id": ids.get(i["account"]),
                        "state": "queue", "note": "", "until": None} for i in plan["items"]],
+            "target": len(plan["items"]), "reserve": list(plan.get("reserve") or []),
+            "replacement_delay": plan.get("replacement_delay"),
+            "replace_already": bool(plan.get("replace_already")),
             "stop": asyncio.Event(), "skip": asyncio.Event(),
             "seq": _NEXT_SEQ, "service": self.service, "kind": plan["kind"], "key": plan["key"],
         }
@@ -344,6 +359,7 @@ class ChannelJoiner:
     async def _run(self, job, kind, key):
         previous = job.get("started")
         try:
+            self._replenish(job)
             for item in job["items"]:
                 if item["state"] not in ("queue", "wait"):
                     previous = item.get("finished") or previous
@@ -360,19 +376,41 @@ class ChannelJoiner:
                     self.save_jobs()
                     item["state"], item["note"] = await self._perform(job, item, client, kind, key)
                 previous = item["finished"] = time.time()
+                self._replenish(job)
                 self.save_jobs()
-            job["status"] = "stopped" if job["stop"].is_set() else "done"
+            successes = sum(item["state"] == "ok" for item in job["items"])
+            job["status"] = ("stopped" if job["stop"].is_set() else
+                             "partial" if job.get("replace_already") and successes < job.get("target", 0) else "done")
         except asyncio.CancelledError:
             # The persisted checkpoint remains available for the next instance.
             raise
         except Exception as exc:
-            job["status"], job["error"] = "done", str(exc)
+            job["status"], job["error"] = ("partial" if job.get("replace_already") else "done"), str(exc)
         for item in job["items"]:
             if item["state"] in ("queue", "wait"):
                 item.update(state="skip", until=None)
             elif item["state"] == "active":
                 item.update(state="err", note="Исход действия неизвестен", until=None)
         self.save_jobs()
+
+    def _replenish(self, job):
+        if not job.get("replace_already") or job["stop"].is_set():
+            return
+        target = job.get("target", len(job["items"]))
+        pending = sum(item["state"] in ("queue", "wait", "active", "ok") for item in job["items"])
+        reserve = job.get("reserve") or []
+        low, high = job.get("replacement_delay") or (0, 0)
+        while pending < target and reserve:
+            name = reserve.pop(0)
+            delay = random.randint(low, high)
+            at = (job["items"][-1]["at"] if job["items"] else 0) + delay
+            if job.get("finish_at"):
+                at = min(at, max(0, job["finish_at"] - job["started"]))
+            job["items"].append({"account": name, "delay": delay, "at": at,
+                                 "base_delay": delay, "telegram_id": self.account_ids().get(name),
+                                 "state": "queue", "note": "", "until": None})
+            pending += 1
+        job["reserve"] = reserve
 
     async def _ready_client(self, job, item):
         name = item["account"]
@@ -399,10 +437,20 @@ class ChannelJoiner:
         return None
 
     async def _perform(self, job, item, client, kind, key):
+        if job.get("replace_already"):
+            if (job.get("extra") or {}).get("freshness_days"):
+                fresh = await plan_options.eligible({item["account"]: client}, job["extra"])
+                if not fresh:
+                    return "skip", "не прошёл фильтр давности аватарки"
+            subscribed, _ = await self._subscribed({item["account"]: client}, kind, key)
+            if item["account"] in subscribed:
+                return "already", "уже в канале"
         return await self._join(client, kind, key, self._action_extra(job, item))
 
     def _action_extra(self, job, item):
         extra = job.get("extra")
+        if job.get("replace_already"):
+            extra = {**(extra or {}), "replace_already": True, "require_membership": True}
         if not job.get("quiet") and not self.account_allowed:
             return extra
 
@@ -508,7 +556,7 @@ class ChannelJoiner:
         except Exception as e:
             n = type(e).__name__
             if n == "UserAlreadyParticipantError":
-                return "ok", "уже в канале"
+                return ("already" if (extra or {}).get("replace_already") else "ok"), "уже в канале"
             if n == "InviteRequestSentError":
                 if (extra or {}).get("require_membership"):
                     return "err", "заявка отправлена, подписка ещё не подтверждена"
@@ -569,7 +617,8 @@ class ChannelJoiner:
                           "at": i["at"], "state": i["state"], "note": i["note"],
                           "wait_left": wait, "finished": i.get("finished")})
         return {"id": j["id"], "link": j["link"], "title": j["title"], "status": j["status"],
-                "total": j["total"], "items": items, "error": j.get("error"),
+                "total": j["total"], "target": j.get("target", len(j["items"])),
+                "reserve_left": len(j.get("reserve") or []), "items": items, "error": j.get("error"),
                 "seq": j.get("seq"), "service": j.get("service", ""), "started": j.get("started"), "now": now,
                 "finish_at": j.get("finish_at"),
                 "source": (j.get("extra") or {}).get("giveaway_origin") or
@@ -616,17 +665,19 @@ def register(app, get_clients, prefix="channels", joiner_cls=None):
 
     async def available(request):
         d = await body(request)
-        d["count"] = max(1, len(joiner._alive()))
+        pool = len(joiner._alive())
+        d["count"] = max(1, pool)
         async def calculate():
             try:
                 result = await joiner.make_plan(d.get("link"), d["count"], 0, 0, d.get("extra"))
             except ValueError as exc:
                 if str(exc).startswith(("Нет подходящих аккаунтов", "Все ", "Ни один из ",
                                         "Нет аккаунтов, подписанных", "Нет подключённых аккаунтов")):
-                    return {"count": 0}
+                    return {"count": 0, "pool": pool}
                 raise
             joiner.cancel(result["id"])
-            return {"count": len(result["items"])}
+            return {"count": len(result["items"]), "pool": pool,
+                    "eligible": result.get("alive", len(result["items"]))}
         return await run(calculate)
 
     async def start(request):

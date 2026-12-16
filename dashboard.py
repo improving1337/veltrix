@@ -63,7 +63,8 @@ class Dashboard:
             for job in service.jobs.values():
                 done = self.count_order(name, job)
                 if job['status'] == 'running' and (user is None or user.order(job)):
-                    running.append({"service": name, "title": job['title'], "done": done, "total": len(job['items'])})
+                    running.append({"service": name, "title": job['title'], "done": done,
+                                    "total": job.get('target', len(job['items']))})
         hub = app.get('automatic_hub')
         posts = []
         if hub:

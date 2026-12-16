@@ -8,12 +8,36 @@ from telethon.sessions import StringSession
 
 from account_activity import TrackedTelegramClient
 from panel_settings import PanelSettings
+import main
+import posts
 
 
 class OnDemandTests(unittest.IsolatedAsyncioTestCase):
     async def test_default_is_enabled(self):
         with tempfile.TemporaryDirectory() as directory:
             self.assertTrue(PanelSettings(directory).get()['connect_on_demand'])
+
+    async def test_legacy_session_is_selectable_for_orders(self):
+        class Client:
+            def available(self):
+                return True
+
+        client = Client()
+        account = main.Account('legacy', client)
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(main, 'PANEL_PREFERENCES', PanelSettings(directory)), \
+             patch.dict(main.ACCOUNTS, {'legacy': account}, clear=True):
+            self.assertEqual(main.order_clients(), {'legacy': client})
+            self.assertEqual(main.service_clients(), {})
+            joiner = posts.ViewsJoiner(main.order_clients)
+            joiner._title = AsyncMock(return_value='Пост')
+            plan = await joiner.make_plan('https://t.me/example/123', 1, 0, 0)
+            self.assertEqual([item['account'] for item in plan['items']], ['legacy'])
+            account.error_kind = 'session'
+            self.assertEqual(main.order_clients(), {})
+            account.error_kind = 'temporary'
+            account.next_retry_at = 0
+            self.assertEqual(main.order_clients(), {'legacy': client})
 
     async def test_request_wakes_and_idle_disconnects(self):
         client = TrackedTelegramClient(StringSession(), 2040, 'b18441a1ff607e10a989891a5462e627')

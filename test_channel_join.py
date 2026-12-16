@@ -1,11 +1,11 @@
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
-from telethon.errors import FloodWaitError
+from telethon.errors import FloodWaitError, UserAlreadyParticipantError
 from telethon.tl import functions, types
 
 import channels
@@ -18,7 +18,82 @@ def channel(identity, title, **fields):
 
 
 class JoinViewsTests(unittest.IsolatedAsyncioTestCase):
-    async def test_maximum_reuses_membership_for_plan_with_explicit_autopilot_filter(self):
+    async def test_subscription_replaces_already_joined_account_until_target_is_met(self):
+        clients = {name: SimpleNamespace(is_connected=lambda: True) for name in ('a', 'b', 'c')}
+        joiner = channels.ChannelJoiner(lambda: clients)
+        joiner.service = 'channels'
+        joiner._title = AsyncMock(return_value='Канал')
+        joiner._subscribed = AsyncMock(side_effect=AssertionError('Проверка при планировании'))
+
+        async def perform(job, item, client, kind, key):
+            return ('already', 'уже в канале') if item['account'] == 'a' else ('ok', 'вошёл')
+
+        joiner._perform = perform
+        with patch('channels.random.sample', side_effect=lambda names, count: list(names)):
+            plan = await joiner.make_plan('https://t.me/example', 2, 0, 0)
+        self.assertEqual(plan['reserve_count'], 1)
+        await joiner.start(plan['id'])
+        job = next(iter(joiner.jobs.values()))
+        await job['task']
+        self.assertEqual(job['status'], 'done')
+        self.assertEqual(job['target'], 2)
+        self.assertEqual([(item['account'], item['state']) for item in job['items']],
+                         [('a', 'already'), ('b', 'ok'), ('c', 'ok')])
+        joiner._subscribed.assert_not_awaited()
+
+    async def test_already_joined_is_not_counted_as_new_subscriber(self):
+        client = AsyncMock(side_effect=UserAlreadyParticipantError(None))
+        client.get_entity.return_value = channel(10, 'Канал', broadcast=True, access_hash=100)
+        self.assertEqual(await channels.ChannelJoiner._join(
+            client, 'public', 'example', {'replace_already': True}), ('already', 'уже в канале'))
+        joiner = channels.ChannelJoiner(lambda: {})
+        joiner._subscribed = AsyncMock(return_value=({'a'}, 0))
+        joiner._join = AsyncMock()
+        self.assertEqual(await joiner._perform({'replace_already': True, 'extra': None},
+                                               {'account': 'a'}, client, 'public', 'example'),
+                         ('already', 'уже в канале'))
+        joiner._join.assert_not_awaited()
+
+    async def test_subscription_reports_shortfall_when_no_reserve_remains(self):
+        clients = {name: SimpleNamespace(is_connected=lambda: True) for name in ('a', 'b')}
+        joiner = channels.ChannelJoiner(lambda: clients)
+        joiner.service = 'channels'
+        joiner._title = AsyncMock(return_value='Канал')
+
+        async def perform(job, item, client, kind, key):
+            return ('already', 'уже в канале') if item['account'] == 'a' else ('ok', 'вошёл')
+
+        joiner._perform = perform
+        plan = await joiner.make_plan('https://t.me/example', 2, 0, 0)
+        await joiner.start(plan['id'])
+        job = next(iter(joiner.jobs.values()))
+        await job['task']
+        self.assertEqual(job['status'], 'partial')
+        self.assertEqual(sum(item['state'] == 'ok' for item in job['items']), 1)
+
+    async def test_freshness_filter_checks_accounts_only_when_they_run(self):
+        clients = {name: AsyncMock() for name in ('recent', 'old')}
+        for selected in clients.values():
+            selected.is_connected = lambda: True
+        now = datetime.now(timezone.utc)
+        clients['recent'].get_profile_photos.return_value = [SimpleNamespace(date=now - timedelta(days=2))]
+        clients['old'].get_profile_photos.return_value = [SimpleNamespace(date=now - timedelta(days=9))]
+        joiner = channels.ChannelJoiner(lambda: clients)
+        joiner.service = 'channels'
+        joiner._title = AsyncMock(return_value='Канал')
+        joiner._join = AsyncMock(return_value=('ok', 'вошёл'))
+        joiner._subscribed = AsyncMock(return_value=(set(), 0))
+        with patch('channels.random.sample', side_effect=lambda names, count: list(reversed(names))):
+            plan = await joiner.make_plan('https://t.me/example', 1, 0, 0, {'freshness_days': 7})
+        for selected in clients.values():
+            selected.get_profile_photos.assert_not_awaited()
+        await joiner.start(plan['id'])
+        job = next(iter(joiner.jobs.values()))
+        await job['task']
+        self.assertEqual([(item['account'], item['state']) for item in job['items']],
+                         [('recent', 'skip'), ('old', 'ok')])
+
+    async def test_maximum_and_plan_defer_membership_with_explicit_autopilot_filter(self):
         clients = {name: SimpleNamespace(is_connected=lambda: True)
                    for name in ('general', 'pilot_free', 'pilot_subscribed')}
         app = web.Application()
@@ -37,18 +112,20 @@ class JoinViewsTests(unittest.IsolatedAsyncioTestCase):
         async with TestClient(TestServer(app)) as http:
             data = {'link': 'https://t.me/example', 'extra': extra}
             response = await http.post('/api/channels/available', json=data)
-            self.assertEqual(await response.json(), {'count': 1})
+            self.assertEqual(await response.json(), {'count': 2, 'pool': 3, 'eligible': 2})
             data.update(count=1, delay_from=5, delay_to=5)
             response = await http.post('/api/channels/plan', json=data)
             self.assertEqual(response.status, 200)
             plan = await response.json()
-            self.assertEqual([item['account'] for item in plan['items']], ['pilot_free'])
-            joiner._subscribed.assert_awaited_once()
+            self.assertEqual(len(plan['items']), 1)
+            self.assertIn(plan['items'][0]['account'], ('pilot_free', 'pilot_subscribed'))
+            self.assertEqual(plan['reserve_count'], 1)
+            joiner._subscribed.assert_not_awaited()
 
             data['link'] = 'https://t.me/another'
             response = await http.post('/api/channels/plan', json=data)
             self.assertEqual(response.status, 200)
-            self.assertEqual(joiner._subscribed.await_count, 2)
+            joiner._subscribed.assert_not_awaited()
 
     async def test_join_records_latest_post_and_optionally_previous(self):
         peer = channel(10, 'Новости', broadcast=True, access_hash=100)

@@ -555,7 +555,7 @@ class EligibilityTests(unittest.IsolatedAsyncioTestCase):
         async with TestClient(TestServer(app)) as http:
             response = await http.post('/api/test/available', json={'link': '@example', 'extra': {'freshness_days': 7}})
             self.assertEqual(response.status, 200)
-            self.assertEqual(await response.json(), {'count': 1})
+            self.assertEqual(await response.json(), {'count': 1, 'pool': 3, 'eligible': 2})
             self.assertEqual(joiner.plans, {})
 
     async def test_start_rebases_to_deadline_and_expired_plan_retained(self):

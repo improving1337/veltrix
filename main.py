@@ -343,13 +343,23 @@ def account_available(acc):
 
 
 def account_selectable(acc):
-    return account_available(acc) or (on_demand() and acc.me is None and acc.error_kind is None)
+    return account_available(acc) or (on_demand() and acc.me is None
+            and (acc.error_kind is None or acc.error_kind == 'temporary'
+                 and (acc.next_retry_at is None or acc.next_retry_at <= time.time())))
 
 
 def service_clients(general_only=False):
     return {name: acc.client for name, acc in ACCOUNTS.items()
             if account_available(acc)
             and (not general_only or general_account(name))}
+
+
+def order_clients():
+    """Include unverified legacy sessions in on-demand order plans.
+
+    Their first Telegram request verifies the session before an action runs.
+    """
+    return {name: acc.client for name, acc in ACCOUNTS.items() if account_selectable(acc)}
 
 
 def ser_account(a):
@@ -1339,7 +1349,7 @@ async def demand_account_mw(request, handler):
     if on_demand():
         name = request.match_info.get('acc')
         acc = ACCOUNTS.get(name) if name else None
-        if (acc and acc.me is None and acc.error_kind is None
+        if (acc and acc.me is None and account_selectable(acc)
                 and not request.path.endswith(('/flag', '/proxy', '/activity'))
                 and request.method != 'DELETE'):
             await connect_account(acc)
@@ -3895,9 +3905,9 @@ async def main():
     app[channels.ORDER_ACCOUNT_ALLOWED] = general_account
     app[channels.ORDER_ACCOUNT_METADATA] = lambda name: {
         **(_cached_profile_meta(ACCOUNTS[name]) or {}), 'flag': flag_for(name)}
-    channels.register(app, service_clients)
-    multi.register_all(app, service_clients)
-    unsub.register_all(app, service_clients)
+    channels.register(app, order_clients)
+    multi.register_all(app, order_clients)
+    unsub.register_all(app, order_clients)
     sync_cs3bet = cs3bet.register_all(app, service_clients, account_ids=lambda: {n: a.me.id for n, a in ACCOUNTS.items() if a.me is not None},
                         account_names=lambda: ACCOUNTS, enabled=lambda: preferences.values["cs3bet_enabled"])
 
