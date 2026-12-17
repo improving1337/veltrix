@@ -1680,7 +1680,9 @@ class Monitor:
                 return {r.reaction for r in result.reactions if not r.inactive}
             return set()
 
-        available = await asyncio.wait_for(fetch(), 15)
+        # An on-demand reader first connects and validates its session (up to
+        # 45 + 30 seconds). Do not cancel that handshake after only 15 seconds.
+        available = await asyncio.wait_for(fetch(), 120)
         self.reactions_cache = (channel, now + 300, available)
         return available
 
@@ -1723,7 +1725,9 @@ class Monitor:
             available = set()
             if max_reactions and (not missing_key or settings['execute_plan']):
                 available = await (self.channel_reactions(test_channel) if testing else self.channel_reactions())
-        except Exception:
+        except Exception as exc:
+            LOG.warning('Channel reaction permissions for %s: %s: %s',
+                        test_channel or self.state['channel'], type(exc).__name__, exc)
             if testing:
                 post['analysis_note'] = 'Не удалось прочитать реакции Telegram. Использованы настройки канала в панели.'
                 available = set(settings['allowed_reactions'])
