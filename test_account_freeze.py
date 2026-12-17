@@ -17,35 +17,29 @@ def app_config(**values):
 
 
 class FreezeDetectionTests(unittest.IsolatedAsyncioTestCase):
-    async def test_disconnected_healthy_account_is_ready_for_on_demand_services(self):
+    async def test_disconnected_account_is_not_shown_or_used_as_online(self):
         client = AsyncMock()
         client.is_connected = lambda: False
         account = main.Account("disconnected", client)
         account.me = types.User(11, first_name="Test")
         account.status = "онлайн"
-        with patch.object(main, "ACCOUNTS", {"disconnected": account}), patch.object(main, 'on_demand', return_value=True):
-            self.assertEqual(main.ser_account(account)["status"], "Готов к работе")
+        with patch.object(main, "ACCOUNTS", {"disconnected": account}):
+            self.assertEqual(main.ser_account(account)["status"], "Соединение потеряно")
             self.assertFalse(main.ser_account(account)["connected"])
-            self.assertEqual(main.service_clients(), {"disconnected": client})
+            self.assertEqual(main.service_clients(), {})
 
     async def test_frozen_session_connects_but_is_not_available_to_services(self):
         client = AsyncMock(return_value=app_config(freeze_since_date=1760000000, freeze_until_date=1762000000))
-        client._operation_owner = None
-        connected = True
-        client.is_connected = lambda: connected
-        async def disconnect():
-            nonlocal connected
-            connected = False
-        client.disconnect = AsyncMock(side_effect=disconnect)
+        client.is_connected = lambda: True
         client.get_me.return_value = types.User(10, first_name="Test")
         acc = main.Account("frozen", client)
         acc.handler_registered = True
-        with patch.object(main, 'on_demand', return_value=True), patch.multiple(main, ACCOUNTS={"frozen": acc}, ACCOUNT_CONNECT_SEMAPHORE=asyncio.Semaphore(1),
+        with patch.multiple(main, ACCOUNTS={"frozen": acc}, ACCOUNT_CONNECT_SEMAPHORE=asyncio.Semaphore(1),
                             ACCOUNT_FLAGS=None, INDEX={}):
             self.assertTrue(await main.connect_account(acc))
             self.assertEqual(acc.status, "Заморожен")
             item = main.ser_account(acc)
-            self.assertFalse(item["connected"])
+            self.assertTrue(item["connected"])
             self.assertTrue(item["frozen"])
             self.assertEqual(item["freeze"], {"frozen": True, "since": 1760000000, "until": 1762000000})
             self.assertEqual(main.service_clients(), {})

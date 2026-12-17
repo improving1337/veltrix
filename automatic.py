@@ -1593,16 +1593,23 @@ class Monitor:
                           if hasattr(client, 'get_input_entity') else await self.channel_entity(channel, client))
                 now_dt = utc_now()
                 now = now_dt.isoformat()
-                cursor = self.state.get('last_post_id')
-                if cursor is None:
-                    raise RuntimeError('Нет ID исходного поста. Нажми «Начать» ещё раз.')
-                newly_discovered = await self.new_messages(client, entity, cursor)
-                publications = await self.discover_publications(client, entity, newly_discovered)
+                # Read only the newest channel message on every discovery tick.
+                # A cursor can skip a post published while monitoring was stopped,
+                # so the saved posts themselves are the source of truth.
+                messages = await client.get_messages(entity, limit=1)
+                latest = (messages[0] if messages else None) if isinstance(messages, (tuple, list)) else messages
                 known = {p['post_id'] for p in self.state['posts']}
                 known_groups = {p.get('grouped_id') for p in self.state['posts'] if p.get('grouped_id')}
+                publications = []
+                if (latest and not isinstance(latest, types.MessageEmpty)
+                        and not getattr(latest, 'action', None)
+                        and latest.id not in known
+                        and getattr(latest, 'grouped_id', None) not in known_groups):
+                    publications = [await self.resolve_album(client, entity, latest)
+                                    if getattr(latest, 'grouped_id', None) else latest]
                 ids_of_new_posts = []
                 new_posts = []
-                for message in sorted(publications, key=lambda message: message.id):
+                for message in publications:
                     if (getattr(message, 'action', None) or message.id in known
                             or getattr(message, 'grouped_id', None) in known_groups):
                         continue
@@ -1612,8 +1619,9 @@ class Monitor:
                     if post_age_seconds(post, now_dt) < MONITOR_HOURS * 3600 and (post['post_text'] or post.get('poll')):
                         ids_of_new_posts.append(post['post_id'])
                         new_posts.append(post)
-                if newly_discovered:
-                    self.state['last_post_id'] = max(message.id for message in newly_discovered)
+                if latest and not isinstance(latest, types.MessageEmpty):
+                    self.state['last_post_id'] = max(self.state.get('last_post_id') or 0, latest.id)
+                if new_posts or publications:
                     self.save()
                 if self.on_publication:
                     for post in new_posts:
@@ -1680,9 +1688,7 @@ class Monitor:
                 return {r.reaction for r in result.reactions if not r.inactive}
             return set()
 
-        # An on-demand reader first connects and validates its session (up to
-        # 45 + 30 seconds). Do not cancel that handshake after only 15 seconds.
-        available = await asyncio.wait_for(fetch(), 120)
+        available = await asyncio.wait_for(fetch(), 15)
         self.reactions_cache = (channel, now + 300, available)
         return available
 
@@ -1725,9 +1731,7 @@ class Monitor:
             available = set()
             if max_reactions and (not missing_key or settings['execute_plan']):
                 available = await (self.channel_reactions(test_channel) if testing else self.channel_reactions())
-        except Exception as exc:
-            LOG.warning('Channel reaction permissions for %s: %s: %s',
-                        test_channel or self.state['channel'], type(exc).__name__, exc)
+        except Exception:
             if testing:
                 post['analysis_note'] = 'Не удалось прочитать реакции Telegram. Использованы настройки канала в панели.'
                 available = set(settings['allowed_reactions'])
@@ -2122,13 +2126,14 @@ class Monitor:
             self.task = None
         await self.cancel_actions()
         await self.cancel_analyses()
-        # Baseline: do not start on a post that already exists at Start time.
+        # Keep the last observed ID for compatibility; discovery checks the
+        # latest post against saved posts even if it is at or below this ID.
         same_channel = self.state['channel'].lower() == link.lower()
         baseline = latest.id if latest else 0
         if same_channel:
             baseline = max(baseline, self.state.get('last_post_id') or 0)
         # Previously monitored posts survive Stop -> Start on this same channel.
-        # Publications made *while stopped* are not newly enrolled: new baseline.
+        # The newest publication made while stopped is enrolled on the next tick.
         previous_posts = self.state['posts'] if same_channel else []
         if not same_channel:
             self.state['subscriber_roster'] = None

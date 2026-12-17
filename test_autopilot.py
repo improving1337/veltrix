@@ -276,7 +276,7 @@ class AutopilotTests(unittest.IsolatedAsyncioTestCase):
         choose.assert_called_once_with((other, selected))
         other.get_entity.assert_not_called()
         selected.get_input_entity.assert_awaited_once_with('example')
-        selected.get_messages.assert_awaited_once_with(entity, min_id=6, limit=automatic.NEW_POST_BATCH)
+        selected.get_messages.assert_awaited_once_with(entity, limit=1)
         post = mon.find_post(7)
         self.assertIn('СПОНСОР(https://t.me/sponsor)', post['post_text'])
         self.assertEqual(post['giveaway']['status'], 'queued')
@@ -1116,7 +1116,9 @@ class AutopilotTests(unittest.IsolatedAsyncioTestCase):
         mon=self.monitor;post=self.post();post['post_text']=''
         post['samples']=[{'at':self.now.isoformat(),'views':10,'reactions':0}]
         mon.state.update(active=True,channel='https://t.me/example',last_post_id=1,posts=[post])
-        mon.channel_entity=AsyncMock(return_value=object());mon.new_messages=AsyncMock(return_value=[])
+        reader=SimpleNamespace(get_messages=AsyncMock(return_value=[self.message(1, 'Test')]))
+        self.clients={'reader':reader}
+        mon.channel_entity=AsyncMock(return_value=object())
         mon.sample_existing=AsyncMock()
         for seconds in [1,599]:
             with patch('automatic.utc_now',return_value=self.now+timedelta(seconds=seconds)):
@@ -1125,9 +1127,28 @@ class AutopilotTests(unittest.IsolatedAsyncioTestCase):
         with patch('automatic.utc_now',return_value=self.now+timedelta(seconds=600)):
             await mon.refresh()
         mon.sample_existing.assert_awaited_once()
-        self.assertEqual(mon.new_messages.await_count,3)
+        self.assertEqual(reader.get_messages.await_count,3)
+        self.assertTrue(all(call.kwargs == {'limit': 1} for call in reader.get_messages.await_args_list))
         self.assertEqual(automatic.DISCOVERY_SECONDS,1)
         self.assertEqual(automatic.POLL_SECONDS,600)
+
+    async def test_latest_post_missing_from_panel_is_added_even_at_saved_cursor(self):
+        mon=self.monitor
+        first=self.message(42, 'Новый пост после остановки')
+        second=self.message(43, 'Следующий пост')
+        reader=SimpleNamespace(get_messages=AsyncMock(return_value=[first]))
+        self.clients={'reader':reader}
+        mon.channel_entity=AsyncMock(return_value='channel')
+        mon.state.update(active=True,channel='https://t.me/example',last_post_id=42)
+        mon.request_analysis=lambda post_id: None
+        await mon.refresh()
+        await mon.refresh()
+        self.assertEqual([post['post_id'] for post in mon.state['posts']], [42])
+        reader.get_messages.return_value=[second]
+        await mon.refresh()
+        self.assertEqual([post['post_id'] for post in mon.state['posts']], [42, 43])
+        restored=automatic.Monitor(mon.storage,lambda:self.clients)
+        self.assertEqual([post['post_id'] for post in restored.state['posts']], [42, 43])
 
     async def test_visible_active_and_two_latest_completed_only(self):
         self.monitor.state['posts']=[self.post(i,25+i) for i in range(1,7)]+[self.post(7,1),self.post(8,2)]
