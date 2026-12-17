@@ -1,7 +1,7 @@
 // Monitoring follows the Classic template's KPI row and log panels.
 import {useCan,useViewer} from './access'
 import {useEffect,useRef,useState} from 'react'
-import {Activity, Bot, CirclePlay, CircleStop, Plus, RefreshCw, Settings2, Users} from 'lucide-react'
+import {Activity, Bot, CirclePlay, CircleStop, Plus, Settings2, Users} from 'lucide-react'
 import {Badge} from '@dashral/ui/components/badge'
 import {BarChart} from '@dashral/ui/components/bar-chart'
 import {Button} from '@dashral/ui/components/button'
@@ -11,7 +11,7 @@ import {Dialog} from '@dashral/ui/components/dialog'
 import {Input} from '@dashral/ui/components/input'
 import {MetricCard} from '@dashral/ui/components/metric-card'
 import {Progress} from '@dashral/ui/components/progress'
-import {api,del,moscow,num,post,useAction,useData,url} from './api'
+import {del,moscow,num,post,useAction,useData,url} from './api'
 import {RefreshAccounts,Check,Empty,FormActions,Loading,Picker,Problem,TextArea,useConfirm} from './ui'
 import {PageHeader} from './page-header'
 import CommentAgents from './comment-agents'
@@ -40,7 +40,6 @@ export function Autopilot() {
   const canManageAgents=can('automatic.agents')&&(viewer.owner||viewer.all_channels)
   const [added,setAdded]=useState(false)
   const [link,setLink]=useState('')
-  const [latest,setLatest]=useState(null)
   const action=useAction()
   const confirm=useConfirm()
   const channels=monitor.data?.channels||[]
@@ -79,7 +78,6 @@ export function Autopilot() {
   return <>
     <PageHeader title="Автопилот" description="Состояние мониторинга, выполнение плана и журнал публикаций.">
       {can('automatic.test')&&channels.length>0&&<Button variant="outline" onClick={()=>setTesting(true)}>Тест поста</Button>}
-      {can('automatic.view')&&channel&&<Button variant="outline" disabled={action.busy} onClick={()=>action.run(async()=>setLatest({channelId:channel.id,...await api(channelPath+'/latest')}))}><RefreshCw/>Обновить последние посты</Button>}
       {can('automatic.settings')&&channel&&<Button variant="outline" onClick={()=>setSettings(true)}><Settings2/>Настройки</Button>}
       {canManageAgents&&<Button variant="outline" onClick={()=>setAgents(true)}><Bot/>Агенты</Button>}
       {can('automatic.remove')&&!can('automatic.settings')&&channel&&<Button variant="outline" color="destructive" onClick={removeChannel}>Удалить канал</Button>}
@@ -93,13 +91,6 @@ export function Autopilot() {
       {can('automatic.add')&&<Button size="sm" variant="outline" onClick={()=>setAdded(true)}><Plus/>Новый канал</Button>}
     </FormActions>
     <Problem message={monitor.error||action.error||channel?.error}/>
-    {channel&&latest?.channelId===channel.id&&<Card title="Последние посты Telegram" description="Посты без записи в журнале выделены для проверки.">
-      <div className="grid gap-2 text-sm">{latest.items?.length?latest.items.map(item=><div key={item.id} className="rounded-lg border border-divider p-3">
-        <div className="flex flex-wrap items-center gap-2"><b>#{item.id}</b><span>{moscow(item.date)}</span>
-          <Badge variant="soft" color={item.in_journal?'success':'warning'}>{item.in_journal?'Есть в журнале':'Нет в журнале'}</Badge></div>
-        {item.text&&<p className="mt-1 whitespace-pre-wrap break-words">{item.text}</p>}
-      </div>):<p>Посты не найдены.</p>}</div>
-    </Card>}
     {can('automatic.view')&&(!monitor.data&&!monitor.error?<Loading/>:<>
       <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
         <MetricCard label={channel?'Мониторинг':'Активные каналы'} value={channel?Number(channel.active):monitor.data?.active_channels??null}
