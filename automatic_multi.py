@@ -152,6 +152,22 @@ class Hub:
     async def get(self, request):
         return web.json_response(self.snapshot(request))
 
+    async def latest_posts(self, request):
+        ident = request.match_info['id']
+        user = panel_users.access(request)
+        if not user.can('automatic.view') or not user.channel(ident):
+            raise web.HTTPForbidden(text='Недостаточно прав для этого канала')
+        mon = self.lookup(ident)
+        client = mon.client(random_reader=True)
+        entity = await mon.channel_entity(mon.state['channel'], client)
+        messages = await asyncio.wait_for(client.get_messages(entity, limit=5), timeout=30)
+        known = {post['post_id'] for post in mon.state['posts']}
+        return web.json_response({'items': [
+            {'id': message.id, 'date': message.date.isoformat(),
+             'text': (message.message or '')[:300], 'in_journal': message.id in known}
+            for message in messages or [] if message and not getattr(message, 'action', None)
+        ]}, headers={'Cache-Control': 'no-store'})
+
     async def add(self, request):
         payload = await request.json()
         link = clean_link(payload.get('channel'))
@@ -310,6 +326,7 @@ def register(app, clients, directory, account_ids=None, preferences=None,
     app.on_startup.append(hub.startup)
     app.on_cleanup.append(hub.shutdown)
     app.router.add_get('/api/automatic', hub.get)
+    app.router.add_get('/api/automatic/channels/{id}/latest', hub.latest_posts)
     app.router.add_post('/api/automatic/channels', hub.add)
     app.router.add_delete('/api/automatic/channels/{id}', hub.remove)
     app.router.add_post('/api/automatic/channels/{id}/start', hub.channel_start)

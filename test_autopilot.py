@@ -1166,4 +1166,24 @@ class AutopilotTests(unittest.IsolatedAsyncioTestCase):
                 await restored.configure(_JsonRequest({'hours':automatic.DEFAULT_HOURS,'max_views':40,'max_reactions':15,'allowed_reactions':bad}))
         await hub.shutdown(None)
 
+    async def test_latest_posts_preview_does_not_change_monitor_plan(self):
+        hub = Hub(self.root, lambda: self.clients)
+        ident = hub._add_local('https://t.me/channel_a')
+        mon = hub.monitors[ident]
+        mon.state['channel'] = 'https://t.me/channel_a'
+        original = json.dumps(mon.state, sort_keys=True)
+        message = SimpleNamespace(id=42, date=self.now, message='Новая публикация', action=None)
+        client = SimpleNamespace(get_messages=AsyncMock(return_value=[message]))
+        request = SimpleNamespace(match_info={'id': ident})
+        viewer = SimpleNamespace(can=lambda permission: permission == 'automatic.view',
+                                 channel=lambda channel_id: channel_id == ident)
+        with patch('automatic_multi.panel_users.access', return_value=viewer), \
+             patch.object(mon, 'client', return_value=client), \
+             patch.object(mon, 'channel_entity', new=AsyncMock(return_value='channel')):
+            response = await hub.latest_posts(request)
+        self.assertEqual(json.loads(response.text)['items'][0]['in_journal'], False)
+        self.assertEqual(json.dumps(mon.state, sort_keys=True), original)
+        client.get_messages.assert_awaited_once_with('channel', limit=5)
+        await hub.shutdown(None)
+
 if __name__=='__main__':unittest.main()
