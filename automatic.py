@@ -1282,7 +1282,7 @@ class Monitor:
                     found.append(message)
             return sorted(found, key=lambda m: m.id)
         # Compatibility with simple clients and unit tests.
-        messages = await client.get_messages(entity, min_id=cursor, limit=NEW_POST_BATCH)
+        messages = await client.get_messages(entity, min_id=cursor, reverse=True, limit=NEW_POST_BATCH)
         return sorted((m for m in messages if m and m.id > cursor), key=lambda m: m.id)
 
     @staticmethod
@@ -1593,15 +1593,22 @@ class Monitor:
                           if hasattr(client, 'get_input_entity') else await self.channel_entity(channel, client))
                 now_dt = utc_now()
                 now = now_dt.isoformat()
-                # Read only the newest channel message on every discovery tick.
-                # A cursor can skip a post published while monitoring was stopped,
-                # so the saved posts themselves are the source of truth.
+                # Probe cheaply, then fill gaps oldest first before advancing the cursor.
+                cursor = self.state.get('last_post_id') or 0
                 messages = await client.get_messages(entity, limit=1)
                 latest = (messages[0] if messages else None) if isinstance(messages, (tuple, list)) else messages
                 known = {p['post_id'] for p in self.state['posts']}
                 known_groups = {p.get('grouped_id') for p in self.state['posts'] if p.get('grouped_id')}
                 publications = []
-                if (latest and not isinstance(latest, types.MessageEmpty)
+                high_water = cursor
+                if latest and not isinstance(latest, types.MessageEmpty):
+                    high_water = max(cursor, latest.id)
+                if self.state.get('last_post_id') is not None and high_water > cursor + 1:
+                    batch = await self.new_messages(client, entity, cursor)
+                    batch = [m for m in batch if not isinstance(m, types.MessageEmpty)]
+                    publications = await self.discover_publications(client, entity, batch)
+                    high_water = max((m.id for m in batch), default=cursor)
+                elif (latest and not isinstance(latest, types.MessageEmpty)
                         and not getattr(latest, 'action', None)
                         and latest.id not in known
                         and getattr(latest, 'grouped_id', None) not in known_groups):
@@ -1609,7 +1616,7 @@ class Monitor:
                                     if getattr(latest, 'grouped_id', None) else latest]
                 ids_of_new_posts = []
                 new_posts = []
-                for message in publications:
+                for message in sorted(publications, key=lambda item: item.id):
                     if (getattr(message, 'action', None) or message.id in known
                             or getattr(message, 'grouped_id', None) in known_groups):
                         continue
@@ -1619,9 +1626,8 @@ class Monitor:
                     if post_age_seconds(post, now_dt) < MONITOR_HOURS * 3600 and (post['post_text'] or post.get('poll')):
                         ids_of_new_posts.append(post['post_id'])
                         new_posts.append(post)
-                if latest and not isinstance(latest, types.MessageEmpty):
-                    self.state['last_post_id'] = max(self.state.get('last_post_id') or 0, latest.id)
-                if new_posts or publications:
+                self.state['last_post_id'] = high_water
+                if publications or high_water != cursor:
                     self.save()
                 if self.on_publication:
                     for post in new_posts:
@@ -2126,14 +2132,11 @@ class Monitor:
             self.task = None
         await self.cancel_actions()
         await self.cancel_analyses()
-        # Keep the last observed ID for compatibility; discovery checks the
-        # latest post against saved posts even if it is at or below this ID.
+        # Resume at the saved cursor so posts made during a pause are read in order.
         same_channel = self.state['channel'].lower() == link.lower()
         baseline = latest.id if latest else 0
-        if same_channel:
-            baseline = max(baseline, self.state.get('last_post_id') or 0)
-        # Previously monitored posts survive Stop -> Start on this same channel.
-        # The newest publication made while stopped is enrolled on the next tick.
+        if same_channel and self.state.get('last_post_id') is not None:
+            baseline = self.state['last_post_id']
         previous_posts = self.state['posts'] if same_channel else []
         if not same_channel:
             self.state['subscriber_roster'] = None

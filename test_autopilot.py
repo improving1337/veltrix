@@ -1132,6 +1132,33 @@ class AutopilotTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(automatic.DISCOVERY_SECONDS,1)
         self.assertEqual(automatic.POLL_SECONDS,600)
 
+    async def test_restart_keeps_cursor_before_unread_posts(self):
+        mon = self.monitor
+        channel = 'https://t.me/example'
+        mon.state.update(active=False, channel=channel, last_post_id=42, subscribers_only=False)
+        with (patch.object(mon, 'latest_message', new=AsyncMock(return_value=self.message(45, 'Новый'))),
+              patch.object(mon, 'loop', new=AsyncMock())):
+            await mon.start(_JsonRequest({'channel': channel}))
+            await mon.task
+        self.assertEqual(mon.state['last_post_id'], 42)
+
+    async def test_discovery_catches_burst_before_service_message_once(self):
+        mon = self.monitor
+        service = SimpleNamespace(id=45, action=object())
+        batch = [self.message(43, 'Первый'), self.message(44, 'Второй'), service]
+        reader = SimpleNamespace(get_messages=AsyncMock(side_effect=[[service], batch, [service]]))
+        self.clients = {'reader': reader}
+        mon.channel_entity = AsyncMock(return_value='channel')
+        mon.state.update(active=True, channel='https://t.me/example', last_post_id=42)
+        mon.request_analysis = lambda post_id: None
+        await mon.refresh()
+        await mon.refresh()
+        self.assertEqual(mon.state['error'], '')
+        self.assertEqual([p['post_id'] for p in mon.state['posts']], [43, 44])
+        self.assertEqual(mon.state['last_post_id'], 45)
+        reader.get_messages.assert_any_await('channel', min_id=42, reverse=True,
+                                             limit=automatic.NEW_POST_BATCH)
+
     async def test_latest_post_missing_from_panel_is_added_even_at_saved_cursor(self):
         mon=self.monitor
         first=self.message(42, 'Новый пост после остановки')
