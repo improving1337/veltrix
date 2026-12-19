@@ -341,20 +341,37 @@ class PanelUpdate:
             save_json(self.status_file, {**state, "phase": "error",
                       "message": "Предыдущий перезапуск не подтвердил установку. Проверьте текущую версию."})
 
+    def snapshot(self):
+        return {"current": self.current, "git": (self.root / ".git").exists(),
+                "repository": "improving1337/veltrix", **read_json(self.status_file)}
+
     async def status(self, request):
         from aiohttp import web
-        return web.json_response({"current": self.current, "git": (self.root / ".git").exists(),
-                                  "repository": "improving1337/veltrix", **read_json(self.status_file)})
+        return web.json_response(self.snapshot())
 
     async def check_or_install(self, request):
         from aiohttp import web
+        try:
+            body = await request.json()
+        except ValueError:
+            return web.json_response({"error": "Некорректный запрос"}, status=400)
+        operation = "check" if request.path.endswith("/check") else "install"
+        result, status = await self.run_update(body, operation)
+        return web.json_response(result, status=status)
+
+    async def update_from_bot(self):
+        source = "https://github.com/" + self.snapshot()["repository"]
+        result, _ = await self.run_update({"repository": source}, "latest")
+        return result
+
+    async def run_update(self, body, operation):
+        """Share the repository checks, staging and restart lock across HTTP and Telegram."""
         from automatic import env_value
         if self.lock.locked() or self.work:
-            return web.json_response({"error": "Обновление уже выполняется"}, status=409)
+            return {"error": "Обновление уже выполняется", "busy": True}, 409
         async with self.lock:
             work = None
             try:
-                body = await request.json()
                 if not isinstance(body, dict):
                     raise ValueError("Некорректный запрос")
                 repo = repository(body.get("repository"))
@@ -366,14 +383,14 @@ class PanelUpdate:
                 if not isinstance(target, str) or not RELEASE_SHA.fullmatch(target):
                     raise ValueError("GitHub не вернул SHA коммита main")
                 result = {"current": self.current, "target": target, "available": target != self.current}
-                if request.path.endswith("/check"):
+                if operation == "check":
                     saved = read_json(self.status_file)
                     if saved.get("repository") != repo:
                         save_json(self.status_file, {**saved, "repository": repo})
-                    return web.json_response(result)
+                    return result, 200
                 if not result["available"]:
-                    return web.json_response(result)
-                if body.get("commit") != target:
+                    return result, 200
+                if operation != "latest" and body.get("commit") != target:
                     raise ValueError("Ветка main изменилась. Проверьте версию ещё раз.")
                 self.status_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
                 work = Path(tempfile.mkdtemp(prefix="update-", dir=self.status_file.parent))
@@ -381,12 +398,12 @@ class PanelUpdate:
                 save_json(self.status_file, {"phase": "restart", "repository": repo, "target": target})
                 self.work = work
                 asyncio.get_running_loop().call_later(.4, self.stop.set)
-                return web.json_response({**result, "restarting": True})
+                return {**result, "restarting": True}, 200
             except (OSError, ValueError, SyntaxError, zipfile.BadZipFile, subprocess.SubprocessError) as exc:
                 if work:
                     shutil.rmtree(work, ignore_errors=True)
                 detail = str(exc) if isinstance(exc, ValueError) else "Не удалось проверить обновление"
-                return web.json_response({"error": detail}, status=400)
+                return {"error": detail}, 400
 
     def register(self, app):
         app.router.add_get("/api/update", self.status)

@@ -88,7 +88,8 @@ def button(text, data):
 
 
 class Login:
-    def __init__(self, root, users, env, *, activity=None, status=None):
+    def __init__(self, root, users, env, *, activity=None, status=None, updater=None):
+        self.updater = updater
         self.activity = activity
         self.status = status
         self.users = users
@@ -112,6 +113,7 @@ class Login:
         self.db.executescript("""
         PRAGMA journal_mode=WAL;
         PRAGMA secure_delete=ON;
+        CREATE TABLE IF NOT EXISTS update_receipt(uid TEXT PRIMARY KEY, message INTEGER, target TEXT);
         CREATE TABLE IF NOT EXISTS config(k TEXT PRIMARY KEY, v INTEGER);
         CREATE TABLE IF NOT EXISTS requests(id TEXT PRIMARY KEY, name TEXT, rev TEXT, device TEXT,
           ip TEXT, agent TEXT, location TEXT, created INTEGER, state TEXT, actor TEXT, failures INTEGER DEFAULT 0);
@@ -260,7 +262,12 @@ class Login:
             return reply(error="Бот входа пока недоступен. Обратитесь к администратору.")
         rev, ids = self.recipients(name)
         now = int(time.time())
-        key = request.cookies.get(DEVICE) or secrets.token_urlsafe(32)
+        key = request.cookies.get(DEVICE)
+        if not key:
+            # Verify the WebView actually returns the HttpOnly cookie before issuing an OTP.
+            response = reply(prepare=True)
+            cookie(response, DEVICE, secrets.token_urlsafe(32))
+            return response
         device, ip = digest(key), request.remote or "?"
         cfg = self.config()
         if cfg["paused"] or self.blocked(ip, device):
@@ -328,13 +335,15 @@ class Login:
             raise web.HTTPBadRequest()
         action = request.path.rsplit("/", 1)[1]
         if action == "start":
-            name = str(body.get("username", "")).lower().strip()
+            name = str(body.get("username", panel_users.OWNER)).lower().strip()
             if not re.fullmatch("[a-z0-9_.-]{3,32}", name):
                 return reply(error="Проверьте имя пользователя.")
             return await self.start(request, name)
         row = self.record(str(body.get("id")))
-        if not row or row["device"] != digest(request.cookies.get(DEVICE, "")):
-            return reply(state="cancelled", error="Откройте заявку в исходном браузере.")
+        if not request.cookies.get(DEVICE):
+            return reply(state="missing_cookie")
+        if not row or row["device"] != digest(request.cookies[DEVICE]):
+            return reply(state="cancelled", error="Заявка недоступна в этом браузере.")
         row = self.check(row)
         rid = row["id"]
         if row["state"] not in ("pending", "approved"):
@@ -539,11 +548,57 @@ class Login:
         await self.send(uid, title, rows)
         return "Готово"
 
-    async def handle(self, uid, data):
-        if data == "status":
+    async def edit(self, uid, message_id, text, rows):
+        return await self.api("editMessageText", chat_id=uid, message_id=message_id, text=text,
+                              parse_mode="HTML", reply_markup={"inline_keyboard": rows})
+
+    async def update_panel(self, uid):
+        if uid not in self.owners or not self.updater:
+            return
+        message = await self.send(uid, "📦 Проверяю GitHub · main. Если есть обновление, панель перезапустится.", [])
+        if not message:
+            return
+        mid = message["message_id"]
+        try:
+            result = await self.updater.update_from_bot()
+            if result.get("restarting"):
+                # The updater schedules shutdown immediately. Save the receipt before any further await.
+                self.sql("INSERT OR REPLACE INTO update_receipt VALUES(?,?,?)", (uid, mid, result["target"]))
+                return
+            if result.get("busy"):
+                text = "⏳ Обновление уже выполняется."
+            elif result.get("error"):
+                text = "⚠️ Не удалось подготовить обновление. Проверьте репозиторий и доступ к GitHub в настройках."
+            else:
+                text = f"✅ Уже установлена актуальная версия · <code>{result['target'][:7]}</code>"
+        except Exception:
+            text = "⚠️ Ошибка проверки обновления. Проверьте настройки панели."
+        await self.edit(uid, mid, text, [])
+
+    async def report_update(self):
+        for uid, mid, target in self.sql("SELECT * FROM update_receipt").fetchall():
+            if uid in self.owners:
+                for _ in range(50):
+                    state = self.updater.snapshot()
+                    if state.get("phase") != "restart":
+                        break
+                    await asyncio.sleep(1)
+                ok = state.get("phase") == "success" and state.get("current") == target
+                text = (f"✅ Панель обновлена · <code>{target[:7]}</code>" if ok else
+                        "⚠️ Установка не подтверждена. Проверьте версию в настройках панели.")
+                if not await self.edit(uid, mid, text, []):
+                    continue
+            self.sql("DELETE FROM update_receipt WHERE uid=? AND target=?", (uid, target))
+
+    async def handle(self, uid, data, message_id=None):
+        if data in ("status", "show_status"):
             if uid not in self.owners or not self.status:
                 return "Нет доступа"
-            await self.send(uid, self.status(), [[button("🔄 Обновить", "status")]])
+            rows = [[button("🔄 Обновить", "status")]]
+            if message_id and data == "status":
+                await self.edit(uid, message_id, self.status(), rows)
+            else:
+                await self.send(uid, self.status(), rows)
             return "Готово"
         action, _, rid = data.partition(":")
         if action not in ("allow", "deny", "block", "ip", "end", "devices", "open"):
@@ -609,7 +664,7 @@ class Login:
             lines.append(f"{icons.get(kind, '⚠️')} <b>{escape(reason)}</b>\n"
                          f"Аккаунт · <code>{escape(name[:180])}</code>\n"
                          f"🕓 {when:%H:%M · %d.%m.%Y} МСК{closed}")
-        result = await self.send(uid, "\n\n".join(lines), [[button("📊 Статус аккаунтов", "status")]])
+        result = await self.send(uid, "\n\n".join(lines), [[button("📊 Статус аккаунтов", "show_status")]])
         self.activity.delivered(uid, rows, bool(result))
 
     async def account_notifications(self, uid):
@@ -632,6 +687,7 @@ class Login:
         await self.api(
             "setMyCommands", commands=[
                 dict(command="status", description="📊 Статус аккаунтов"),
+                dict(command="update", description="📦 Обновить панель из GitHub"),
                 dict(command="security", description="🔒 Защита входа в панель"),
             ]
         )
@@ -651,8 +707,13 @@ class Login:
                     continue
                 try:
                     if cb:
-                        result = await self.handle(uid, cb.get("data", ""))
+                        result = await self.handle(uid, cb.get("data", ""), msg.get("message_id"))
                         await self.api("answerCallbackQuery", callback_query_id=cb["id"], text=result)
+                    elif msg.get("text", "").strip() in ("/update", "/update@" + self.bot):
+                        if uid in self.owners:
+                            self.spawn(self.update_panel(uid))
+                        else:
+                            await self.send(uid, "Команда доступна владельцу панели.", [])
                     elif msg.get("text", "").split("@", 1)[0].strip() == "/status":
                         if uid in self.owners:
                             await self.handle(uid, "status")
@@ -671,6 +732,8 @@ class Login:
     async def lifecycle(self, app):
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as self.http:
             if self.token and self.owners:
+                if self.updater:
+                    self.spawn(self.report_update())
                 self.spawn(self.listen())
                 if self.activity:
                     for uid in self.owners:

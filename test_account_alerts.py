@@ -98,3 +98,39 @@ class AccountAlertTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Ошибки загрузки — 1", text)
         self.assertNotIn("private", text)
         self.assertEqual(buttons[0][0]["callback_data"], "status")
+
+    async def test_status_button_edits_original_and_keeps_refresh(self):
+        self.bot.api = AsyncMock(return_value=True)
+        self.bot.bot = "testbot"
+        callback = {"id": "cb", "from": {"id": 1}, "data": "status",
+                    "message": {"chat": {"type": "private", "id": 1}, "message_id": 88}}
+        self.bot.api.side_effect = [True, [{"update_id": 21, "callback_query": callback}],
+                                    True, True, asyncio.CancelledError()]
+        with self.assertRaises(asyncio.CancelledError):
+            await self.bot.listen()
+        self.bot.send.assert_not_awaited()
+        edit = self.bot.api.await_args_list[2]
+        self.assertEqual(edit.args, ("editMessageText",))
+        self.assertEqual(edit.kwargs["message_id"], 88)
+        self.assertEqual(edit.kwargs["chat_id"], "1")
+        self.assertEqual(edit.kwargs["reply_markup"]["inline_keyboard"][0][0]["callback_data"], "status")
+        self.assertEqual(self.bot.api.await_args_list[3].args, ("answerCallbackQuery",))
+
+    async def test_only_owner_can_update_and_result_survives_restart(self):
+        target = "a" * 40
+        updater = SimpleNamespace(update_from_bot=AsyncMock(return_value={"target": target, "restarting": True}),
+                                  snapshot=lambda: {"phase": "success", "current": target})
+        self.bot.updater = updater
+        await self.bot.update_panel("9")
+        updater.update_from_bot.assert_not_awaited()
+        await self.bot.update_panel("1")
+        updater.update_from_bot.assert_awaited_once()
+        restarted = panel_auth.Login(self.root, None, lambda k: "1" if k == "PANEL_ADMIN_IDS" else "",
+                                      updater=updater)
+        self.addCleanup(restarted.db.close)
+        restarted.api = AsyncMock(return_value=True)
+        await restarted.report_update()
+        await restarted.report_update()
+        restarted.api.assert_awaited_once()
+        self.assertEqual(restarted.api.await_args.kwargs["message_id"], 1)
+        self.assertIn("Панель обновлена", restarted.api.await_args.kwargs["text"])

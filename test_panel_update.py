@@ -104,3 +104,31 @@ class PanelUpdateTests(unittest.TestCase):
             self.assertEqual(panel_update.version(root), target)
             self.assertEqual((root / ".env").read_bytes(), b"keep")
             self.assertEqual(panel_update.read_json(root / panel_update.STATE)["phase"], "success")
+
+
+class TelegramUpdateTests(unittest.IsolatedAsyncioTestCase):
+    async def test_bot_uses_saved_repository_and_shared_update_lock(self):
+        import asyncio
+        import json
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            stop = asyncio.Event()
+            updater = panel_update.PanelUpdate(root, stop)
+            target = "a" * 40
+            source = {"repository": "https://github.com/example/panel"}
+            with (patch("panel_update.github", return_value=json.dumps({"sha": target})) as fetch,
+                  patch("panel_update.prepare") as stage, patch("automatic.env_value", return_value="")):
+                _, status = await updater.run_update(source, "check")
+                self.assertEqual(status, 200)
+                _, status = await updater.run_update({**source, "commit": "b"*40}, "install")
+                self.assertEqual(status, 400)
+                stage.assert_not_called()
+                updater.current = target
+                self.assertFalse((await updater.update_from_bot())["available"])
+                self.assertFalse(stop.is_set())
+                updater.current = None
+                self.assertTrue((await updater.update_from_bot())["restarting"])
+                fetch.assert_called_with("repos/example/panel/commits/main", "")
+                stage.assert_called_once_with(root, updater.work, "example/panel", target, "")
+                self.assertTrue((await updater.update_from_bot())["busy"])
+                await asyncio.wait_for(stop.wait(), 2)

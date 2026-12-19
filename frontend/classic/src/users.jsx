@@ -10,6 +10,7 @@ import {PageHeader} from './page-header'
 
 export function UsersPage(){
   const query=useData('/api/users')
+  const [copied,setCopied]=useState('')
   const [editing,setEditing]=useState(null)
   const action=useAction()
   const confirm=useConfirm()
@@ -31,6 +32,10 @@ export function UsersPage(){
         {query.data.items.map(user=><div key={user.username} className="flex flex-wrap items-center justify-between gap-3 border-b border-divider py-3 text-sm last:border-0">
           <div><b>{user.username}</b><p className="text-muted-foreground">{user.telegram_id?'Telegram ID '+user.telegram_id:'Нужно привязать Telegram'} · {user.tabs.length} вкладок · {user.permissions.length} прав</p></div>
           <FormActions>
+            {user.telegram_id&&<Button size="sm" variant="outline" onClick={()=>action.run(async()=>{
+              await navigator.clipboard.writeText(location.origin+'/login#user='+encodeURIComponent(user.username))
+              setCopied(user.username)
+            })}>{copied===user.username?'Ссылка скопирована':'Скопировать ссылку входа'}</Button>}
             <Button size="sm" variant="outline" onClick={()=>setEditing(user)}>Редактировать права</Button>
             <Button size="icon-sm" variant="ghost" color="destructive" disabled={action.busy} aria-label={'Удалить '+user.username} onClick={()=>remove(user.username)}><Trash2/></Button>
           </FormActions>

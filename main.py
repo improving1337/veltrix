@@ -3622,8 +3622,9 @@ async def main():
     ACCOUNT_FLAGS = account_flags.AccountFlags(BASE_DIR)
     ACCOUNT_ACTIVITY = account_activity.AccountActivity(BASE_DIR)
     users = panel_users.PanelUsers(BASE_DIR)
+    updater = panel_update.PanelUpdate(BASE_DIR, stop)
     login = panel_auth.Login(BASE_DIR, users, lambda key: env_value(key, BASE_DIR),
-                             activity=ACCOUNT_ACTIVITY, status=bot_account_status)
+                             activity=ACCOUNT_ACTIVITY, status=bot_account_status, updater=updater)
     ACCOUNT_ACTIVITY.recipients = login.owners
     ACCOUNT_ACTIVITY.prune()
     sort_incoming()
@@ -3638,7 +3639,6 @@ async def main():
     app = web.Application(middlewares=[cloudflare_tunnel.origin_scheme, auth_mw, error_mw, inbox_mw],
                           client_max_size=15 * 1024 * 1024)
     app[cloudflare_tunnel.TRUST_LOCAL_PROXY] = bool(tunnel_token)
-    updater = panel_update.PanelUpdate(BASE_DIR, stop)
     updater.register(app)
     app[dashboard.ORDER_SERVICES] = {}
     history_ready = asyncio.Event()

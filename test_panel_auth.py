@@ -32,8 +32,16 @@ def install_auth(app, directory, users):
     return service
 
 
+async def start_request(client, **body):
+    response = await client.post("/api/auth/start", json=body)
+    if (await response.json()).get("prepare"):
+        client.session.cookie_jar.update_cookies({auth.DEVICE: response.cookies[auth.DEVICE].value})
+        response = await client.post("/api/auth/start", json=body)
+    return response
+
+
 async def approve(client, service, name, uid):
-    start = await client.post("/api/auth/start", json=dict(username=name))
+    start = await start_request(client, username=name)
     rid = (await start.json())["id"]
     client.session.cookie_jar.update_cookies({auth.DEVICE: start.cookies[auth.DEVICE].value})
     await service.handle(uid, "allow:" + rid)
@@ -58,7 +66,7 @@ class LoginTests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(self.client.close)
 
     async def start(self):
-        res = await self.client.post("/api/auth/start", json={"username": "admin"})
+        res = await start_request(self.client)
         self.rid = (await res.json())["id"]
         self.device = res.cookies[auth.DEVICE].value
         self.client.session.cookie_jar.update_cookies({auth.DEVICE: self.device})
@@ -66,6 +74,21 @@ class LoginTests(unittest.IsolatedAsyncioTestCase):
 
     async def post(self, action, **kw):
         return await self.client.post("/api/auth/" + action, json=dict(id=self.rid, **kw))
+
+    async def test_cookie_roundtrip_precedes_owner_request(self):
+        for _ in range(2):
+            res = await self.client.post("/api/auth/start", json={})
+            self.assertTrue((await res.json())["prepare"])
+            self.assertTrue(res.cookies[auth.DEVICE]["secure"])
+        self.assertEqual(self.service.one("SELECT count(*) FROM requests")[0], 0)
+        self.service.api.assert_not_awaited()
+        await self.start()
+        self.assertEqual(self.service.record(self.rid)["name"], "admin")
+        await self.service.handle("1", "allow:" + self.rid)
+        self.client.session.cookie_jar.clear()
+        self.assertEqual((await (await self.post("poll")).json())["state"], "missing_cookie")
+        self.client.session.cookie_jar.update_cookies({auth.DEVICE: self.device})
+        self.assertIn(auth.SESSION, (await self.post("poll")).cookies)
 
     async def test_code_bound_to_browser_single_use_and_revoke(self):
         await self.start()
@@ -141,7 +164,7 @@ class LoginTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.service.record(self.rid)["state"], "cancelled")
         await self.service.handle("1", "resume")
         self.service.sql("UPDATE config SET v=3 WHERE k='requests'")
-        res = await self.client.post("/api/auth/start", json={"username": "admin"})
+        res = await start_request(self.client)
         self.assertIn("error", await res.json())
 
     async def test_first_contact_and_manual_block(self):
@@ -167,9 +190,9 @@ class LoginTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.service.one("SELECT count(hash) FROM codes")[0], 0)
 
     async def test_no_bot_or_unknown_account_cannot_grant_access(self):
-        result = await self.client.post("/api/auth/start", json={"username": "unknown"})
+        result = await start_request(self.client,username="unknown")
         rid = (await result.json())["id"]
         self.assertEqual(await self.service.handle("1", "allow:" + rid), "Нет доступа")
         self.service.token = ""
-        res = await self.client.post("/api/auth/start", json={"username": "admin"})
+        res = await start_request(self.client)
         self.assertIn("error", await res.json())
