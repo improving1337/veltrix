@@ -1200,6 +1200,40 @@ class AutopilotTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(post['execution']['reactions']['actions']),1)
         self.assertEqual(post['execution']['reactions']['actions'][0]['status'],'done')
 
+    async def test_channel_notification_wakes_discovery_once_and_publishes_to_panel(self):
+        reader = SimpleNamespace(get_messages=AsyncMock(return_value=[]))
+        hub = Hub(self.root, lambda: {"reader": reader})
+        link = "https://t.me/channel_a"
+        ident = hub._add_local(link)
+        mon = hub.monitors[ident]
+        mon.state.update(channel=link, active=True, last_post_id=41)
+        mon.channel_entity = AsyncMock(return_value=SimpleNamespace(channel_id=123))
+        mon.request_analysis = lambda post_id: None
+        published = asyncio.Event()
+        hub.on_discovery = MagicMock(side_effect=lambda key: published.set())
+        ready = asyncio.Event()
+        original = mon.refresh
+        async def refresh():
+            await original()
+            ready.set()
+        mon.refresh = refresh
+        with patch("automatic.DISCOVERY_SECONDS", 60):
+            try:
+                mon.task = asyncio.create_task(mon.loop())
+                await asyncio.wait_for(ready.wait(), 2)
+                hub.hint(456, "channel_b", 42)
+                self.assertFalse(mon.discovery_wakeup.is_set())
+                reader.get_messages.return_value = [self.message(42, "Новый пост")]
+                hub.hint(123, None, 42)
+                await asyncio.wait_for(published.wait(), 2)
+                hub.hint(123, "channel_a", 42)
+                self.assertFalse(mon.discovery_wakeup.is_set())
+                hub.on_discovery.assert_called_once_with(ident)
+                self.assertEqual(mon.state["posts"][0]["post_id"], 42)
+                self.assertEqual(reader.get_messages.await_count, 2)
+            finally:
+                await hub.shutdown(None)
+
     async def test_per_channel_policy_persists_and_is_independent(self):
         hub=Hub(self.root,lambda:self.clients)
         a=hub._add_local('https://t.me/channel_a');b=hub._add_local('https://t.me/channel_b')

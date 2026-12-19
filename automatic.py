@@ -764,23 +764,36 @@ def timed_slots(total, weights, published, now, *, day2_pct=None, retained=(), d
             by_hour[:24] = opening_distribution(total + len(retained), first, first_weights, shares,
                                                  reserved_counts, fractions[:24])
     slots = []
+
+    def spread(start, stop, count):
+        for j in range(count):
+            fraction = (j + random.uniform(.1, .9)) / count
+            slots.append((start + (stop - start) * fraction).isoformat())
+
     for h, count in enumerate(by_hour):
         if count <= 0:
             continue
         start = max(now, published + timedelta(hours=h))
         stop = min(end, published + timedelta(hours=h + 1))
-        seconds = max(0., (stop - start).total_seconds())
-        burst_end = min(stop, published + timedelta(seconds=30))
-        if opening_burst and h == 0 and now < burst_end < stop:
-            early = (count + 1) // 2
-            slots.extend((start + (burst_end - start) * ((j + random.uniform(.1, .9)) / early)).isoformat()
-                         for j in range(early))
-            later = count - early
-            slots.extend((burst_end + (stop - burst_end) * ((j + random.uniform(.1, .9)) / later)).isoformat()
-                         for j in range(later))
-        else:
-            slots.extend((start + timedelta(seconds=seconds * (j + random.uniform(.1, .9)) / count)).isoformat()
-                         for j in range(count))
+        if h == 0 and start < published + timedelta(seconds=30):
+            # Count already scheduled work against the original first-hour quota.
+            saved = [due for action in retained
+                     if (due := parse_timestamp(action.get('due'))) is not None
+                     and published <= due < stop]
+            quota = count + len(saved)
+            windows = [(10, max(1, (quota * 15 + 50) // 100))]
+            if opening_burst:
+                windows.append((30, (quota + 1) // 2))
+            for seconds, cumulative in windows:
+                boundary = published + timedelta(seconds=seconds)
+                if not start < boundary < stop:
+                    continue
+                remaining = cumulative - sum(due < boundary for due in saved)
+                take = min(count, max(0, remaining - len(slots)))
+                spread(start, boundary, take)
+                count -= take
+                start = boundary
+        spread(start, stop, count)
     return sorted(slots)
 
 
@@ -837,6 +850,10 @@ class Monitor:
         self.env_directory = Path(env_directory) if env_directory is not None else self.storage.parent
         self.clients = clients
         self.on_publication = None
+        self.on_discovery = None
+        self.telegram_channel_id = None
+        self.discovery_wakeup = asyncio.Event()
+        self.last_hint = 0
         self.discovery_after = 0
         self.preferences = preferences or (lambda: {})
         # Optional Telegram user IDs from the application's authenticated accounts.
@@ -1593,6 +1610,7 @@ class Monitor:
                           if hasattr(client, 'get_input_entity') else await self.channel_entity(channel, client))
                 now_dt = utc_now()
                 now = now_dt.isoformat()
+                self.telegram_channel_id = getattr(entity, 'channel_id', None) or getattr(entity, 'id', None)
                 # Probe cheaply, then fill gaps oldest first before advancing the cursor.
                 cursor = self.state.get('last_post_id') or 0
                 messages = await client.get_messages(entity, limit=1)
@@ -1629,6 +1647,8 @@ class Monitor:
                 self.state['last_post_id'] = high_water
                 if publications or high_water != cursor:
                     self.save()
+                if publications and self.on_discovery:
+                    self.on_discovery()
                 if self.on_publication:
                     for post in new_posts:
                         self.on_publication(channel, post)
@@ -1886,13 +1906,12 @@ class Monitor:
         next_hours = settings.get('next_hours_pct', (None, None)) if service == 'views' and new_view_timing else (None, None)
         if hybrid_views:
             opening_pct, next_hours = post['hybrid_opening_pct'], (None, None)
-        custom_opening = any(share is not None for share in (opening_pct, *next_hours))
         slots = timed_slots(needed, weights, post['post_date'], now, day2_pct=day2_pct,
                             retained=fixed + pending, deadline=deadline, opening_pct=opening_pct,
                             next_hours=next_hours, opening_burst=not hybrid_views)
         if (slots and service in ('views', 'reactions', 'reposts') and not (fixed or pending)
                 and not (service == 'views' and day2_pct == 100)
-                and (not custom_opening or parse_timestamp(slots[0]) < parse_timestamp(post['post_date']) + timedelta(hours=1))):
+                and parse_timestamp(slots[0]) < parse_timestamp(post['post_date']) + timedelta(hours=1)):
             slots[0] = now.isoformat()
         new_actions = [
             {'account': name, 'account_id': self.account_identity(name, client),
@@ -2101,8 +2120,15 @@ class Monitor:
         dispatcher = asyncio.create_task(dispatch_loop())
         try:
             while self.state['active']:
+                self.discovery_wakeup.clear()
+                next_poll = monotonic() + DISCOVERY_SECONDS
                 await self.refresh()
-                await asyncio.sleep(DISCOVERY_SECONDS)
+                if not self.state['active']:
+                    break
+                try:
+                    await asyncio.wait_for(self.discovery_wakeup.wait(), timeout=max(.25, next_poll - monotonic()))
+                except asyncio.TimeoutError:
+                    pass
         finally:
             dispatcher.cancel()
             await asyncio.gather(dispatcher, return_exceptions=True)

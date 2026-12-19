@@ -111,6 +111,7 @@ ACCOUNTS: dict[str, Account] = {}
 ACCOUNT_FLAGS = None
 PANEL_PREFERENCES = None
 ACCOUNT_ACTIVITY = None
+AUTOPILOT_HUB = None
 ACCOUNT_LEAVE_JOBS = {}
 INBOX_GENERATION = 0
 ACCOUNT_LOAD_ERRORS: dict[str, str] = {}  # malformed JSON, absent/corrupted session files
@@ -1170,6 +1171,9 @@ def register_handler(acc):
     async def on_message(event):
         try:
             m, chat_id = event.message, event.chat_id
+            if AUTOPILOT_HUB and getattr(m, "post", False):
+                AUTOPILOT_HUB.hint(getattr(m.peer_id, "channel_id", None),
+                                   getattr(event.chat, "username", None), m.id)
             # во «Входящие» попадают только личные сообщения — группы и каналы игнорируем
             if not inbox_enabled() or not event.is_private:
                 return
@@ -2952,6 +2956,12 @@ async def api_inbox_load(request):
     return web.json_response({"added": total, "errors": errors})
 
 
+def visible_event(user, event):
+    if event.get("type") == "publication":
+        return user.can("automatic.view") and user.channel(event["channel"])
+    return user.can("messages.view") and (user.owner or event.get("chat_id") != 777000)
+
+
 async def api_events(request):
     resp = web.StreamResponse(headers={"Content-Type": "text/event-stream", "Cache-Control": "no-cache",
                                        "X-Accel-Buffering": "no"})
@@ -2971,16 +2981,16 @@ async def api_events(request):
             try:
                 ev = await asyncio.wait_for(q.get(), timeout=15)
                 user = stream_access()
-                if user is None or not user.can("messages.view"):
+                if user is None or not user.can_any("messages.view", "automatic.view"):
                     break
                 if ev is None:
                     break
-                if not user.owner and ev.get("chat_id") == 777000:
+                if not visible_event(user, ev):
                     continue
                 await resp.write(f"data: {json.dumps(ev, ensure_ascii=False)}\n\n".encode())
             except asyncio.TimeoutError:
                 user = stream_access()
-                if user is None or not user.can("messages.view"):
+                if user is None or not user.can_any("messages.view", "automatic.view"):
                     break
                 await resp.write(b": ping\n\n")
     except ConnectionError:
@@ -3806,6 +3816,9 @@ async def main():
                                             if a.me is not None}, preferences=preferences.get, giveaway_order=giveaway_order,
                        stop_giveaway_order=stop_giveaway_order, public_account_count=public_account_count,
                        comment_candidates=comment_candidates)
+    global AUTOPILOT_HUB
+    AUTOPILOT_HUB = app["automatic_hub"]
+    AUTOPILOT_HUB.on_discovery = lambda ident: publish({"type": "publication", "channel": ident})
     app[channels.ORDER_JOBS_DIRECTORY] = BASE_DIR / "order_jobs"
     app[channels.ORDER_ACCOUNT_CONNECTING] = (
         lambda name: name in ACCOUNTS and not is_frozen(ACCOUNTS[name])

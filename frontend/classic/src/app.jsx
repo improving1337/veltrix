@@ -61,7 +61,7 @@ function App() {
   const inbox=useData(inboxEnabled&&can('messages.view')?'/api/inbox':null,45000)
   const reloadInbox=inbox.reload
   const reloadPreferences=preferences.reload
-  const hasStream=can('messages.view')
+  const hasStream=can('messages.view')||can('automatic.view')
   useEffect(()=>{
     const listener=()=>setRoute(route())
     window.addEventListener('hashchange',listener)

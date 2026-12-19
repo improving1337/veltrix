@@ -117,3 +117,13 @@ class OperatorsTests(unittest.IsolatedAsyncioTestCase):
         changed = await self.admin.patch("/api/users/reader", json={**payload, "telegram_id": "5"})
         self.assertEqual(changed.status, 200)
         self.assertEqual((await self.member.get("/api/me")).status, 401)
+
+    async def test_publication_event_respects_channel_and_inbox_permissions(self):
+        user = panel_users.Access({"tabs": ["automatic"], "permissions": ["automatic.view"],
+                                   "channels": ["allowed"]})
+        self.assertTrue(main.visible_event(user, {"type": "publication", "channel": "allowed"}))
+        self.assertFalse(main.visible_event(user, {"type": "publication", "channel": "private"}))
+        self.assertFalse(main.visible_event(user, {"type": "message", "chat_id": 1}))
+        inbox = panel_users.Access({"tabs": ["messages"], "permissions": ["messages.view"]})
+        self.assertFalse(main.visible_event(inbox, {"type": "publication", "channel": "allowed"}))
+        self.assertTrue(main.visible_event(inbox, {"type": "message", "chat_id": 1}))

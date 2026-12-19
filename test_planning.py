@@ -109,6 +109,30 @@ class ScheduleTests(unittest.TestCase):
         self.assertEqual(sum(s < published+timedelta(seconds=30) for s in slots), 17)
         self.assertEqual(sum(s < published+timedelta(hours=1) for s in slots), 34)
 
+    def test_first_ten_seconds_use_only_first_hour_budget(self):
+        published = datetime(2026, 11, 17, tzinfo=timezone.utc)
+        for normal in (True, False):
+            with self.subTest(normal=normal):
+                now = published + timedelta(seconds=3)
+                slots = automatic.timed_slots(400, [25, 75]+[0]*22, published, now,
+                                              opening_pct=25, opening_burst=normal)
+                ages = [(datetime.fromisoformat(s)-published).total_seconds() for s in slots]
+                self.assertEqual(len(ages), 400)
+                self.assertGreaterEqual(min(ages), 3)
+                self.assertEqual(sum(age < 10 for age in ages), 15)
+                self.assertEqual(sum(age < 3600 for age in ages), 100)
+
+    def test_first_ten_seconds_respect_retained_actions_and_elapsed_time(self):
+        published = datetime(2026, 11, 17, tzinfo=timezone.utc)
+        retained = [{"due": (published + timedelta(seconds=1)).isoformat()} for _ in range(5)]
+        for delay, expected in ((2, 10), (10, 0), (31, 0)):
+            now = published + timedelta(seconds=delay)
+            slots = automatic.timed_slots(95, [100]+[0]*23, published, now, retained=retained)
+            self.assertEqual(len(slots), 95)
+            self.assertTrue(all(datetime.fromisoformat(s) >= now for s in slots))
+            self.assertEqual(sum(datetime.fromisoformat(s) < published + timedelta(seconds=10)
+                                 for s in slots), expected)
+
     def test_late_discovery_no_backdated_burst(self):
         published = datetime(2026, 11, 17, tzinfo=timezone.utc)
         now = published+timedelta(seconds=40)

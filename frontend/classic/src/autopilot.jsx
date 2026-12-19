@@ -31,7 +31,24 @@ const activeBadge=active=><Badge color={active?'success':'neutral'} variant="sof
 
 export function Autopilot() {
   const can=useCan(),viewer=useViewer()
-  const monitor=useData(can('automatic.view')?'/api/automatic':null,12000)
+  const monitor=useData(can('automatic.view')?'/api/automatic':null,5000)
+  const reload=monitor.reload
+  useEffect(()=>{
+    let timer
+    function publication(event){
+      if(event.detail?.type==='publication'&&!timer){
+        timer=setTimeout(()=>{timer=null;reload()},50)
+      }
+    }
+    function resume(){if(!document.hidden)reload()}
+    window.addEventListener('veltrix:event',publication)
+    document.addEventListener('visibilitychange',resume)
+    return ()=>{
+      clearTimeout(timer)
+      window.removeEventListener('veltrix:event',publication)
+      document.removeEventListener('visibilitychange',resume)
+    }
+  },[reload])
   const [selected,setSelected]=useState('all')
   const [postDetail,setPostDetail]=useState(null)
   const [settings,setSettings]=useState(false)
@@ -254,6 +271,7 @@ function ChannelSchedule({channel,path,refresh}) {
           value={value} placeholder="Авто" onChange={event=>update('opening',form.opening.map((item,i)=>i===hour?event.target.value:item))}/></td>
       </tr>)}</tbody>
     </table>}
+    <p className="text-sm text-muted-foreground">На первые 10 секунд после публикации запланировано 15% просмотров первого часа.</p>
     {hybrid?<p className="text-sm text-muted-foreground">Первый час: 38–42% днём и 30–32% глубокой ночью по МСК. Далее плавный спад с небольшим утренним подъёмом в пределах 48 часов.</p>:
       <ScheduleBars key={hourField} values={form[hourField]} realistic={realistic}
         onChange={values=>update(hourField,values)}/>}

@@ -94,7 +94,9 @@ def allowed(request, user):
         return read or request.method == "POST"
     if path in ("/", "/api/me", "/api/logout") and (read or path == "/api/logout"):
         return True
-    if path in ("/api/inbox", "/api/events", "/sound.mp3"):
+    if path == "/api/events":
+        return read and user.can_any("messages.view", "automatic.view")
+    if path in ("/api/inbox", "/sound.mp3"):
         return read and user.can("messages.view")
     if path == "/api/overview":
         return read and user.can_any("overview.view", "cs3bet.view")
