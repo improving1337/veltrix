@@ -120,6 +120,9 @@ class ScheduleTests(unittest.TestCase):
                 self.assertEqual(len(ages), 400)
                 self.assertGreaterEqual(min(ages), 3)
                 self.assertEqual(sum(age < 10 for age in ages), 15)
+                if normal:
+                    self.assertEqual(sum(10 <= age < 30 for age in ages), 35)
+                    self.assertEqual(sum(30 <= age < 3600 for age in ages), 50)
                 self.assertEqual(sum(age < 3600 for age in ages), 100)
 
     def test_first_ten_seconds_respect_retained_actions_and_elapsed_time(self):

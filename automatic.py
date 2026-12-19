@@ -1908,7 +1908,7 @@ class Monitor:
             opening_pct, next_hours = post['hybrid_opening_pct'], (None, None)
         slots = timed_slots(needed, weights, post['post_date'], now, day2_pct=day2_pct,
                             retained=fixed + pending, deadline=deadline, opening_pct=opening_pct,
-                            next_hours=next_hours, opening_burst=not hybrid_views)
+                            next_hours=next_hours)
         if (slots and service in ('views', 'reactions', 'reposts') and not (fixed or pending)
                 and not (service == 'views' and day2_pct == 100)
                 and parse_timestamp(slots[0]) < parse_timestamp(post['post_date']) + timedelta(hours=1)):

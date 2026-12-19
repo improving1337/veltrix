@@ -28,13 +28,17 @@ class ViewCurveTests(unittest.TestCase):
                 self.assertEqual((opening, upper), bounds)
                 counts = automatic.view_counts(10000, weights, None, opening)
                 slots = automatic.timed_slots(10000, weights, published, published,
-                                              opening_pct=opening, opening_burst=False)
+                                              opening_pct=opening)
                 by_hour = [0] * 48
                 for slot in slots:
                     age = automatic.parse_timestamp(slot) - published
                     by_hour[int(age.total_seconds() // 3600)] += 1
                 self.assertEqual((counts[0], sum(counts)), (100 * opening, 10000))
                 self.assertEqual(counts, by_hour)
+                self.assertEqual(sum(automatic.parse_timestamp(s) < published + timedelta(seconds=10)
+                                     for s in slots), 15 * opening)
+                self.assertEqual(sum(automatic.parse_timestamp(s) < published + timedelta(seconds=30)
+                                     for s in slots), 50 * opening)
                 self.assertGreater(counts[23], counts[24])
                 if hour == 0:
                     rounded = automatic.view_counts(250, weights, None, opening)
