@@ -1,4 +1,4 @@
-import base64
+from test_panel_auth import owner_headers
 import tempfile
 import unittest
 from datetime import datetime, timezone
@@ -63,11 +63,10 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
     async def test_preview_confirmation_and_persisted_unique(self):
         app = web.Application(middlewares=[main.auth_mw])
         self.service.register(app)
-        auth = {"Authorization": "Basic " + base64.b64encode(f"{main.PANEL_USER}:test".encode()).decode(),
-                "X-Panel": "1"}
+        auth = owner_headers(app)
         path = "/api/scenarios"
         body = {"code": 'views(all, "t.me/channel/1", unique=True)\nviews(all, "t.me/channel/1", unique=True)'}
-        with (patch.object(main, "PANEL_PASSWORD", "test"),
+        with (
               patch.object(self.service, "execute", AsyncMock(return_value=("ok", "Просмотр"))) as action):
             async with TestClient(TestServer(app)) as client:
                 self.assertEqual((await client.get(path)).status, 401)

@@ -1,5 +1,5 @@
+from test_panel_auth import owner_headers
 import asyncio
-import base64
 import tempfile
 import unittest
 from pathlib import Path
@@ -63,10 +63,9 @@ class AccountFlagTests(unittest.IsolatedAsyncioTestCase):
         self.flags.bind('alias', 15)
         app = web.Application(middlewares=[main.auth_mw, main.error_mw])
         app.router.add_post('/api/accounts/{acc}/flag', main.api_account_flag)
-        credentials = base64.b64encode(f'{main.PANEL_USER}:test'.encode()).decode()
-        headers = {'Authorization': 'Basic ' + credentials, 'X-Panel': '1'}
+        headers = owner_headers(app)
         accounts = {name: SimpleNamespace() for name in ('original', 'alias')}
-        with patch.multiple(main, ACCOUNT_FLAGS=self.flags, ACCOUNTS=accounts, PANEL_PASSWORD='test'):
+        with patch.multiple(main, ACCOUNT_FLAGS=self.flags, ACCOUNTS=accounts):
             async with TestClient(TestServer(app)) as client:
                 path = '/api/accounts/original/flag'
                 self.assertEqual((await client.post(path, json={'flag': 'autopilot'})).status, 401)

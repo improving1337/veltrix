@@ -1,7 +1,5 @@
 """Panel operators and deny-by-default authorization for the HTTP API."""
 import asyncio
-import hashlib
-import hmac
 import re
 import secrets
 from pathlib import Path
@@ -92,6 +90,8 @@ class Access:
 def allowed(request, user):
     path = request.path
     read = request.method in ("GET", "HEAD")
+    if path == "/api/devices":
+        return read or request.method == "POST"
     if path in ("/", "/api/me", "/api/logout") and (read or path == "/api/logout"):
         return True
     if path in ("/api/inbox", "/api/events", "/sound.mp3"):
@@ -220,26 +220,11 @@ def allowed(request, user):
     return False
 
 
-def digest(password, salt):
-    return hashlib.scrypt(password.encode(), salt=bytes.fromhex(salt), n=16384, r=8, p=1).hex()
-
-
 class PanelUsers:
     def __init__(self, directory):
         self.path = Path(directory) / "security" / "panel_users.json"
         self.records = read_json(self.path)
         self.lock = asyncio.Lock()
-        self.password_checks = asyncio.Semaphore(2)
-
-    async def authenticate(self, name, password):
-        record = self.records.get(name)
-        if not record or not isinstance(password, str) or len(password) > 256:
-            return None
-        async with self.password_checks:
-            value = await asyncio.to_thread(digest, password, record["salt"])
-        if self.records.get(name) is record and hmac.compare_digest(value, record["digest"]):
-            return record["revision"]
-        return None
 
     def update(self, name, value):
         records = dict(self.records)
@@ -252,7 +237,7 @@ class PanelUsers:
 
     @staticmethod
     def public(name, record):
-        return {"username": name, "tabs": record["tabs"], "permissions": record["permissions"],
+        return {"username": name, "telegram_id": record.get("telegram_id", ""), "tabs": record["tabs"], "permissions": record["permissions"],
                 "channels": record["channels"]}
 
     async def list(self, request):
@@ -289,13 +274,14 @@ class PanelUsers:
                     raise ValueError("Проверьте список каналов")
                 record = {**(old or {}), "tabs": sorted(set(tabs)), "permissions": sorted(set(permissions)),
                           "channels": sorted(set(selected)) if selected is not None else None}
-                password = body.get("password", "")
-                if not old or password != "":
-                    if not isinstance(password, str) or not 8 <= len(password) <= 256:
-                        raise ValueError("Пароль должен содержать от 8 до 256 символов")
-                    salt = secrets.token_hex(16)
-                    record.update(salt=salt, digest=await asyncio.to_thread(digest, password, salt),
-                                  revision=secrets.token_hex(16))
+                uid = str(body.get("telegram_id", "")).strip()
+                if not re.fullmatch(r"[1-9][0-9]{0,15}", uid):
+                    raise ValueError("Укажите числовой Telegram ID")
+                if not old or old.get("telegram_id") != uid:
+                    record["revision"] = secrets.token_hex(16)
+                record["telegram_id"] = uid
+                record.pop("digest", None)
+                record.pop("salt", None)
                 self.update(name, record)
         except ValueError as exc:
             return web.json_response({"error": str(exc)}, status=400)

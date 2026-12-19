@@ -1,5 +1,5 @@
 import {useState} from 'react'
-import {Dices, Plus, Trash2} from 'lucide-react'
+import {Plus, Trash2} from 'lucide-react'
 import {Button} from '@dashral/ui/components/button'
 import {Card} from '@dashral/ui/components/card'
 import {Dialog} from '@dashral/ui/components/dialog'
@@ -7,11 +7,6 @@ import {Input} from '@dashral/ui/components/input'
 import {del,patch,post,useAction,useData,url} from './api'
 import {Check,Empty,FormActions,Loading,Problem,useConfirm} from './ui'
 import {PageHeader} from './page-header'
-
-function generatePassword(){
-  const alphabet='ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_'
-  return [...crypto.getRandomValues(new Uint8Array(8))].map(value=>alphabet[value&63]).join('')
-}
 
 export function UsersPage(){
   const query=useData('/api/users')
@@ -34,7 +29,7 @@ export function UsersPage(){
       <div className="grid">
         <div className="flex justify-between border-b border-divider py-3 text-sm"><b>admin</b><span>Владелец</span></div>
         {query.data.items.map(user=><div key={user.username} className="flex flex-wrap items-center justify-between gap-3 border-b border-divider py-3 text-sm last:border-0">
-          <div><b>{user.username}</b><p className="text-muted-foreground">{user.tabs.length} вкладок · {user.permissions.length} прав</p></div>
+          <div><b>{user.username}</b><p className="text-muted-foreground">{user.telegram_id?'Telegram ID '+user.telegram_id:'Нужно привязать Telegram'} · {user.tabs.length} вкладок · {user.permissions.length} прав</p></div>
           <FormActions>
             <Button size="sm" variant="outline" onClick={()=>setEditing(user)}>Редактировать права</Button>
             <Button size="icon-sm" variant="ghost" color="destructive" disabled={action.busy} aria-label={'Удалить '+user.username} onClick={()=>remove(user.username)}><Trash2/></Button>
@@ -51,8 +46,7 @@ export function UsersPage(){
 function UserEditor({initial,groups,channels,close,saved}){
   const existing=!!initial.username
   const [username,setUsername]=useState(initial.username||'')
-  const [password,setPassword]=useState('')
-  const [showPassword,setShowPassword]=useState(false)
+  const [telegram_id,setTelegram]=useState(initial.telegram_id||'')
   const [tabs,setTabs]=useState(initial.tabs||[])
   const [rights,setRights]=useState(initial.permissions||[])
   const [allChannels,setAllChannels]=useState(initial.channels===null)
@@ -65,7 +59,7 @@ function UserEditor({initial,groups,channels,close,saved}){
     form={{onSubmit:event=>{
       event.preventDefault()
       action.run(async()=>{
-        const body={username,password,tabs,permissions:rights,channels:allChannels?null:selected}
+        const body={username,telegram_id,tabs,permissions:rights,channels:allChannels?null:selected}
         if(existing)await patch('/api/users/'+url(username),body)
         else await post('/api/users',body)
         await saved()
@@ -75,13 +69,8 @@ function UserEditor({initial,groups,channels,close,saved}){
       <div className="grid gap-3 sm:grid-cols-2">
         <Input label="Username" value={username} disabled={existing||action.busy} required minLength={3} maxLength={32}
           autoComplete="off" onChange={event=>setUsername(event.target.value)}/>
-        <div className="flex items-end gap-2">
-          <Input className="flex-1" label={existing?'Новый пароль':'Password'} type={showPassword?'text':'password'} value={password}
-            required={!existing} minLength={8} maxLength={256} placeholder={existing?'Пусто — сохранить текущий':undefined}
-            autoComplete="new-password" onChange={event=>setPassword(event.target.value)}/>
-          <Button type="button" variant="outline" size="icon" aria-label="Сгенерировать пароль из 8 символов"
-            onClick={()=>{setPassword(generatePassword());setShowPassword(true)}}><Dices/></Button>
-        </div>
+        <Input label="Telegram ID" required inputMode="numeric" pattern="[1-9][0-9]{0,15}"
+          value={telegram_id} onChange={event=>setTelegram(event.target.value)}/>
       </div>
       {Object.entries(groups).map(([tab,[label,features]])=><fieldset key={tab} className="rounded-lg border border-divider p-3">
         <legend className="px-1 text-sm font-medium">{label}</legend>

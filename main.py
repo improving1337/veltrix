@@ -19,6 +19,7 @@ import tempfile
 import threading
 import time
 import zipfile
+from collections import Counter
 from urllib.parse import quote
 from datetime import datetime
 from pathlib import Path
@@ -55,6 +56,7 @@ import account_security
 import profile_copy
 import panel_settings
 import panel_users
+import panel_auth
 import panel_update
 import vpn
 import scenarios
@@ -75,7 +77,7 @@ TEMPLATE_ROSTER_FILE = BASE_DIR / "template_roster.json"   # просмотре�
 HOST = "0.0.0.0"
 PORT = int(os.getenv("SERVER_PORT") or os.getenv("PORT") or os.getenv("P_SERVER_PORT") or "8080")
 PANEL_USER = panel_users.OWNER
-PASSWORD_FILE = BASE_DIR / "panel_password.txt"  # создаётся сам при первом запуске
+
 TEMPLATE_PAGE = 60  # сколько профилей тянем за раз
 # ======================================
 
@@ -116,7 +118,7 @@ INDEX: dict[str, Account] = {}      # имя / user id / телефон -> Accou
 INBOX: dict[str, dict] = {}         # "аккаунт:чат" -> плашка входящих
 SUBSCRIBERS: set[asyncio.Queue] = set()
 CACHE: dict = {}
-PANEL_PASSWORD = ""
+
 
 # Кэш загруженных участников из источника (для шаблона).
 # username группы -> {"users": [Telethon User, ...], "full": {id: (bio, birthday)}}
@@ -335,6 +337,32 @@ def is_frozen(acc):
 def account_available(acc):
     return (acc.me is not None and acc.error_kind not in ('session', 'proxy', 'other')
             and not is_frozen(acc) and acc.client.is_connected())
+
+
+def bot_account_status():
+    counts = Counter()
+    for acc in ACCOUNTS.values():
+        if acc.connecting:
+            state = "connecting"
+        elif acc.error_kind in ("session", "proxy"):
+            state = acc.error_kind
+        elif is_frozen(acc):
+            state = "frozen"
+        elif account_available(acc):
+            state = "active"
+        else:
+            state = "offline"
+        counts[state] += 1
+    errors = len(ACCOUNT_LOAD_ERRORS.keys() - ACCOUNTS.keys())
+    return ("📊 <b>Veltrix · Статус аккаунтов</b>\n\n"
+            f"🟢 Активны — <b>{counts['active']} из {len(ACCOUNTS) + errors}</b>\n"
+            f"🔄 Подключаются — {counts['connecting']}\n"
+            f"🧊 Заморожены — {counts['frozen']}\n"
+            f"🔴 Проблемы с сессией или блокировка — {counts['session']}\n"
+            f"🌐 Ошибка прокси — {counts['proxy']}\n"
+            f"⚠️ Ошибки загрузки — {errors}\n"
+            f"⚪ Остальные вне сети — {counts['offline']}\n\n"
+            f"🕓 {datetime.now(account_activity.MOSCOW):%H:%M · %d.%m.%Y} МСК")
 
 
 def account_selectable(acc):
@@ -825,6 +853,16 @@ def load_accounts():
         name = session_file.stem
         if name not in ACCOUNTS and not (ACCOUNT_DIR / f"{name}.json").is_file():
             ACCOUNT_LOAD_ERRORS[name] = f"нет файла настроек Account/{name}.json"
+    if ACCOUNT_ACTIVITY:
+        for name, error in ACCOUNT_LOAD_ERRORS.items():
+            if error.startswith("отсутствует файл Session/"):
+                ACCOUNT_ACTIVITY.issue(name, "session", "Файл сессии отсутствует")
+            elif error.startswith("ошибка открытия сессии"):
+                ACCOUNT_ACTIVITY.issue(name, "session", "Не удалось открыть сессию")
+            else:
+                ACCOUNT_ACTIVITY.alert(name, "config", "Файл настроек отсутствует или повреждён")
+        for acc in new:
+            ACCOUNT_ACTIVITY.resolve(acc.name, ["config"])
     return new
 
 
@@ -872,7 +910,13 @@ def _failed_connect(acc, text, kind, retry_after=None, *, session_lost=False):
     if ACCOUNT_ACTIVITY and session_lost:
         ACCOUNT_ACTIVITY.observe(acc, session_lost=True)
     if ACCOUNT_ACTIVITY and kind in ("session", "frozen", "proxy"):
-        ACCOUNT_ACTIVITY.issue(acc.name, kind)
+        # Only send predefined descriptions. Exceptions can contain private paths or proxy credentials.
+        reason = next((label for label in DEAD_REASONS.values() if text.startswith(label)), None)
+        if text == UNAUTHORIZED_SESSION:
+            reason = "Сессия не авторизована. Требуется повторный вход"
+        ACCOUNT_ACTIVITY.issue(acc.name, kind, reason)
+    elif ACCOUNT_ACTIVITY and kind == "other":
+        ACCOUNT_ACTIVITY.alert(acc.name, "other", "Подключение остановлено из-за ошибки")
     acc.me = None
     acc.last_error = text
     acc.error_kind = kind
@@ -890,7 +934,12 @@ def _failed_connect(acc, text, kind, retry_after=None, *, session_lost=False):
 
 def record_runtime_account_issue(name, error):
     acc = ACCOUNTS.get(name)
-    if not acc or not acc.me:
+    if not acc:
+        return
+    if not acc.me:
+        # get_me may turn an authorization error into None on initial connection.
+        if acc.connecting and ACCOUNT_ACTIVITY and error in account_activity.SESSION_ERRORS | account_activity.ACCOUNT_LOSS_ERRORS:
+            ACCOUNT_ACTIVITY.issue(name, "session", DEAD_REASONS[error])
         return
     if error in account_activity.FREEZE_ERRORS:
         acc.freeze = {"frozen": True}
@@ -899,7 +948,7 @@ def record_runtime_account_issue(name, error):
         ACCOUNT_ACTIVITY.issue(name, "frozen")
     else:
         _failed_connect(acc, DEAD_REASONS.get(error, "Требуется повторный вход"), "session",
-                        session_lost=error in account_activity.SESSION_ERRORS)
+                        session_lost=error in account_activity.SESSION_ERRORS | account_activity.ACCOUNT_LOSS_ERRORS)
 
 
 UNAUTHORIZED_SESSION = "сессия не авторизована — требуется повторный вход"
@@ -950,7 +999,6 @@ async def connect_account(acc, *, force_check=False):
                 _failed_connect(acc, "Прокси не подключается к Telegram — укажите новый", "proxy")
                 return False
             await asyncio.wait_for(acc.client.connect(), timeout=45)
-            # get_me() raises real session errors, unlike is_user_authorized().
             me = await asyncio.wait_for(acc.client.get_me(), timeout=30)
             if me is not None and (force_check or time.time() - acc.freeze_checked_at > 3600):
                 freeze = await check_account_freeze(acc.client)
@@ -977,7 +1025,7 @@ async def connect_account(acc, *, force_check=False):
             logging.warning('[TELEGRAM] %s: не удалось сохранить данные аккаунта: %s', acc.name, exc)
         if ACCOUNT_ACTIVITY:
             ACCOUNT_ACTIVITY.observe(acc)
-            ACCOUNT_ACTIVITY.resolve(acc.name, ["session", "proxy"])
+            ACCOUNT_ACTIVITY.resolve(acc.name, ["session", "proxy", "other", "config"])
             if is_frozen(acc):
                 ACCOUNT_ACTIVITY.issue(acc.name, "frozen")
             elif acc.freeze is not None:
@@ -1013,7 +1061,7 @@ async def connect_account(acc, *, force_check=False):
         message = ("Прокси не подключается к Telegram — укажите новый" if kind == "proxy"
                    else explain_connect_error(exc))
         _failed_connect(acc, message, kind, retry_after,
-                        session_lost=type(exc).__name__ in account_activity.SESSION_ERRORS)
+                        session_lost=type(exc).__name__ in account_activity.SESSION_ERRORS | account_activity.ACCOUNT_LOSS_ERRORS)
         try:
             await asyncio.wait_for(acc.client.disconnect(), timeout=10)
         except Exception:
@@ -1172,63 +1220,8 @@ def register_handler(acc):
 
 
 # ---------- web ----------
-LOGIN_SESSIONS = web.AppKey("login_sessions", dict)
-LOGIN_ATTEMPTS = web.AppKey("login_attempts", dict)
-LOGIN_COOKIE = "veltrix_session"
-LOGIN_LIFETIME = 12 * 3600
-
-
 async def login_page(request):
     return await index(request)
-
-
-async def login_submit(request):
-    data = await request.json()
-    username, password = (data.get("username"), data.get("password")) if isinstance(data, dict) else (None, None)
-    now = time.monotonic()
-    attempts = request.app.get(LOGIN_ATTEMPTS, {})
-    for address, (_, until) in list(attempts.items()):
-        if until <= now:
-            attempts.pop(address, None)
-    remote = request.remote
-    count, until = attempts.get(remote, (0, now + 60))
-    if count >= 12:
-        return web.json_response({"error": "Слишком много попыток входа"}, status=429)
-    if remote not in attempts and len(attempts) >= 1024:
-        attempts.pop(next(iter(attempts)))
-    attempts[remote] = count + 1, until
-    user_ok = isinstance(username, str) and secrets.compare_digest(username.encode(), PANEL_USER.encode())
-    password_ok = isinstance(password, str) and secrets.compare_digest(password.encode(), PANEL_PASSWORD.encode())
-    identity = None
-    users = request.app.get(panel_users.STORE)
-    if user_ok and password_ok:
-        identity = (PANEL_USER, None)
-    elif users is not None and isinstance(username, str) and len(username) <= 32:
-        name = username.lower()
-        if (revision := await users.authenticate(name, password)) is not None:
-            identity = (name, revision)
-    if identity is None:
-        return web.json_response({"error": "Неверный логин или пароль"}, status=401)
-    attempts.pop(remote, None)
-    sessions = request.app[LOGIN_SESSIONS]
-    for token, entry in list(sessions.items()):
-        if (entry[0] if isinstance(entry, tuple) else entry) <= now:
-            sessions.pop(token, None)
-    if len(sessions) >= 512:
-        sessions.pop(next(iter(sessions)))
-    token = secrets.token_urlsafe(32)
-    sessions[token] = (now + LOGIN_LIFETIME, *identity)
-    response = web.json_response({"ok": True}, headers={"Cache-Control": "no-store"})
-    response.set_cookie(LOGIN_COOKIE, token, httponly=True, secure=request.secure,
-                        samesite="Strict", max_age=LOGIN_LIFETIME)
-    return response
-
-
-async def login_logout(request):
-    request.app[LOGIN_SESSIONS].pop(request.cookies.get(LOGIN_COOKIE), None)
-    response = web.json_response({"ok": True})
-    response.del_cookie(LOGIN_COOKIE)
-    return response
 
 
 def current_panel_access(request, identity):
@@ -1255,36 +1248,18 @@ async def api_me(request):
 
 @web.middleware
 async def auth_mw(request, handler):
-    sessions = request.app.get(LOGIN_SESSIONS)
-    entry = sessions.get(request.cookies.get(LOGIN_COOKIE)) if sessions is not None else None
-    identity = None
-    if isinstance(entry, tuple) and entry[0] > time.monotonic():
-        identity = entry[1:]
-    elif isinstance(entry, (float, int)) and entry > time.monotonic():
-        identity = (PANEL_USER, None)
-    if sessions is not None:
-        if request.method in ("GET", "HEAD") and (request.path == "/login" or request.path.startswith("/assets/")):
-            return await handler(request)
-        if request.path == "/api/login" and request.method == "POST" and request.headers.get("X-Panel") == "1":
-            return await handler(request)
-    h = request.headers.get("Authorization", "")
+    if request.method in ("GET", "HEAD") and (request.path == "/login" or request.path.startswith("/assets/")):
+        return await handler(request)
+    if request.method == "POST" and request.path in panel_auth.PUBLIC:
+        return await handler(request)
+    auth = request.app.get(panel_auth.AUTH)
+    entry = auth.session(request) if auth else None
+    identity = (entry["name"], entry["rev"]) if entry else None
     user = current_panel_access(request, identity)
-    if user is None and h.startswith("Basic "):
-        try:
-            u, _, p = base64.b64decode(h[6:]).decode().partition(":")
-            if (secrets.compare_digest(u.encode(), PANEL_USER.encode())
-                    and secrets.compare_digest(p.encode(), PANEL_PASSWORD.encode())):
-                identity = (PANEL_USER, None)
-                user = current_panel_access(request, identity)
-        except Exception:
-            pass
     if user is None:
-        if sessions is not None:
-            if request.path == "/":
-                raise web.HTTPFound("/login")
-            if not h:
-                return web.json_response({"error": "Войдите в панель"}, status=401)
-        return web.Response(status=401, text="Нужен вход", headers={"WWW-Authenticate": 'Basic realm="Telegram Panel"'})
+        if request.path == "/":
+            raise web.HTTPFound("/login")
+        return web.json_response({"error": "Войдите в панель"}, status=401)
     request[panel_users.IDENTITY] = identity
     request["panel_access"] = user
     if not user.owner and not panel_users.allowed(request, user):
@@ -1377,7 +1352,8 @@ async def index(request):
     page = WEB_DIR / "assets" / "classic" / "index.html"
     if not page.is_file():
         return web.Response(status=500, text=f"Не найден файл: {page}\nПоложи index.html именно сюда.")
-    return web.FileResponse(page, headers={"Cache-Control": "no-store"})
+    return web.FileResponse(page, headers={"Cache-Control": "no-store", "X-Frame-Options": "DENY",
+                                           "Referrer-Policy": "no-referrer"})
 
 
 async def api_freeze_report(request):
@@ -1437,10 +1413,6 @@ async def api_accounts(request):
     for acc in ACCOUNTS.values():
         if acc.me is not None and acc.client.is_connected():
             schedule_account_profile_refresh(acc)
-    if ACCOUNT_ACTIVITY:
-        for name, error in ACCOUNT_LOAD_ERRORS.items():
-            if error.startswith(("отсутствует файл Session/", "ошибка открытия сессии")):
-                ACCOUNT_ACTIVITY.issue(name, "session")
     return web.json_response({"items": [ser_account(a) for a in ACCOUNTS.values()],
                               "notices": ACCOUNT_ACTIVITY.notices() if ACCOUNT_ACTIVITY else [],
                               "unauthorized": [acc.name for acc in ACCOUNTS.values() if unauthorized_session(acc)],
@@ -1612,6 +1584,9 @@ async def delete_account(name):
     except Exception:
         pass
     ACCOUNTS.pop(name, None)
+    if ACCOUNT_ACTIVITY:
+        ACCOUNT_ACTIVITY.alert(name, "removed", "Аккаунт удалён из панели")
+        ACCOUNT_ACTIVITY.resolve(name, ["removed", "session", "proxy", "frozen", "other", "config"])
     invalidate_account_profile(acc)
     task = ACCOUNT_PROFILE_TASKS.pop(name, None)
     if task and not task.done():
@@ -2985,11 +2960,8 @@ async def api_events(request):
     identity = request.get(panel_users.IDENTITY)
 
     def stream_access():
-        if identity and identity[0] != PANEL_USER:
-            sessions = request.app[LOGIN_SESSIONS]
-            entry = sessions.get(request.cookies.get(LOGIN_COOKIE))
-            if not entry or entry[0] <= time.monotonic() or entry[1:] != identity:
-                return None
+        if identity and not request.app[panel_auth.AUTH].session(request):
+            return None
         return current_panel_access(request, identity) if identity else panel_users.access(request)
 
     SUBSCRIBERS.add(q)
@@ -3422,16 +3394,6 @@ def lan_ip():
         s.close()
 
 
-def load_password():
-    if PASSWORD_FILE.is_file():
-        p = PASSWORD_FILE.read_text(encoding="utf-8").strip()
-        if p:
-            return p
-    p = secrets.token_urlsafe(9)
-    PASSWORD_FILE.write_text(p, encoding="utf-8")
-    return p
-
-
 SCENARIO_SERVICE = web.AppKey("scenarios", scenarios.Scenarios)
 PROFILE_COPIES = web.AppKey("profile_copies", profile_copy.ProfileCopies)
 
@@ -3643,7 +3605,7 @@ async def stop_http_background(app):
 
 
 async def main():
-    global PANEL_PASSWORD, SESSION_ADMIN, ACCOUNT_FLAGS, PANEL_PREFERENCES, ACCOUNT_ACTIVITY
+    global SESSION_ADMIN, ACCOUNT_FLAGS, PANEL_PREFERENCES, ACCOUNT_ACTIVITY
     print("[START] Скрипт запущен.", flush=True)
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -3659,6 +3621,10 @@ async def main():
     preferences = PANEL_PREFERENCES = panel_settings.PanelSettings(BASE_DIR)
     ACCOUNT_FLAGS = account_flags.AccountFlags(BASE_DIR)
     ACCOUNT_ACTIVITY = account_activity.AccountActivity(BASE_DIR)
+    users = panel_users.PanelUsers(BASE_DIR)
+    login = panel_auth.Login(BASE_DIR, users, lambda key: env_value(key, BASE_DIR),
+                             activity=ACCOUNT_ACTIVITY, status=bot_account_status)
+    ACCOUNT_ACTIVITY.recipients = login.owners
     ACCOUNT_ACTIVITY.prune()
     sort_incoming()
     load_accounts()
@@ -3667,8 +3633,6 @@ async def main():
     else:
         print(f"[1] Загружено аккаунтов: {len(ACCOUNTS)}. Сначала запускаю веб-панель, затем подключаю Telegram.", flush=True)
 
-    PANEL_PASSWORD = load_password()
-    PASSWORD_FILE.chmod(0o600)
     tunnel_token = env_value("CLOUDFLARED_TOKEN", BASE_DIR)
     tunnel_only = bool(tunnel_token) and env_value("CLOUDFLARED_LOCAL_ONLY", BASE_DIR) != "0"
     app = web.Application(middlewares=[cloudflare_tunnel.origin_scheme, auth_mw, error_mw, inbox_mw],
@@ -3682,13 +3646,10 @@ async def main():
                                    history_ready.is_set, lambda: preferences.get()['history_periods_days'])
     app[dashboard.OVERVIEW] = overview
     overview.register(app)
-    app[LOGIN_SESSIONS] = {}
-    app[LOGIN_ATTEMPTS] = {}
     app.router.add_get('/login', login_page)
-    panel_users.PanelUsers(BASE_DIR).register(app)
+    users.register(app)
+    login.register(app)
     app.router.add_get("/api/me", api_me)
-    app.router.add_post('/api/login', login_submit)
-    app.router.add_post('/api/logout', login_logout)
     app.router.add_static('/assets', WEB_DIR / 'assets')
     def new_login_client(*args, **kwargs):
         kwargs.update(preferences.telegram_language_options())
@@ -3880,7 +3841,7 @@ async def main():
         print("    Доступ к панели через опубликованный домен Cloudflare Tunnel.", flush=True)
     else:
         print("    Открывай её по адресу и порту, назначенным в разделе Network/Allocations Pterodactyl.", flush=True)
-    print(f"    Логин: {PANEL_USER}. Пароль хранится в {PASSWORD_FILE.name}", flush=True)
+    print("    Вход через Telegram · /login", flush=True)
     # Start Telegram connections only AFTER the HTTP socket is listening.
     # A slow/unreachable Telegram data centre cannot make the panel unavailable.
     async def connect_initial_and_enable_history():

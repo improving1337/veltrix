@@ -194,8 +194,13 @@ function AccountNotices({query}) {
   </Dialog>
 }
 
+function Entry(){
+  const [login,setLogin]=useState(location.pathname==='/login')
+  return login?<Login enter={()=>{history.replaceState(null,'','/');setLogin(false)}}/>:<App/>
+}
+
 createRoot(document.getElementById('root')).render(
   <LocaleProvider locale="ru-RU" messages={translations}>
-    <ConfirmProvider>{location.pathname==='/login'?<Login/>:<App/>}</ConfirmProvider>
+    <ConfirmProvider><Entry/></ConfirmProvider>
   </LocaleProvider>,
 )

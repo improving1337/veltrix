@@ -1,3 +1,4 @@
+import {Devices} from './devices'
 // The layout and navigation styles are adapted from apps/demo's Classic template.
 import {useEffect,useState} from 'react'
 import {Bell, Bot, ChevronRight, Code2, Download, LayoutDashboard, LogOut, Menu, MessageSquare, Moon, PanelLeftClose, PanelLeftOpen, Search, Settings2, Shield, Snowflake, Sun, UserRound, Users, Wrench, ChartNoAxesCombined, X} from 'lucide-react'
@@ -125,6 +126,7 @@ export function Shell({page,navigate,unread,available,username,children}) {
         <div className="ms-auto flex items-center gap-1">
           <Button variant="ghost" size="icon-sm" onClick={()=>setDark(value=>!value)} aria-label={dark?'Светлая тема':'Тёмная тема'}>{dark?<Sun/>:<Moon/>}</Button>
           {available.includes('messages')&&<Button variant="ghost" size="icon-sm" onClick={()=>go('messages')} aria-label="Входящие" className="relative"><Bell/>{unread>0&&<i className="absolute end-0 top-0 size-2 rounded-full bg-primary"/>}</Button>}
+          <Devices/>
           <Button variant="ghost" onClick={logout} aria-label="Выйти" className="ms-2"><Avatar name={username} size="sm"/><LogOut className="hidden sm:block"/></Button>
         </div>
       </header>

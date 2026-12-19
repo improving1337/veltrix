@@ -7,7 +7,7 @@ export async function api(path, {method = 'GET', data, body, signal} = {}) {
     body = JSON.stringify(data)
   }
   const response = await fetch(path, {method, headers, body, signal})
-  if (response.status === 401 && path !== '/api/login') {
+  if (response.status === 401) {
     location.replace('/login')
     throw new Error('Войдите в панель')
   }

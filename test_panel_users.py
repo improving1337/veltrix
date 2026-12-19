@@ -1,7 +1,7 @@
 import tempfile
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from test_panel_auth import approve, install_auth
 
 from aiohttp import CookieJar, web
 from aiohttp.test_utils import TestClient, TestServer
@@ -19,11 +19,8 @@ class OperatorsTests(unittest.IsolatedAsyncioTestCase):
         self.users = panel_users.PanelUsers(directory.name)
         self.preferences = panel_settings.PanelSettings(directory.name)
         app = web.Application(middlewares=[main.auth_mw, main.error_mw])
-        app[main.LOGIN_SESSIONS] = {}
-        app[main.LOGIN_ATTEMPTS] = {}
         self.users.register(app)
-        app.router.add_post("/api/login", main.login_submit)
-        app.router.add_post("/api/logout", main.login_logout)
+        self.auth = install_auth(app,directory.name,self.users)
         app.router.add_get("/api/me", main.api_me)
         app.router.add_get("/api/panel-settings", self.preferences.read)
         app.router.add_post("/api/panel-settings", self.preferences.update)
@@ -47,22 +44,18 @@ class OperatorsTests(unittest.IsolatedAsyncioTestCase):
         hub.order = list(hub.monitors)
         app["automatic_hub"] = hub
         app.router.add_get("/api/automatic", hub.get)
-        patcher = patch.object(main, "PANEL_PASSWORD", "owner-password")
-        patcher.start()
-        self.addCleanup(patcher.stop)
         self.admin = TestClient(TestServer(app), cookie_jar=CookieJar(unsafe=True), headers={"X-Panel": "1"})
         await self.admin.start_server()
         self.addAsyncCleanup(self.admin.close)
-        self.assertEqual((await self.admin.post("/api/login", json={"username": "admin", "password": "owner-password"})).status, 200)
+        await approve(self.admin,self.auth,"admin","1")
         self.member = TestClient(self.admin.server, cookie_jar=CookieJar(unsafe=True), headers={"X-Panel": "1"})
         self.addAsyncCleanup(self.member.close)
 
     async def login(self):
-        response = await self.member.post("/api/login", json={"username": "Reader", "password": "member-123"})
-        self.assertEqual(response.status, 200)
+        await approve(self.member,self.auth,"Reader","2")
 
     async def create(self, **overrides):
-        payload = {"username": "Reader", "password": "member-123",
+        payload = {"username": "Reader", "telegram_id": "2",
                    "tabs": ["overview", "orders", "automatic", "messages", "cs3bet", "upload"],
                    "permissions": ["overview.view", "orders.views.create", "automatic.view", "automatic.control",
                                    "messages.view", "cs3bet.view", "upload.settings"],
@@ -102,7 +95,7 @@ class OperatorsTests(unittest.IsolatedAsyncioTestCase):
     async def test_revocation_and_recreated_username_do_not_keep_old_privileges(self):
         payload = await self.create()
         await self.login()
-        patched = await self.admin.patch("/api/users/reader", json={**payload, "password": "", "permissions": []})
+        patched = await self.admin.patch("/api/users/reader", json={**payload, "permissions": []})
         self.assertEqual(patched.status, 200)
         self.assertEqual((await self.member.get("/api/overview")).status, 403)
         rows = await (await self.admin.get("/api/users")).json()
@@ -110,4 +103,17 @@ class OperatorsTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("member-123", self.users.path.read_text())
         self.assertEqual((await self.admin.delete("/api/users/reader")).status, 200)
         await self.create()
+        self.assertEqual((await self.member.get("/api/me")).status, 401)
+
+    async def test_telegram_id_change_revokes_session_and_preserves_role_boundary(self):
+        payload = await self.create()
+        await self.login()
+        self.assertEqual((await self.member.get("/api/devices")).status, 200)
+        self.assertEqual(await self.auth.handle("2", "pause"), "Нет прав")
+        sessions = await (await self.admin.get("/api/devices")).json()
+        owner_id = sessions["items"][0]["id"]
+        await self.member.post("/api/devices", json={"id": owner_id})
+        self.assertEqual((await self.admin.get("/api/me")).status, 200)
+        changed = await self.admin.patch("/api/users/reader", json={**payload, "telegram_id": "5"})
+        self.assertEqual(changed.status, 200)
         self.assertEqual((await self.member.get("/api/me")).status, 401)

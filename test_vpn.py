@@ -1,10 +1,11 @@
+from test_panel_auth import owner_headers
 import tempfile
 import unittest
 import smtplib
 import socket
 import json
 import stat
-from base64 import b64encode, urlsafe_b64decode
+from base64 import urlsafe_b64decode
 from email import policy
 from email.parser import BytesParser
 from pathlib import Path
@@ -101,27 +102,26 @@ class VpnTests(unittest.IsolatedAsyncioTestCase):
         service = self.make_service()
         app = web.Application(middlewares=[main.auth_mw])
         service.register(app)
-        headers = {'Authorization': 'Basic ' + b64encode(f'{main.PANEL_USER}:test'.encode()).decode(), 'X-Panel': '1'}
-        with patch.object(main, 'PANEL_PASSWORD', 'test'):
-            async with TestClient(TestServer(app)) as http:
-                self.assertEqual((await http.get('/api/vpn')).status, 401)
-                response = await http.post('/api/vpn/issue', headers=headers)
-                self.assertEqual(response.status, 200)
-                result = await response.json()
-                self.assertEqual(result['url'], URL)
-                self.assertEqual([call.args[0] for call in self.sleep.await_args_list], [1, 5, 5, 5])
-                self.assertIsInstance(self.telegram.commands[0], functions.channels.JoinChannelRequest)
-                self.assertEqual(self.telegram.commands[1], '/start')
-                self.assertEqual(self.telegram.clicks, ['⭐ Ваша подписка', 'Получить пробный доступ', 'Получить доступ'])
-                self.assertEqual((await http.post('/api/vpn/issue', headers=headers)).status, 400)
-                response = await http.post('/api/vpn/email', headers=headers, json={
-                    'recipient': 'user+vpn@example.org', 'receipt': result['receipt'], 'url': 'https://example.org'})
-                self.assertEqual(response.status, 200)
-                self.assertEqual(self.mail_args, [(self.root, 'user+vpn@example.org', URL)])
-                snapshot = await (await http.get('/api/vpn', headers=headers)).json()
-                self.assertNotIn(result['receipt'], str(snapshot))
-                self.assertNotIn(URL, str(snapshot))
-                self.assertEqual(snapshot['records'][0]['remaining'], 31 * vpn.DAYS)
+        headers = owner_headers(app)
+        async with TestClient(TestServer(app)) as http:
+            self.assertEqual((await http.get('/api/vpn')).status, 401)
+            response = await http.post('/api/vpn/issue', headers=headers)
+            self.assertEqual(response.status, 200)
+            result = await response.json()
+            self.assertEqual(result['url'], URL)
+            self.assertEqual([call.args[0] for call in self.sleep.await_args_list], [1, 5, 5, 5])
+            self.assertIsInstance(self.telegram.commands[0], functions.channels.JoinChannelRequest)
+            self.assertEqual(self.telegram.commands[1], '/start')
+            self.assertEqual(self.telegram.clicks, ['⭐ Ваша подписка', 'Получить пробный доступ', 'Получить доступ'])
+            self.assertEqual((await http.post('/api/vpn/issue', headers=headers)).status, 400)
+            response = await http.post('/api/vpn/email', headers=headers, json={
+                'recipient': 'user+vpn@example.org', 'receipt': result['receipt'], 'url': 'https://example.org'})
+            self.assertEqual(response.status, 200)
+            self.assertEqual(self.mail_args, [(self.root, 'user+vpn@example.org', URL)])
+            snapshot = await (await http.get('/api/vpn', headers=headers)).json()
+            self.assertNotIn(result['receipt'], str(snapshot))
+            self.assertNotIn(URL, str(snapshot))
+            self.assertEqual(snapshot['records'][0]['remaining'], 31 * vpn.DAYS)
 
     async def test_pending_link_can_be_recovered_after_restart_without_repeating_click(self):
         self.telegram.ready_after = 4
@@ -138,11 +138,11 @@ class VpnTests(unittest.IsolatedAsyncioTestCase):
         service.put('123', {'receipt': 'vpn-id', 'url': URL, 'issued_at': self.now})
         app = web.Application(middlewares=[main.auth_mw])
         service.register(app)
-        headers = {'Authorization': 'Basic ' + b64encode(f'{main.PANEL_USER}:test'.encode()).decode(), 'X-Panel': '1'}
+        headers = owner_headers(app)
         endpoint = '/api/vpn/gmail-settings'
         settings = {'transport': 'api', 'email': 'sender@gmail.com', 'client_id': 'test-client-id',
                     'client_secret': 'test-client-secret', 'refresh_token': 'test-refresh-token'}
-        with (patch.object(main, 'PANEL_PASSWORD', 'test'), patch('vpn.send_gmail_api') as send,
+        with (patch('vpn.send_gmail_api') as send,
               patch('vpn.send_gmail') as smtp):
             async with TestClient(TestServer(app)) as http:
                 self.assertEqual((await http.get(endpoint)).status, 401)

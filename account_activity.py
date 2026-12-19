@@ -8,7 +8,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from telethon import TelegramClient
-from telethon.errors import MultiError, RPCError
+from telethon.errors import AuthKeyNotFound, MultiError, RPCError
 from telethon.tl.functions.messages import GetMessagesViewsRequest
 
 MOSCOW = ZoneInfo("Europe/Moscow")
@@ -22,6 +22,7 @@ SESSION_ERRORS = {
     "AuthKeyUnregisteredError", "SessionRevokedError", "SessionExpiredError",
     "AuthKeyDuplicatedError", "AuthKeyInvalidError", "AuthKeyNotFound",
 }
+ACCOUNT_LOSS_ERRORS = {"UserDeactivatedBanError", "UserDeactivatedError", "PhoneNumberBannedError"}
 FREEZE_ERRORS = {"FrozenMethodInvalidError", "FrozenParticipantMissingError"}
 
 
@@ -51,8 +52,17 @@ class AccountActivity:
                 id INTEGER PRIMARY KEY AUTOINCREMENT, account TEXT, kind TEXT,
                 active INTEGER DEFAULT 1, acknowledged INTEGER DEFAULT 0
             );
+            CREATE TABLE IF NOT EXISTS account_alerts (
+                id INTEGER PRIMARY KEY, account TEXT, kind TEXT, reason TEXT, created INTEGER,
+                active INTEGER NOT NULL DEFAULT 1
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS current_alert ON account_alerts(account,kind) WHERE active=1;
+            CREATE TABLE IF NOT EXISTS alert_delivery (
+                alert INTEGER, recipient TEXT, retry_at INTEGER DEFAULT 0, PRIMARY KEY(alert,recipient)
+            );
             CREATE UNIQUE INDEX IF NOT EXISTS current_issue ON issues(account, kind) WHERE active = 1;
         """)
+        self.recipients = set()
         self.pending = Counter()
         self.actions = defaultdict(lambda: deque(maxlen=20))
 
@@ -203,12 +213,48 @@ class AccountActivity:
                 metrics[metric] += count
         return {"counts": dict(metrics), "start": start, "end": end.isoformat()}
 
-    def issue(self, name, kind):
+    def alert(self, name, kind, reason):
+        """One alert per incident. Acknowledging a web notice never removes a pending bot delivery."""
+        if not self.recipients:
+            return
+        with self.db:
+            if kind == "session" and reason not in ("Требуется повторный вход", "Сессия не авторизована. Требуется повторный вход"):
+                # A precise new cause (e.g. a ban after a missing file) deserves its own alert.
+                self.db.execute("UPDATE account_alerts SET active=0 WHERE account=? AND kind=? AND active=1 AND reason!=?",
+                                (name, kind, reason))
+            row = self.db.execute(
+                "INSERT OR IGNORE INTO account_alerts(account,kind,reason,created) VALUES(?,?,?,?)",
+                (name, kind, reason, int(time.time())))
+            if row.rowcount:
+                self.db.executemany("INSERT INTO alert_delivery(alert,recipient) VALUES(?,?)",
+                                    [(row.lastrowid, uid) for uid in self.recipients])
+
+    def pending_alerts(self, uid):
+        return self.db.execute("""
+            SELECT a.id, a.account, a.kind, a.reason, a.created, a.active FROM account_alerts a
+            JOIN alert_delivery d ON d.alert=a.id WHERE d.recipient=? AND d.retry_at<=?
+            ORDER BY a.id LIMIT 8
+        """, (uid, time.time())).fetchall()
+
+    def delivered(self, uid, rows, success):
+        with self.db:
+            self.db.executemany(
+                "DELETE FROM alert_delivery WHERE alert=? AND recipient=?" if success else
+                "UPDATE alert_delivery SET retry_at=unixepoch()+60 WHERE alert=? AND recipient=?",
+                [(row[0], uid) for row in rows])
+            self.db.execute("DELETE FROM account_alerts WHERE active=0 AND id NOT IN (SELECT alert FROM alert_delivery)")
+
+    def issue(self, name, kind, reason=None):
         with self.db:
             self.db.execute("INSERT OR IGNORE INTO issues(account, kind) VALUES (?, ?)", (name, kind))
 
+        self.alert(name, kind, reason or {"session": "Требуется повторный вход", "frozen": "Аккаунт заморожен",
+                                         "proxy": "Прокси недоступен"}.get(kind, kind))
+
     def resolve(self, name, kinds):
         with self.db:
+            self.db.executemany("UPDATE account_alerts SET active=0 WHERE account=? AND kind=? AND active=1",
+                                [(name, kind) for kind in kinds])
             self.db.executemany("UPDATE issues SET active = 0 WHERE account = ? AND kind = ? AND active = 1",
                                 [(name, kind) for kind in kinds])
 
@@ -223,6 +269,9 @@ class AccountActivity:
     def prune(self):
         cutoff = (datetime.now(MOSCOW).date() - timedelta(days=90)).isoformat()
         with self.db:
+            self.db.execute("DELETE FROM alert_delivery WHERE alert IN (SELECT id FROM account_alerts WHERE created<?)",
+                            (time.time()-7*86400,))
+            self.db.execute("DELETE FROM account_alerts WHERE active=0 AND id NOT IN (SELECT alert FROM alert_delivery)")
             self.db.execute("DELETE FROM activity WHERE day < ?", (cutoff,))
             self.db.execute("DELETE FROM issues WHERE active = 0 AND acknowledged = 1")
 
@@ -252,7 +301,7 @@ class TrackedTelegramClient(TelegramClient):
                     activity.count(self.account_name, actions=1)
                     activity.remember(self.activity_identity, item)
             raise
-        except (RPCError, OSError, TimeoutError) as exc:
+        except (RPCError, AuthKeyNotFound, OSError, TimeoutError) as exc:
             self.record_error(activity, exc)
             raise
         else:
@@ -270,5 +319,5 @@ class TrackedTelegramClient(TelegramClient):
         limited = error.startswith(("Flood", "PeerFlood", "SlowMode", "Frozen", "ChatWriteForbidden",
                                     "UserBannedInChannel"))
         activity.count(self.account_name, errors=1, restrictions=int(limited))
-        if self.issue_handler and error in SESSION_ERRORS | FREEZE_ERRORS:
+        if self.issue_handler and error in SESSION_ERRORS | FREEZE_ERRORS | ACCOUNT_LOSS_ERRORS:
             self.issue_handler(self.account_name, error)

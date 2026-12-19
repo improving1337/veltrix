@@ -1,72 +1,102 @@
-// Split layout and gradient panel adapted from Dashral Classic's auth pages.
-import {useEffect,useState} from 'react'
-import {Activity, Bot, Check, Moon, Sun} from 'lucide-react'
+import {useEffect,useRef,useState} from 'react'
+import {KeyRound,Send,ShieldCheck} from 'lucide-react'
 import {Button} from '@dashral/ui/components/button'
-import {Card} from '@dashral/ui/components/card'
 import {Input} from '@dashral/ui/components/input'
-import {Sparkline} from '@dashral/ui/components/sparkline'
-import {post,useAction} from './api'
+import {post} from './api'
 import {Logo} from './shell'
-import {Problem} from './ui'
 
-function LoginPanel() {
-  return <aside aria-label="О панели Veltrix"
-    className="veltrix-auth-panel relative isolate hidden flex-col justify-between gap-12 overflow-hidden border-s p-12 lg:flex">
-    <div aria-hidden className="veltrix-auth-grid absolute inset-0 -z-10"/>
-    <ul className="grid gap-3 text-sm">
-      {['Управление аккаунтами Telegram','Мониторинг каналов и публикаций','Графики и история выполнения'].map(title=>
-        <li key={title} className="flex items-center gap-3">
-          <span className="grid size-5 place-items-center rounded-full bg-primary/15 text-primary-text"><Check className="size-3"/></span>{title}
-        </li>)}
-    </ul>
-    <div aria-hidden className="relative mx-auto w-full max-w-sm">
-      <div className="rounded-2xl border bg-card/80 p-5 text-card-foreground shadow-lg backdrop-blur-sm">
-        <div className="flex items-center gap-2 text-xs text-muted-foreground"><Activity className="size-4"/>Overview</div>
-        <p className="mt-1 text-2xl font-semibold tracking-tight">Мои аккаунты</p>
-        <Sparkline data={[25,25,30,30,33,36,36,39,40,42,48]} variant="area" showLast className="mt-3 h-16 text-primary"/>
-      </div>
-      <div className="absolute -end-6 -bottom-6 flex items-center gap-2.5 rounded-xl border bg-card px-3 py-2 text-xs text-card-foreground shadow-lg">
-        <span className="grid size-7 place-items-center rounded-lg bg-primary/15 text-primary-text"><Bot className="size-3.5"/></span>Автопилот
-      </div>
-    </div>
-    <p className="text-2xl font-medium tracking-tight">Veltrix</p>
-  </aside>
-}
-
-export function Login() {
-  const [dark,setDark]=useState(()=>localStorage.getItem('veltrix.color')!=='light')
-  const action=useAction()
-  useEffect(()=>{
-    document.documentElement.classList.toggle('dark',dark)
-    localStorage.setItem('veltrix.color',dark?'dark':'light')
-  },[dark])
-  function submit(event) {
-    event.preventDefault()
-    const data=Object.fromEntries(new FormData(event.currentTarget))
-    action.run(async()=>{await post('/api/login',data);location.replace('/')})
+const closed={denied:'Вход отклонён',expired:'Время истекло',cancelled:'Заявка отменена',consumed:'Заявка уже использована'}
+export function Login({enter}){
+  const [name,setName]=useState('admin')
+  const [ticket,setTicket]=useState(null)
+  const [delivered,setDelivered]=useState(false)
+  const [left,setLeft]=useState(300)
+  const [digits,setDigits]=useState(Array(5).fill(''))
+  const [error,setError]=useState('')
+  const [busy,setBusy]=useState(false)
+  const cells=useRef([])
+  const queue=useRef(Promise.resolve())
+  const active=useRef(null)
+  async function start(telegram){
+    if(busy)return
+    const popup=telegram?window.open('about:blank','_blank'):null
+    if(popup)popup.opener=null
+    setBusy(true);setError('')
+    try{
+      const data=await post('/api/auth/start',{username:name})
+      if(!data.id)throw Error(data.error)
+      active.current=data.id
+      setTicket(data);setDelivered(false);setLeft(data.left);setDigits(Array(5).fill(''))
+      if(popup)popup.location.replace(data.link)
+    }catch(e){popup?.close();setError(e.message)}
+    finally{setBusy(false)}
   }
-  return <div className="grid min-h-svh lg:grid-cols-2">
-    <div className="flex min-h-svh flex-col">
-      <header className="flex h-16 items-center justify-between px-4 md:px-6">
-        <a href="/" className="flex items-center gap-2.5 font-semibold"><Logo/>Veltrix</a>
-        <Button variant="ghost" size="icon-sm" onClick={()=>setDark(value=>!value)} aria-label={dark?'Светлая тема':'Тёмная тема'}>
-          {dark?<Sun/>:<Moon/>}
-        </Button>
-      </header>
-      <main className="flex flex-1 items-center justify-center px-4 pb-16">
-        <div className="w-full max-w-sm *:data-[slot=card]:border-transparent *:data-[slot=card]:bg-transparent *:data-[slot=card]:shadow-none">
-          <Card title="Вход в панель" description="Войдите с учётной записью Veltrix."
-            classNames={{header:'text-center',title:'text-xl',body:'space-y-5'}}>
-            <form className="space-y-4" onSubmit={submit}>
-              <Input name="username" label="Логин" autoComplete="username" required autoFocus/>
-              <Input name="password" label="Пароль" type="password" autoComplete="current-password" required/>
-              <Problem message={action.error}/>
-              <Button type="submit" className="w-full" disabled={action.busy}>{action.busy?'Вход…':'Войти'}</Button>
-            </form>
-          </Card>
-        </div>
-      </main>
-    </div>
-    <LoginPanel/>
-  </div>
+  function update(action,code){
+    const id=ticket.id
+    queue.current=queue.current.then(async()=>{
+      if(active.current!==id)return
+      try{
+        const data=await post('/api/auth/'+action,{id,code})
+        if(data.ok){active.current=null;enter();return}
+        if(data.state in closed){
+          active.current=null;setTicket(null);setError(data.error||closed[data.state]);return
+        }
+        if(data.delivered)setDelivered(true)
+        if(data.left!=null)setLeft(data.left)
+        if(data.error){
+          setError(data.error);setDigits(Array(5).fill(''));cells.current[0]?.focus()
+        }
+      }catch(e){setError(e.message)}
+    })
+  }
+  useEffect(()=>{
+    if(!ticket)return
+    let stopped=false
+    const tick=setInterval(()=>setLeft(n=>Math.max(0,n-1)),1000)
+    let timer
+    function poll(){
+      if(stopped)return
+      update('poll')
+      queue.current.finally(()=>{if(!stopped)timer=setTimeout(poll,1500)})
+    }
+    poll()
+    return ()=>{stopped=true;clearTimeout(timer);clearInterval(tick)}
+  },[ticket])
+  function fill(i,value){
+    const clean=value.replace(/\D/g,'').slice(0,5)
+    if(clean.length===5)i=0
+    const next=[...digits]
+    next[i]=''
+    for(let n=0;n<clean.length&&i+n<5;n++)next[i+n]=clean[n]
+    setDigits(next);setError('')
+    if(clean)cells.current[Math.min(i+clean.length,4)]?.focus()
+    if(next.every(Boolean))update('verify',next.join(''))
+  }
+  return <main className="grid min-h-dvh place-items-center bg-background px-5 py-10" style={{backgroundImage:'radial-gradient(ellipse at 50% 0%, #508cff19, transparent 62%)'}}>
+    <section className="w-full max-w-sm">
+      <div className="mb-9 flex items-center justify-center gap-2 text-xl font-semibold"><Logo/>Veltrix</div>
+      <div key={ticket?.id||'start'} className="animate-in fade-in slide-in-from-bottom-2 duration-300 grid gap-5 rounded-3xl border border-divider bg-background p-6 shadow-sm sm:p-8">
+        <h1 className="text-xl font-semibold">{ticket?'Ожидание подтверждения':'Вход в панель'}</h1>
+        {ticket?<>
+          <p className="text-sm text-muted-foreground">{delivered?'Заявка отправлена в Telegram. Подтвердите вход в боте или введите полученный код.':'Ожидаем доставку. Если сообщения нет, откройте бота и нажмите «Запустить». Проверьте имя пользователя.'}</p>
+          <div className="flex justify-between gap-2">{digits.map((v,i)=><input key={i} ref={el=>cells.current[i]=el}
+            aria-label={'Цифра '+(i+1)} autoFocus={!i} autoComplete={i?'off':'one-time-code'} inputMode="numeric"
+            className="h-14 min-w-0 flex-1 rounded-xl border border-divider bg-transparent text-center text-2xl tabular-nums transition focus:border-primary focus:outline-none focus:ring-2 focus:ring-primary/20"
+            value={v} onFocus={e=>e.target.select()} onPaste={e=>{e.preventDefault();fill(i,e.clipboardData.getData('text'))}}
+            onKeyDown={e=>{if(e.key==='Backspace'&&!v&&i)cells.current[i-1].focus()}}
+            onChange={e=>fill(i,e.target.value)}/>)}</div>
+          <div className="flex justify-between text-xs tabular-nums text-muted-foreground"><span>Устройство {ticket.device}</span><span>Осталось {new Date(left*1000).toISOString().slice(14,19)}</span></div>
+          <a className="text-center text-sm font-medium text-primary" href={ticket.link} target="_blank" rel="noreferrer">Открыть Telegram ↗</a>
+          <Button variant="outline" onClick={()=>update('cancel')}>Отменить заявку</Button>
+        </>:<form className="grid gap-3" onSubmit={e=>{e.preventDefault();start(false)}}>
+          <Input label="Пользователь панели" autoComplete="username" required value={name} onChange={e=>setName(e.target.value)}/>
+          <Button type="submit" disabled={busy}><KeyRound/>Войти по коду</Button>
+          <Button type="button" disabled={busy} variant="outline" onClick={()=>start(true)}><Send/>Войти через Telegram</Button>
+          <p className="text-sm text-muted-foreground">Администратор также может разрешить вход кнопкой в боте.</p>
+        </form>}
+        {error&&<p role="alert" className="text-sm text-red-500">{error}</p>}
+      </div>
+      <p className="mt-6 flex items-start justify-center gap-2 text-xs text-muted-foreground"><ShieldCheck size={16}/>Используйте только код Veltrix.<br/>Код входа в Telegram здесь не нужен.</p>
+    </section>
+  </main>
 }
