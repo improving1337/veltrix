@@ -33,7 +33,12 @@ export function UsersPage(){
           <div><b>{user.username}</b><p className="text-muted-foreground">{user.telegram_id?'Telegram ID '+user.telegram_id:'Нужно привязать Telegram'} · {user.tabs.length} вкладок · {user.permissions.length} прав</p></div>
           <FormActions>
             {user.telegram_id&&<Button size="sm" variant="outline" onClick={()=>action.run(async()=>{
-              await navigator.clipboard.writeText(location.origin+'/login#user='+encodeURIComponent(user.username))
+              const link=location.origin+'/login#user='+encodeURIComponent(user.username)
+              if(!navigator.clipboard?.writeText){
+                window.prompt('Скопируйте ссылку входа',link)
+                return
+              }
+              await navigator.clipboard.writeText(link)
               setCopied(user.username)
             })}>{copied===user.username?'Ссылка скопирована':'Скопировать ссылку входа'}</Button>}
             <Button size="sm" variant="outline" onClick={()=>setEditing(user)}>Редактировать права</Button>

@@ -1,10 +1,10 @@
 import tempfile
 import unittest
 from types import SimpleNamespace
-from test_panel_auth import approve, install_auth
+from test_panel_auth import approve, install_auth, SignedClient
 
-from aiohttp import CookieJar, web
-from aiohttp.test_utils import TestClient, TestServer
+from aiohttp import web
+from aiohttp.test_utils import TestServer
 
 import main
 import panel_settings
@@ -44,11 +44,11 @@ class OperatorsTests(unittest.IsolatedAsyncioTestCase):
         hub.order = list(hub.monitors)
         app["automatic_hub"] = hub
         app.router.add_get("/api/automatic", hub.get)
-        self.admin = TestClient(TestServer(app), cookie_jar=CookieJar(unsafe=True), headers={"X-Panel": "1"})
+        self.admin = SignedClient(TestServer(app), headers={"X-Panel": "1"})
         await self.admin.start_server()
         self.addAsyncCleanup(self.admin.close)
         await approve(self.admin,self.auth,"admin","1")
-        self.member = TestClient(self.admin.server, cookie_jar=CookieJar(unsafe=True), headers={"X-Panel": "1"})
+        self.member = SignedClient(self.admin.server, headers={"X-Panel": "1"})
         self.addAsyncCleanup(self.member.close)
 
     async def login(self):

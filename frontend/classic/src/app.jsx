@@ -1,3 +1,4 @@
+import {session,subscribe} from './signed'
 import '@fontsource/inter/cyrillic-400.css'
 import '@fontsource/inter/cyrillic-500.css'
 import '@fontsource/inter/cyrillic-600.css'
@@ -69,18 +70,16 @@ function App() {
   },[])
   useEffect(()=>{
     if(!hasStream)return
-    const stream=new EventSource('/api/events')
     let timer
-    stream.onmessage=event=>{
+    const close=subscribe(reloadInbox,raw=>{
       let data
-      try{data=JSON.parse(event.data)}catch{return}
+      try{data=JSON.parse(raw)}catch{return}
       if(!data||typeof data!=='object')return
       window.dispatchEvent(new CustomEvent('veltrix:event',{detail:data}))
       if(data.type==='settings'){reloadPreferences();viewer.reload()}
       if(data.card||data.type==='read'||data.type==='settings'){clearTimeout(timer);timer=setTimeout(reloadInbox,350)}
-    }
-    stream.onopen=reloadInbox
-    return ()=>{clearTimeout(timer);stream.close()}
+    })
+    return ()=>{clearTimeout(timer);close()}
   },[hasStream,reloadInbox,reloadPreferences,viewer.reload])
   function navigate(id,params={}) {
     if(!Object.hasOwn(labels,id))return
@@ -195,7 +194,7 @@ function AccountNotices({query}) {
 }
 
 function Entry(){
-  const [login,setLogin]=useState(location.pathname==='/login')
+  const [login,setLogin]=useState(location.pathname==='/login'||!session())
   return login?<Login enter={()=>{history.replaceState(null,'','/');setLogin(false)}}/>:<App/>
 }
 

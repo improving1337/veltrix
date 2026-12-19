@@ -1,3 +1,4 @@
+import {PrivateImage} from './media'
 import {useCan} from './access'
 import {useEffect,useMemo,useState} from 'react'
 import {createPortal} from 'react-dom'
@@ -572,7 +573,7 @@ function ProfileMedia({base,reload}) {
         <Problem message={photos.error||action.error}/>
         {photos.data&&<div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
           {photos.data.photos.map(photo=><figure key={photo.id} className="overflow-hidden rounded-lg border border-divider">
-            <img src={base+'/profile-photos/'+photo.id+'/image'} alt="Аватарка Telegram" className="aspect-square w-full object-cover" loading="lazy"/>
+            <PrivateImage src={base+'/profile-photos/'+photo.id+'/image'} alt="Аватарка Telegram" className="aspect-square w-full object-cover" loading="lazy"/>
             <figcaption className="flex items-center justify-between gap-1 p-2 text-xs"><span>{moscow(photo.date,{dateStyle:'short'})}</span>
               {editable&&<Button size="icon-sm" variant="ghost" color="destructive" aria-label="Удалить фото" disabled={action.busy} onClick={()=>action.run(async()=>{
                 if(await confirm({title:'Удалить аватарку из Telegram?',danger:true})){await del(base+'/profile-photos/'+photo.id);await photos.reload();reload()}
@@ -674,7 +675,7 @@ function ProfileCopy({base,settings,reload}) {
         <Button disabled={action.busy} onClick={()=>action.run(async()=>{await post(profileDraft);setDraft(null);job.reload();reload()})}>Да, применить</Button></>}>
       {draft&&<div className="grid gap-3">
         {Object.entries(draft.values||{}).map(([field,value])=><div key={field} className="flex justify-between gap-2 border-b border-divider pb-2 text-sm"><span>{copyFields[field]||field}</span><span>{String(value)}</span></div>)}
-        <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">{(draft.delays||[]).map((delay,i)=><figure key={i}><img className="aspect-square w-full rounded-lg object-cover" src={profileDraft+'/photos/'+i} alt={'Аватарка '+(i+1)}/><figcaption className="text-xs text-muted-foreground">Через {(delay/86400).toFixed(2)} дн.</figcaption></figure>)}</div>
+        <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">{(draft.delays||[]).map((delay,i)=><figure key={i}><PrivateImage className="aspect-square w-full rounded-lg object-cover" src={profileDraft+'/photos/'+i} alt={'Аватарка '+(i+1)}/><figcaption className="text-xs text-muted-foreground">Через {(delay/86400).toFixed(2)} дн.</figcaption></figure>)}</div>
         <Problem message={action.error}/>
       </div>}
     </Dialog>

@@ -12,14 +12,18 @@ from datetime import datetime
 from html import escape
 from pathlib import Path
 
+from Cryptodome.Hash import SHA256
+from Cryptodome.PublicKey import ECC
+from Cryptodome.Signature import DSS
+
 import aiohttp
 from aiohttp import web
 
 import panel_users
 
 AUTH = web.AppKey("telegram_auth")
-DEVICE = "__Host-veltrix_device"
-SESSION = "__Host-veltrix_session"
+DEVICE = "X-Veltrix-Key"
+SESSION = "X-Veltrix-Session"
 LIFE = 90 * 86400
 PUBLIC = {"/api/auth/" + action for action in ("start", "poll", "verify", "cancel")}
 LABELS = dict(
@@ -79,10 +83,6 @@ def reply(**data):
     return web.json_response(data, headers={"Cache-Control": "no-store"})
 
 
-def cookie(response, key, value, age=LIFE):
-    response.set_cookie(key, value, secure=True, httponly=True, samesite="Strict", path="/", max_age=age)
-
-
 def button(text, data):
     return {"text": text, "callback_data": data}
 
@@ -113,6 +113,7 @@ class Login:
         self.db.executescript("""
         PRAGMA journal_mode=WAL;
         PRAGMA secure_delete=ON;
+        CREATE TABLE IF NOT EXISTS signed_requests(nonce TEXT PRIMARY KEY, expires INTEGER);
         CREATE TABLE IF NOT EXISTS update_receipt(uid TEXT PRIMARY KEY, message INTEGER, target TEXT);
         CREATE TABLE IF NOT EXISTS config(k TEXT PRIMARY KEY, v INTEGER);
         CREATE TABLE IF NOT EXISTS requests(id TEXT PRIMARY KEY, name TEXT, rev TEXT, device TEXT,
@@ -129,6 +130,11 @@ class Login:
                 "INSERT OR IGNORE INTO config VALUES(?,?)",
                 (key, max(1, int(env("PANEL_LOGIN_" + key.upper()) or default)) if default else 0),
             )
+        # Legacy cookie sessions cannot prove possession of a signing key.
+        if not self.one("SELECT 1 FROM config WHERE k='signed_login'"):
+            with self.db:
+                self.sql("DELETE FROM sessions")
+                self.sql("INSERT INTO config VALUES('signed_login',1)")
         self.tasks = set()
 
     def one(self, query, *args):
@@ -202,12 +208,46 @@ class Login:
                 self.change(row, "denied")
         return self.record(row["id"])
 
+    async def verify(self, request):
+        """Require a fresh P-256 signature over the exact request, including uploaded bytes."""
+        headers = request.headers
+        public = headers.get(DEVICE, "")
+        token = headers.get(SESSION, "")
+        nonce = headers.get("X-Veltrix-Nonce", "")
+        signature = headers.get("X-Veltrix-Signature", "")
+        if not (re.fullmatch(r"04[0-9a-f]{128}", public)
+                and re.fullmatch(r"[0-9a-f]{128}", signature)
+                and re.fullmatch(r"[0-9]{10}-[0-9a-f]{32}", nonce)
+                and re.fullmatch(r"[A-Za-z0-9_-]{0,64}", token)):
+            return False
+        issued = int(nonce[:10])
+        if abs(time.time() - issued) > 120:
+            raise web.HTTPForbidden(text="Проверьте дату и время на устройстве.")
+        if request.path in PUBLIC and (request.content_length or 0) > 1024:
+            raise web.HTTPRequestEntityTooLarge(max_size=1024, actual_size=request.content_length)
+        body = await request.read()
+        if request.content_type.startswith("multipart/"):
+            # aiohttp's multipart parser reads the stream, not the cached request body.
+            request.content.unread_data(body)
+        fields = ("veltrix-v1", public, token, nonce, request.method, request.raw_path,
+                  headers.get("Content-Type", ""), hashlib.sha256(body).hexdigest())
+        try:
+            key = ECC.import_key(bytes.fromhex(public), curve_name="P-256")
+            DSS.new(key, "fips-186-3").verify(SHA256.new("\n".join(fields).encode()), bytes.fromhex(signature))
+        except (ValueError, TypeError):
+            return False
+        if abs(time.time() - issued) > 120:
+            return False
+        # Persist the replay guard across panel restarts.
+        inserted = self.sql("INSERT OR IGNORE INTO signed_requests VALUES(?, ?)", (nonce, issued + 121))
+        return inserted.rowcount == 1
+
     def session(self, request):
         row = self.one(
             """SELECT r.*,s.started,s.seen FROM sessions s JOIN requests r USING(id)
             WHERE token=? AND device=? AND started>?""",
-            digest(request.cookies.get(SESSION, "")),
-            digest(request.cookies.get(DEVICE, "")),
+            digest(request.headers.get(SESSION, "")),
+            digest(request.headers.get(DEVICE, "")),
             time.time() - LIFE,
         )
         if not row or not self.valid(row, row["actor"]):
@@ -244,7 +284,7 @@ class Login:
             ):
                 self.sql("DELETE FROM sessions WHERE id=?", (row["id"],))
                 if row["id"] == current["id"]:
-                    cookie(response, SESSION, "", 0)
+                    response = reply(ok=True, signed_out=True)
         if request.method == "POST":
             return response
         return reply(
@@ -262,12 +302,7 @@ class Login:
             return reply(error="Бот входа пока недоступен. Обратитесь к администратору.")
         rev, ids = self.recipients(name)
         now = int(time.time())
-        key = request.cookies.get(DEVICE)
-        if not key:
-            # Verify the WebView actually returns the HttpOnly cookie before issuing an OTP.
-            response = reply(prepare=True)
-            cookie(response, DEVICE, secrets.token_urlsafe(32))
-            return response
+        key = request.headers[DEVICE]
         device, ip = digest(key), request.remote or "?"
         cfg = self.config()
         if cfg["paused"] or self.blocked(ip, device):
@@ -280,7 +315,6 @@ class Login:
                 self.block(kind, value, now + 3600)
             self.audit(f"{ip} · лимит заявок")
             response = reply(error="Лимит заявок исчерпан. Повторите через час.")
-            cookie(response, DEVICE, key)
             return response
         for row in self.sql(
             "SELECT * FROM requests WHERE device=? AND state IN ('pending','approved')", (device,)
@@ -314,7 +348,6 @@ class Login:
             )
             self.spawn(self.deliver(row, uid, code))
         response = reply(id=rid, left=300, link=f"https://t.me/{self.bot}?start={rid}", device=device[:8])
-        cookie(response, DEVICE, key)
         return response
 
     def code_hash(self, rid, uid, code):
@@ -340,9 +373,7 @@ class Login:
                 return reply(error="Проверьте имя пользователя.")
             return await self.start(request, name)
         row = self.record(str(body.get("id")))
-        if not request.cookies.get(DEVICE):
-            return reply(state="missing_cookie")
-        if not row or row["device"] != digest(request.cookies[DEVICE]):
+        if not row or row["device"] != digest(request.headers[DEVICE]):
             return reply(state="cancelled", error="Заявка недоступна в этом браузере.")
         row = self.check(row)
         rid = row["id"]
@@ -381,15 +412,13 @@ class Login:
         self.sql("BEGIN IMMEDIATE")
         try:
             self.change(row, "consumed", actor)
-            self.sql("DELETE FROM sessions WHERE token=?", (digest(request.cookies.get(SESSION, "")),))
+            self.sql("DELETE FROM sessions WHERE token=?", (digest(request.headers.get(SESSION, "")),))
             self.sql("INSERT INTO sessions VALUES(?,?,?,?)", (rid, digest(token), now, now))
             self.db.commit()
         except Exception:
             self.db.rollback()
             raise
-        response = reply(state="consumed", ok=True)
-        cookie(response, SESSION, token)
-        cookie(response, DEVICE, request.cookies[DEVICE])
+        response = reply(state="consumed", ok=True, session=token)
         for uid in self.recipients(row["name"])[1]:
             self.spawn(self.notice(row, uid, now))
         return response
@@ -481,6 +510,7 @@ class Login:
                 )
             if now >= cleanup:
                 cleanup = now + 60
+                self.sql("DELETE FROM signed_requests WHERE expires<=?", (now,))
                 self.sql("DELETE FROM blocks WHERE until<=?", (now,))
                 self.sql("DELETE FROM sessions WHERE started<=?", (now - LIFE,))
                 self.sql("DELETE FROM history WHERE at<?", (now - 30 * 86400,))

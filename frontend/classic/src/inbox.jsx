@@ -1,7 +1,7 @@
 import {useCan} from './access'
 import {useEffect,useRef,useState} from 'react'
 import {ArrowLeft, CheckCheck, Download, Ellipsis, EyeOff, ImagePlus, MessageSquare, Search, Send, SquarePen, X} from 'lucide-react'
-import {Avatar} from '@dashral/ui/components/avatar'
+import {PrivateAvatar as Avatar,PrivateImage,Attachment} from './media'
 import {Badge} from '@dashral/ui/components/badge'
 import {Button} from '@dashral/ui/components/button'
 import {Dialog} from '@dashral/ui/components/dialog'
@@ -208,8 +208,8 @@ function Chat({chat,reloadInbox,close}) {
           <div className="grid max-w-[83%] min-w-0 gap-1">
             <div className={`rounded-xl px-3 py-2 text-sm ${message.out?'bg-primary text-primary-foreground':'bg-muted text-foreground'}`}>
               {!message.out&&chat.kind!=='user'&&message.sender&&<p className="text-xs font-semibold">{message.sender}</p>}
-              {message.has_media&&(message.media_kind==='photo'?<a href={path+'/media/'+message.id} target="_blank" rel="noreferrer"><img className="max-h-64 max-w-full rounded-lg object-contain" src={path+'/media/'+message.id} alt="Фото" loading="lazy"/></a>:
-                <a className="flex items-center gap-2 underline" href={path+'/media/'+message.id+'?download=1'} download><Download className="size-4"/>{message.file_name||message.media||'Файл'}</a>)}
+              {message.has_media&&(message.media_kind==='photo'?<PrivateImage expand className="max-h-64 max-w-full rounded-lg object-contain" src={path+'/media/'+message.id} alt="Фото" loading="lazy"/>:
+                <Attachment path={path+'/media/'+message.id+'?download=1'} name={message.file_name}><Download className="size-4"/>{message.file_name||message.media||'Файл'}</Attachment>)}
               {message.text?<p className="whitespace-pre-wrap break-words">{message.text}</p>:!message.has_media&&<p>{message.media||'Служебное сообщение'}</p>}
               <time className="block text-end text-[11px] opacity-75">{time(message.date)}</time>
             </div>

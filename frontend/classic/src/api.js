@@ -1,3 +1,4 @@
+import {signedFetch,setSession} from './signed'
 import {useCallback, useEffect, useRef, useState} from 'react'
 
 export async function api(path, {method = 'GET', data, body, signal} = {}) {
@@ -6,15 +7,12 @@ export async function api(path, {method = 'GET', data, body, signal} = {}) {
     headers['Content-Type'] = 'application/json'
     body = JSON.stringify(data)
   }
-  const response = await fetch(path, {method, headers, body, signal})
-  if (response.status === 401) {
-    location.replace('/login')
-    throw new Error('Войдите в панель')
-  }
+  const response = await signedFetch(path, {method, headers, body, signal})
   const text = await response.text()
   let result
   try { result = JSON.parse(text) } catch { result = null }
   if (!response.ok) throw new Error(result?.error || result?.message || text || response.statusText)
+  if(result?.signed_out)setSession('')
   return result
 }
 

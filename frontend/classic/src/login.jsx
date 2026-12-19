@@ -1,3 +1,4 @@
+import {setSession} from './signed'
 import {useEffect,useRef,useState} from 'react'
 import {KeyRound,ShieldCheck} from 'lucide-react'
 import {Button} from '@dashral/ui/components/button'
@@ -16,18 +17,11 @@ export function Login({enter}){
   const cells=useRef([])
   const queue=useRef(Promise.resolve())
   const active=useRef(null)
-  const cookieError='Браузер не сохраняет cookie. Разрешите cookie или откройте панель в Safari или Chrome.'
   async function start(){
     if(busy)return
     setBusy(true);setError('')
     try{
-      let data=await post('/api/auth/start',{username})
-      for(const delay of [100,400]){
-        if(!data.prepare)break
-        await new Promise(resolve=>setTimeout(resolve,delay))
-        data=await post('/api/auth/start',{username})
-      }
-      if(data.prepare)throw Error(cookieError)
+      const data=await post('/api/auth/start',{username})
       if(!data.id)throw Error(data.error)
       active.current=data.id
       setTicket(data);setDelivered(false);setLeft(data.left);setDigits(Array(5).fill(''))
@@ -40,13 +34,7 @@ export function Login({enter}){
       if(active.current!==id)return
       try{
         const data=await post('/api/auth/'+action,{id,code})
-        if(data.state==='missing_cookie'){
-          if(action==='cancel'){active.current=null;setTicket(null)}
-          setError(cookieError)
-          return
-        }
-        setError(previous=>previous===cookieError?'':previous)
-        if(data.ok){active.current=null;enter();return}
+        if(data.ok&&data.session){setSession(data.session);active.current=null;enter();return}
         if(data.state in closed){
           active.current=null;setTicket(null);setError(data.error||closed[data.state]);return
         }
@@ -104,6 +92,7 @@ export function Login({enter}){
           <a className="text-center text-sm font-medium text-primary" href={ticket.link} target="_blank" rel="noreferrer">Открыть Telegram ↗</a>
           <Button variant="outline" onClick={()=>update('cancel')}>Отменить заявку</Button>
         </>:<Button disabled={busy} onClick={start}><KeyRound/>{busy?'Отправляем заявку…':'Войти'}</Button>}
+        {location.protocol==='http:'&&<p className="text-xs text-amber-600">Соединение HTTP не зашифровано. Используйте только доверенную сеть.</p>}
         {error&&<p role="alert" className="text-sm text-red-500">{error}</p>}
       </div>
       <p className="mt-6 flex items-start justify-center gap-2 text-xs text-muted-foreground"><ShieldCheck size={16}/>Используйте только код Veltrix.<br/>Код входа в Telegram здесь не нужен.</p>

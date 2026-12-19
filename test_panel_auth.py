@@ -1,4 +1,11 @@
 import asyncio
+import hashlib
+import json
+import secrets
+import time
+from Cryptodome.Hash import SHA256
+from Cryptodome.PublicKey import ECC
+from Cryptodome.Signature import DSS
 import re
 import tempfile
 import unittest
@@ -15,11 +22,11 @@ import panel_users
 
 def owner_headers(app):
     def session(request):
-        if request.cookies.get(auth.SESSION) == "test":
+        if request.headers.get(auth.SESSION) == "test":
             return {"name": "admin", "rev": None}
 
-    app[auth.AUTH] = SimpleNamespace(session=session)
-    return {"Cookie": auth.SESSION + "=test", "X-Panel": "1"}
+    app[auth.AUTH] = SimpleNamespace(session=session, verify=AsyncMock(return_value=True))
+    return {auth.SESSION: "test", "X-Panel": "1"}
 
 
 def install_auth(app, directory, users):
@@ -32,22 +39,48 @@ def install_auth(app, directory, users):
     return service
 
 
+class SignedClient(TestClient):
+    token = ""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.key = ECC.generate(curve="P-256")
+
+    def signed(self, method, path, body=b"", content_type=""):
+        public = self.key.public_key().export_key(format="SEC1").hex()
+        nonce = str(int(time.time())) + "-" + secrets.token_hex(16)
+        payload = "\n".join(("veltrix-v1", public, self.token, nonce, method, path, content_type,
+                             hashlib.sha256(body).hexdigest())).encode()
+        sig = DSS.new(self.key, "fips-186-3").sign(SHA256.new(payload))
+        headers = {auth.DEVICE: public, auth.SESSION: self.token, "X-Veltrix-Nonce": nonce,
+                   "X-Veltrix-Signature": sig.hex()}
+        if content_type:
+            headers["Content-Type"] = content_type
+        return headers
+
+    async def _request(self, method, path, **kwargs):
+        body = b""
+        content_type = "application/octet-stream" if method == "POST" else ""
+        if "json" in kwargs:
+            body = json.dumps(kwargs.pop("json")).encode()
+            kwargs["data"] = body
+            content_type = "application/json"
+        headers = self.signed(method, path, body, content_type)
+        headers.update(kwargs.pop("headers", {}))
+        return await super()._request(method, path, headers=headers, **kwargs)
+
+
 async def start_request(client, **body):
-    response = await client.post("/api/auth/start", json=body)
-    if (await response.json()).get("prepare"):
-        client.session.cookie_jar.update_cookies({auth.DEVICE: response.cookies[auth.DEVICE].value})
-        response = await client.post("/api/auth/start", json=body)
-    return response
+    return await client.post("/api/auth/start", json=body)
 
 
 async def approve(client, service, name, uid):
     start = await start_request(client, username=name)
     rid = (await start.json())["id"]
-    client.session.cookie_jar.update_cookies({auth.DEVICE: start.cookies[auth.DEVICE].value})
     await service.handle(uid, "allow:" + rid)
     result = await client.post("/api/auth/poll", json=dict(id=rid))
     assert (await result.json()).get("ok")
-    client.session.cookie_jar.update_cookies({auth.SESSION: result.cookies[auth.SESSION].value})
+    client.token = (await result.json())["session"]
     return rid
 
 
@@ -61,34 +94,58 @@ class LoginTests(unittest.IsolatedAsyncioTestCase):
         users.register(app)
         self.service = install_auth(app, self.root, users)
         app.router.add_get("/api/me", main.api_me)
-        self.client = TestClient(TestServer(app), headers={"X-Panel": "1"})
+        async def receive_upload(request):
+            reader = await request.multipart()
+            part = await reader.next()
+            return web.Response(body=bytes(await part.read()))
+
+        app.router.add_post("/api/test-upload", receive_upload)
+        self.client = SignedClient(TestServer(app), headers={"X-Panel": "1"})
         await self.client.start_server()
         self.addAsyncCleanup(self.client.close)
 
     async def start(self):
         res = await start_request(self.client)
         self.rid = (await res.json())["id"]
-        self.device = res.cookies[auth.DEVICE].value
-        self.client.session.cookie_jar.update_cookies({auth.DEVICE: self.device})
+        self.assertFalse(res.cookies)
+        self.device = self.client.key
         await asyncio.sleep(0)
 
     async def post(self, action, **kw):
         return await self.client.post("/api/auth/" + action, json=dict(id=self.rid, **kw))
 
-    async def test_cookie_roundtrip_precedes_owner_request(self):
-        for _ in range(2):
-            res = await self.client.post("/api/auth/start", json={})
-            self.assertTrue((await res.json())["prepare"])
-            self.assertTrue(res.cookies[auth.DEVICE]["secure"])
-        self.assertEqual(self.service.one("SELECT count(*) FROM requests")[0], 0)
-        self.service.api.assert_not_awaited()
+    async def test_signed_multipart_body_reaches_handler(self):
+        await approve(self.client, self.service, "admin", "1")
+        body = (b'--boundary\r\nContent-Disposition: form-data; name="file"; filename="a.txt"\r\n'
+                b'Content-Type: text/plain\r\n\r\nhello\r\n--boundary--\r\n')
+        path = "/api/test-upload"
+        headers = self.client.signed("POST", path, body, "multipart/form-data; boundary=boundary")
+        response = await self.client.post(path, headers=headers, data=body)
+        self.assertEqual(await response.read(), b"hello")
+
+    async def test_replay_and_substitution_rejected(self):
+        path = "/api/auth/start"
+        headers = self.client.signed("POST", path, b"{}", "application/json")
+        async def submit(body, route=path):
+            return await self.client.post(route, json=body, headers=headers)
+        self.assertEqual((await submit({"username": "other"})).status, 401)
+        self.assertEqual((await submit({}, "/api/auth/poll")).status, 401)
+        first = await submit({})
+        self.assertEqual(first.status, 200)
+        self.assertFalse(first.cookies)
+        self.assertEqual((await submit({})).status, 401)
+        self.assertEqual(self.service.one("SELECT count(*) FROM requests")[0], 1)
+
+    async def test_approval_is_bound_to_original_key(self):
         await self.start()
-        self.assertEqual(self.service.record(self.rid)["name"], "admin")
         await self.service.handle("1", "allow:" + self.rid)
-        self.client.session.cookie_jar.clear()
-        self.assertEqual((await (await self.post("poll")).json())["state"], "missing_cookie")
-        self.client.session.cookie_jar.update_cookies({auth.DEVICE: self.device})
-        self.assertIn(auth.SESSION, (await self.post("poll")).cookies)
+        self.client.key = ECC.generate(curve="P-256")
+        self.assertNotIn("session", await (await self.post("poll")).json())
+        self.client.key = self.device
+        self.client.token = (await (await self.post("poll")).json())["session"]
+        self.assertEqual((await self.client.get("/api/me")).status, 200)
+        self.client.key = ECC.generate(curve="P-256")
+        self.assertEqual((await self.client.get("/api/me")).status, 401)
 
     async def test_code_bound_to_browser_single_use_and_revoke(self):
         await self.start()
@@ -98,23 +155,22 @@ class LoginTests(unittest.IsolatedAsyncioTestCase):
             if c.args[0] == "sendMessage"
         }
         self.assertNotEqual(codes["1"], codes["3"])
-        self.client.session.cookie_jar.clear()
+        self.client.key = ECC.generate(curve="P-256")
+        self.client.token = ""
         rejected = await self.post("verify", code=codes["1"])
-        self.assertNotIn(auth.SESSION, rejected.cookies)
-        self.client.session.cookie_jar.update_cookies({auth.DEVICE: self.device})
+        self.assertNotIn("session", await rejected.json())
+        self.client.key = self.device
         res = await self.post("verify", code=codes["3"])
-        token = res.cookies[auth.SESSION]
-        self.assertTrue(token["secure"] and token["httponly"])
-        self.assertEqual(token["samesite"], "Strict")
+        self.assertFalse(res.cookies)
+        self.client.token = (await res.json())["session"]
         self.assertEqual(self.service.record(self.rid)["actor"], "3")
-        self.assertNotIn(auth.SESSION, (await self.post("verify", code=codes["1"])).cookies)
-        self.client.session.cookie_jar.update_cookies({auth.SESSION: token.value})
+        self.assertNotIn("session", await (await self.post("verify", code=codes["1"])).json())
         self.assertEqual((await self.client.get("/api/me")).status, 200)
         reopened = auth.Login(
             self.root, self.service.users, lambda k: "1,3" if k == "PANEL_ADMIN_IDS" else ""
         )
         self.addCleanup(reopened.db.close)
-        request = SimpleNamespace(cookies={auth.DEVICE: self.device, auth.SESSION: token.value})
+        request = SimpleNamespace(headers=self.client.signed("GET", "/api/me"))
         self.assertEqual(reopened.session(request)["id"], self.rid)
         await self.service.handle("3", "end:" + self.rid)
         self.assertEqual((await self.client.get("/api/me")).status, 401)
@@ -136,7 +192,8 @@ class LoginTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_device_list_revoke_others_and_logout(self):
         first = await approve(self.client, self.service, "admin", "1")
-        self.client.session.cookie_jar.clear()
+        self.client.key = ECC.generate(curve="P-256")
+        self.client.token = ""
         second = await approve(self.client, self.service, "admin", "3")
         rows = (await (await self.client.get("/api/devices")).json())["items"]
         self.assertEqual({r["id"] for r in rows}, {first, second})
@@ -185,7 +242,7 @@ class LoginTests(unittest.IsolatedAsyncioTestCase):
         await self.start()
         await self.service.handle("1", "allow:" + self.rid)
         responses = await asyncio.gather(self.post("poll"), self.post("verify", code="12345"))
-        self.assertEqual(sum(auth.SESSION in response.cookies for response in responses), 1)
+        self.assertEqual(sum(["session" in await response.json() for response in responses]), 1)
         self.assertEqual(self.service.one("SELECT count(*) FROM sessions")[0], 1)
         self.assertEqual(self.service.one("SELECT count(hash) FROM codes")[0], 0)
 

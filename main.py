@@ -1248,17 +1248,17 @@ async def api_me(request):
 
 @web.middleware
 async def auth_mw(request, handler):
-    if request.method in ("GET", "HEAD") and (request.path == "/login" or request.path.startswith("/assets/")):
-        return await handler(request)
-    if request.method == "POST" and request.path in panel_auth.PUBLIC:
+    if request.method in ("GET", "HEAD") and (request.path in ("/", "/login") or request.path.startswith("/assets/")):
         return await handler(request)
     auth = request.app.get(panel_auth.AUTH)
-    entry = auth.session(request) if auth else None
+    if not auth or not await auth.verify(request):
+        return web.json_response({"error": "Подпись запроса недействительна"}, status=401)
+    if request.method == "POST" and request.path in panel_auth.PUBLIC:
+        return await handler(request)
+    entry = auth.session(request)
     identity = (entry["name"], entry["rev"]) if entry else None
     user = current_panel_access(request, identity)
     if user is None:
-        if request.path == "/":
-            raise web.HTTPFound("/login")
         return web.json_response({"error": "Войдите в панель"}, status=401)
     request[panel_users.IDENTITY] = identity
     request["panel_access"] = user

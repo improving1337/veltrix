@@ -6,7 +6,7 @@ import {Badge} from '@dashral/ui/components/badge'
 import {Combobox} from '@dashral/ui/components/combobox'
 import {Input} from '@dashral/ui/components/input'
 import {Select} from '@dashral/ui/components/select'
-import {Avatar} from '@dashral/ui/components/avatar'
+import {PrivateAvatar as Avatar} from './media'
 import {accountPath, fullName, url} from './api'
 
 const Confirmation = createContext(null)
