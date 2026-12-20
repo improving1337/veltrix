@@ -59,6 +59,7 @@ export function Cs3bet({accounts}) {
     {id:'actions',header:'Действия',cell:({row})=>eligible.has(row.original.name)?<FormActions>{can('cs3bet.bet')&&<Button variant="outline" size="sm" onClick={()=>open('bet',row.original.name)}>Ставка</Button>}
       {can('cs3bet.miniapp')&&<Button variant="outline" size="sm" disabled={action.busy} title="Открыть Mini App" onClick={()=>miniApp(row.original)}><ExternalLink/>Mini App</Button>}</FormActions>:null},
   ]
+  if(view==='pickem'&&can('cs3bet.pickem'))return <Pickem users={users} back={()=>setView('accounts')}/>
   if(view==='promo'&&can('cs3bet.promo'))return <Promo users={users} balances={state.data?.items}
     back={()=>{setView('accounts');state.reload()}}/>
   if(view==='bulk'&&can('cs3bet.bulk'))return <BulkBets users={users} selected={target} setSelected={setTarget} back={()=>setView('accounts')}/>
@@ -67,6 +68,7 @@ export function Cs3bet({accounts}) {
   return <>
     <PageHeader title="CS3BET" description="Виртуальные монеты, счета и ставки аккаунтов.">
       {can('cs3bet.promo')&&<Button variant="outline" disabled={!users.length} onClick={()=>open('promo')}>Промокод</Button>}
+      {can('cs3bet.pickem')&&<Button variant="outline" disabled={!users.length} onClick={()=>open('pickem')}><Trophy/>Top-20 HLTV</Button>}
       {can('cs3bet.bet')&&<Button variant="outline" disabled={!users.length} onClick={()=>open('template')}>Шаблон</Button>}
       {can('cs3bet.bulk')&&<Button disabled={!users.length} onClick={()=>open('bulk')}><GitBranch/>Вилка</Button>}
     </PageHeader>
@@ -187,6 +189,68 @@ function Rewards({path,data,refresh}) {
     </div>)}
     <Problem message={action.error||data.error}/>{note&&<p className="text-xs text-muted-foreground">{note}</p>}
   </div>
+}
+
+function Pickem({users,back}) {
+  const path=root+'/pickem'
+  const history=useData(path)
+  const action=useAction()
+  const confirm=useConfirm()
+  const [limit,setLimit]=useState('1')
+  const [custom,setCustom]=useState('')
+  const [skip,setSkip]=useState(true)
+  const [rows,setRows]=useState([])
+  const saved=new Set(history.data?.confirmed)
+  const eligible=users.filter(user=>!skip||!saved.has(user.name))
+  const count=limit==='MAX'?eligible.length:Number(limit==='custom'?custom:limit)
+  const selected=Number.isSafeInteger(count)&&count>0?eligible.slice(0,count):[]
+  const columns=[
+    {id:'account',header:'Аккаунт',accessorFn:fullName},
+    {id:'name',header:'Имя в панели',accessorKey:'name'},
+    {id:'status',header:'Статус',accessorKey:'status'},
+    {id:'message',header:'Подробности',accessorKey:'message'},
+  ]
+  function update(name,status,message='') {
+    setRows(items=>items.map(row=>row.name===name?{...row,status,message}:row))
+  }
+  function start(event) {
+    event.preventDefault()
+    action.run(async()=>{
+      if(!await confirm({title:'Подтвердить прогноз Top-20 HLTV?',text:`Кампания 2026. Аккаунтов: ${selected.length}. ${skip?'':'Возможна повторная отправка.'}`}))return
+      setRows(selected.map(user=>({...user,status:'В очереди',message:''})))
+      for(const {name} of selected) {
+        update(name,'Отправка')
+        try {
+          const result=await post(path+'/'+url(name),{repeat_saved:!skip})
+          if(!result?.ok)throw new Error(result?.message||'Нет подтверждения')
+          update(name,result.skipped?'Пропущено':'Подтверждено',result.skipped?'Уже выполнено':'')
+        } catch(error) {
+          update(name,'Ошибка',error.message)
+        }
+      }
+      await history.reload()
+    })
+  }
+  return <>
+    <PageHeader title="Top-20 HLTV" description="CS3BET · Кампания 2026">
+      <Button variant="outline" disabled={action.busy} onClick={back}><ArrowLeft/>CS3BET</Button>
+    </PageHeader>
+    <Card title="Отправка прогноза" description={history.data?`Подключено: ${users.length} · Уже подтверждено: ${users.filter(user=>saved.has(user.name)).length}`:'Загрузка истории…'}>
+      <form className="grid gap-3" onSubmit={start}>
+        <Picker label="Количество аккаунтов" value={limit} items={[['1','1'],['10','10'],['MAX','MAX'],['custom','Свой вариант']]} disabled={action.busy} onValueChange={setLimit}/>
+        {limit==='custom'&&<Input label="Сколько аккаунтов обработать" type="number" min={1} step={1} required value={custom} disabled={action.busy} onChange={event=>setCustom(event.target.value)}/>}
+        <Check checked={skip} onChange={setSkip} disabled={action.busy}>Пропускать аккаунты с подтверждённым прогнозом</Check>
+        <FormActions>
+          <Button type="submit" disabled={action.busy||!history.data||!!history.error||!selected.length}>Запустить ({history.data?selected.length:0})</Button>
+          {history.error&&<Button type="button" variant="outline" onClick={history.reload}>Обновить историю</Button>}
+        </FormActions>
+        <Problem message={action.error||history.error}/>
+      </form>
+    </Card>
+    {rows.length>0&&<Card title="Результаты" description={`Подтверждено: ${rows.filter(row=>row.status==='Подтверждено').length} из ${rows.length} · Ошибок: ${rows.filter(row=>row.status==='Ошибка').length}`}>
+      <SortableTable columns={columns} data={rows} getRowId={row=>row.name} autoResetPage={false}/>
+    </Card>}
+  </>
 }
 
 function Promo({users,balances,back}) {

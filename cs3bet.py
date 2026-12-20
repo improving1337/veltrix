@@ -57,6 +57,9 @@ RATE_WINDOW = 60.0
 REFERRAL_PARAM = 'ref_6J74EAKP'
 REFERRALS_FILE = Path(__file__).resolve().parent / 'cs3bet_referrals.json'
 PROMO_FILE = Path(__file__).resolve().parent / 'security' / 'cs3bet_promos.json'
+PICKEM_FILE = PROMO_FILE.with_name("cs3bet_pickem_2026.json")
+PICKEM_PLAYERS = (393, 388, 437, 380, 378, 396, 400, 394, 390, 403,
+                  397, 438, 384, 383, 401, 381, 458, 435, 416, 468)
 _promo_slots = asyncio.Semaphore(5)
 _promos_inflight = set()
 TOKEN_TTL = 20 * 60          # сек, потом логинимся заново
@@ -862,6 +865,55 @@ def make_handlers(get_clients, app=None, account_ids=None, account_names=None):
         TEMPLATE_FILE.write_text(json.dumps({"legs": legs}, ensure_ascii=False), encoding="utf-8")
         return web.json_response({"legs": legs})
 
+    pickem_lock = asyncio.Lock()
+
+    def pickem_id(name, ids):
+        return str(ids.get(name) or name)
+
+    async def pickem_history(request):
+        records = read_json(PICKEM_FILE)
+        ids = account_ids() if account_ids else {}
+        return web.json_response({"confirmed": [name for name in get_clients()
+                                                if pickem_id(name, ids) in records]})
+
+    async def pickem(request):
+        data = await request.json()
+        async with pickem_lock:
+            name, client = client_for(request)
+            identity = pickem_id(name, account_ids() if account_ids else {})
+            records = read_json(PICKEM_FILE)
+            if identity in records and data.get("repeat_saved") is not True:
+                return web.json_response({"ok": True, "skipped": True})
+
+            payload = {"picks": [{"position": pos, "player_id": player}
+                                 for pos, player in enumerate(PICKEM_PLAYERS, 1)]}
+            async with priority():
+                for stage, method, path, body in (
+                    ("Прогноз", "PUT", "/api/pickem/picks", payload),
+                    ("Подтверждение", "POST", "/api/pickem/confirm", None),
+                ):
+                    try:
+                        status, result = await call(name, client, method, path, body)
+                    except RateLimited:
+                        fail(f"{stage}: лимит запросов")
+                    except Exception as exc:
+                        fail(f"{stage}: {str(exc)[:200]}")
+                    if not isinstance(result, dict):
+                        fail(f"{stage}: неверный ответ CS3BET")
+                    if not 200 <= status < 300 or result.get("success") is not True:
+                        reason = result.get("message") or result.get("error") or "нет success=true"
+                        fail(f"{stage} (HTTP {status}): {str(reason)[:200]}")
+                    campaign = nested(result, "data", "campaign")
+                    if campaign is not None and str(campaign) != "2026":
+                        fail(f"{stage}: ожидалась кампания 2026")
+
+            records[identity] = int(time.time())
+            try:
+                private_json(PICKEM_FILE, records)
+            except OSError:
+                fail("Прогноз подтверждён, но сохранить историю не удалось")
+            return web.json_response({"ok": True})
+
     async def promo(request):
         name, client = client_for(request)
         data = await request.json()
@@ -961,6 +1013,8 @@ def make_handlers(get_clients, app=None, account_ids=None, account_names=None):
                                             "total": _cycle["total"], "round": _cycle["round"]}})
 
     if app is not None:
+        app.router.add_get('/api/cs3bet/pickem', pickem_history)
+        app.router.add_post('/api/cs3bet/pickem/{acc}', pickem)
         app.router.add_post('/api/cs3bet/open/{acc}', open_app)
         async def bulk_fetch(name, client):
             async with priority():

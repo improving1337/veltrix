@@ -39,7 +39,7 @@ GROUPS = {
                                "test": "Тест поста", "launch": "Запуск участия из теста",
                                "agents": "Управление агентами комментариев (все каналы)"}),
     "cs3bet": ("CS3BET", {"view": "Просмотр счетов, балансов и матчей", "bet": "Ставки и редактирование шаблона",
-                          "bulk": "Создание и управление вилками", "promo": "Ввод промокодов",
+                          "bulk": "Создание и управление вилками", "promo": "Ввод промокодов", "pickem": "Прогноз Top-20 HLTV",
                           "miniapp": "Открытие Mini App выбранного аккаунта", "rewards": "Получение наград"}),
     "scenarios": ("Сценарии", {"view": "Просмотр сценариев и журналов", "manage": "Сохранение шаблонов и групп",
                                "run": "Предпросмотр, запуск и управление сценариями со всеми поддерживаемыми действиями"}),
@@ -170,6 +170,8 @@ def allowed(request, user):
             return user.can_any("cs3bet.view", "cs3bet.rewards")
         if verb == "bulk":
             return user.can("cs3bet.bulk")
+        if verb == "pickem":
+            return user.can("cs3bet.pickem")
         if verb == "promo":
             return user.can("cs3bet.promo")
         if verb == "open":
