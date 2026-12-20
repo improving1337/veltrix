@@ -851,6 +851,9 @@ class Monitor:
         self.clients = clients
         self.on_publication = None
         self.on_discovery = None
+        self.on_post = None
+        self.alerts_since = utc_now().replace(microsecond=0)
+        self.alerted_posts = {}
         self.telegram_channel_id = None
         self.discovery_wakeup = asyncio.Event()
         self.last_hint = 0
@@ -1136,6 +1139,20 @@ class Monitor:
 
     def find_post(self, post_id):
         return next((p for p in self.state['posts'] if p['post_id'] == post_id), None)
+
+    def alert_post(self, message_id, grouped_id, date):
+        # Telegram broadcasts the same post to multiple readers. Album members
+        # can also have different IDs from the representative selected by polling.
+        date = parse_timestamp(date)
+        if not self.on_post or not self.state['active'] or not date or date < self.alerts_since:
+            return
+        key = ('album', grouped_id) if grouped_id else ('post', message_id)
+        if key in self.alerted_posts:
+            return
+        self.alerted_posts[key] = True
+        if len(self.alerted_posts) > 1024:
+            self.alerted_posts.pop(next(iter(self.alerted_posts)))
+        self.on_post(self.state['channel'], message_id)
 
     def view_target(self, post, available=None):
         settings = self.post_settings(post)
@@ -1638,6 +1655,8 @@ class Monitor:
                     if (getattr(message, 'action', None) or message.id in known
                             or getattr(message, 'grouped_id', None) in known_groups):
                         continue
+                    if message.id > cursor:
+                        self.alert_post(message.id, getattr(message, 'grouped_id', None), getattr(message, 'date', None))
                     post = self.add_post(message, now)
                     known.add(message.id)
                     # A newly discovered historical message is archived, not tracked.
@@ -2158,6 +2177,8 @@ class Monitor:
             self.task = None
         await self.cancel_actions()
         await self.cancel_analyses()
+        self.alerts_since = utc_now().replace(microsecond=0)
+        self.last_hint = 0
         # Resume at the saved cursor so posts made during a pause are read in order.
         same_channel = self.state['channel'].lower() == link.lower()
         baseline = latest.id if latest else 0

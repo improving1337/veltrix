@@ -1171,9 +1171,10 @@ def register_handler(acc):
     async def on_message(event):
         try:
             m, chat_id = event.message, event.chat_id
-            if AUTOPILOT_HUB and getattr(m, "post", False):
+            if AUTOPILOT_HUB and getattr(m, "post", False) and not getattr(m, "action", None):
                 AUTOPILOT_HUB.hint(getattr(m.peer_id, "channel_id", None),
-                                   getattr(event.chat, "username", None), m.id)
+                                   getattr(event.chat, "username", None), m.id,
+                                   getattr(m, "grouped_id", None), m.date)
             # во «Входящие» попадают только личные сообщения — группы и каналы игнорируем
             if not inbox_enabled() or not event.is_private:
                 return
@@ -3818,6 +3819,7 @@ async def main():
                        comment_candidates=comment_candidates)
     global AUTOPILOT_HUB
     AUTOPILOT_HUB = app["automatic_hub"]
+    AUTOPILOT_HUB.on_post = login.notify_publication
     AUTOPILOT_HUB.on_discovery = lambda ident: publish({"type": "publication", "channel": ident})
     app[channels.ORDER_JOBS_DIRECTORY] = BASE_DIR / "order_jobs"
     app[channels.ORDER_ACCOUNT_CONNECTING] = (

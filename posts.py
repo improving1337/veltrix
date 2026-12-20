@@ -115,7 +115,7 @@ class ViewsJoiner(PostBase):
                 return "skip", "остановлено"
             r = await client(GetMessagesViewsRequest(peer=ent, id=[mid], increment=True))
             n = r.views[0].views if getattr(r, "views", None) else None
-            return "ok", "просмотр засчитан" + (f" (всего {n})" if n is not None else "")
+            return "ok", "Запрос выполнен" + (f" (счётчик Telegram: {n})" if n is not None else "")
         except Exception as e:
             return explain(e)
 

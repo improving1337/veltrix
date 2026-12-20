@@ -29,6 +29,17 @@ class AccountAlertTests(unittest.IsolatedAsyncioTestCase):
         state.start()
         self.addCleanup(state.stop)
 
+    async def test_post_link_sent_to_each_owner(self):
+        self.bot.token = "test"
+        self.bot.api = AsyncMock()
+        self.bot.notify_publication("https://t.me/channel", 42)
+        await asyncio.gather(*self.bot.tasks)
+        self.assertEqual(self.bot.api.await_count, 2)
+        for uid in ("1", "3"):
+            self.bot.api.assert_any_await("sendMessage", chat_id=uid,
+                                          text="Новый пост для автопилота: t.me/channel/42",
+                                          link_preview_options={"is_disabled": True})
+
     async def test_delivery_survives_restart_and_web_acknowledgement(self):
         for _ in range(2):
             main.record_runtime_account_issue(self.acc.name, "FrozenMethodInvalidError")

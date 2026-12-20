@@ -46,6 +46,7 @@ class Hub:
         self.public_account_count = public_account_count or (lambda: 0)
         self.monitors = {}
         self.on_discovery = None
+        self.on_post = None
         # Shared cross-channel limits, so adding channels does not multiply the
         # number of simultaneous Telegram actions / DeepSeek HTTP requests.
         self.action_semaphore = asyncio.Semaphore(MAX_PARALLEL_ACTIONS)
@@ -101,6 +102,7 @@ class Hub:
             mon = Monitor(self.storage_for(link), self.clients, self.account_ids,
                           env_directory=self.directory, preferences=self.preferences)
             mon.on_discovery = lambda: self.on_discovery and self.on_discovery(ident)
+            mon.on_post = lambda link, mid: self.on_post and self.on_post(link, mid)
             mon.action_semaphore = self.action_semaphore
             mon.analysis_semaphore = self.analysis_semaphore
             if self.agents is not None:
@@ -145,7 +147,7 @@ class Hub:
             'active_posts_count': sum(x['active_posts_count'] for x in items),
         }
 
-    def hint(self, channel_id, username, message_id):
+    def hint(self, channel_id, username, message_id, grouped_id=None, date=None):
         """Coalesce notifications from multiple readers. Verify posts via normal discovery."""
         by_name = channel_key("https://t.me/" + username) if username else None
         for ident, mon in self.monitors.items():
@@ -156,6 +158,8 @@ class Hub:
             if message_id > max(mon.last_hint, mon.state.get("last_post_id") or 0):
                 mon.last_hint = message_id
                 mon.discovery_wakeup.set()
+            if message_id > (mon.state.get("last_post_id") or 0):
+                mon.alert_post(message_id, grouped_id, date)
 
     def lookup(self, ident):
         mon = self.monitors.get(ident)

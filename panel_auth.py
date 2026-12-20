@@ -433,6 +433,15 @@ class Login:
         except (aiohttp.ClientError, TimeoutError, ValueError):
             return None
 
+    def notify_publication(self, channel, message_id):
+        if not self.token:
+            return
+        link = channel.removeprefix("https://")
+        for uid in self.owners:
+            self.spawn(self.api("sendMessage", chat_id=uid,
+                                text=f"Новый пост для автопилота: {link}/{message_id}",
+                                link_preview_options={"is_disabled": True}))
+
     async def send(self, uid, text, rows):
         markup = {"inline_keyboard": rows}
         return await self.api("sendMessage", chat_id=uid, text=text, parse_mode="HTML", reply_markup=markup)

@@ -1204,6 +1204,40 @@ class AutopilotTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(post['execution']['reactions']['actions']),1)
         self.assertEqual(post['execution']['reactions']['actions'][0]['status'],'done')
 
+    async def test_view_plan_is_independent_of_existing_counter_and_limited_by_pool(self):
+        mon = self.monitor
+        mon.preferences = lambda: {"view_spread": 0}
+        self.clients.update({str(i): object() for i in range(500)})
+        for cap in (500, 300):
+            pool = dict(list(self.clients.items())[:cap])
+            for base in (300, 320, 350):
+                mon.state.update(max_views=base, view_mode="legacy", views_enabled=True, execute_plan=True)
+                msg = self.message(cap + base, "Тест")
+                msg.views = 400
+                post = mon.add_post(msg, self.now.isoformat())
+                goal = mon.view_target(post, cap)
+                mon.update_execution_plan(post, "views", goal, [], self.now, pool)
+                actions = post["execution"]["views"]["actions"]
+                self.assertEqual(len(actions), min(base, cap))
+                self.assertTrue(all(automatic.parse_timestamp(a["due"]) < self.now + timedelta(days=1)
+                                    for a in actions))
+
+    async def test_publication_alert_ignores_history_and_coalesces_album(self):
+        hub = Hub(self.root, lambda: {})
+        link = "https://t.me/channel_a"
+        mon = hub.monitors[hub._add_local(link)]
+        mon.state.update(channel=link, active=True, last_post_id=41)
+        hub.on_post = MagicMock()
+        now = mon.alerts_since
+        hub.hint(123, "channel_a", 42, date=now - timedelta(hours=2))
+        hub.hint(123, "channel_a", 43, 777, now)
+        hub.hint(123, "channel_a", 44, 777, now)
+        mon.alert_post(43, 777, now)
+        mon.state["active"] = False
+        hub.hint(123, "channel_a", 45, date=now)
+        hub.on_post.assert_called_once_with(link, 43)
+        await hub.shutdown(None)
+
     async def test_channel_notification_wakes_discovery_once_and_publishes_to_panel(self):
         reader = SimpleNamespace(get_messages=AsyncMock(return_value=[]))
         hub = Hub(self.root, lambda: {"reader": reader})
@@ -1214,6 +1248,8 @@ class AutopilotTests(unittest.IsolatedAsyncioTestCase):
         mon.channel_entity = AsyncMock(return_value=SimpleNamespace(channel_id=123))
         mon.request_analysis = lambda post_id: None
         published = asyncio.Event()
+        hub.on_post = MagicMock()
+        mon.alerts_since = self.now
         hub.on_discovery = MagicMock(side_effect=lambda key: published.set())
         ready = asyncio.Event()
         original = mon.refresh
@@ -1228,13 +1264,20 @@ class AutopilotTests(unittest.IsolatedAsyncioTestCase):
                 hub.hint(456, "channel_b", 42)
                 self.assertFalse(mon.discovery_wakeup.is_set())
                 reader.get_messages.return_value = [self.message(42, "Новый пост")]
-                hub.hint(123, None, 42)
+                hub.hint(123, None, 42, date=self.now)
+                hub.on_post.assert_called_once_with(link, 42)
                 await asyncio.wait_for(published.wait(), 2)
                 hub.hint(123, "channel_a", 42)
                 self.assertFalse(mon.discovery_wakeup.is_set())
                 hub.on_discovery.assert_called_once_with(ident)
                 self.assertEqual(mon.state["posts"][0]["post_id"], 42)
                 self.assertEqual(reader.get_messages.await_count, 2)
+                hub.on_post.assert_called_once_with(link, 42)
+                reader.get_messages.return_value = [self.message(43, "")]
+                await original()
+                self.assertEqual(hub.on_post.call_count, 2)
+                hub.on_post.assert_called_with(link, 43)
+                self.assertEqual(reader.get_messages.await_count, 3)
             finally:
                 await hub.shutdown(None)
 

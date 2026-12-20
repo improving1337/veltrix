@@ -13,7 +13,7 @@ class PostResolutionTests(unittest.IsolatedAsyncioTestCase):
         with patch('posts.asyncio.sleep', new_callable=AsyncMock) as sleep:
             state, note = await posts.ViewsJoiner._join(client, 'post', ('bcgamegg', 42))
         self.assertEqual(state, 'ok')
-        self.assertIn('просмотр засчитан', note)
+        self.assertEqual(note, 'Запрос выполнен (счётчик Telegram: 123)')
         self.assertEqual(client.get_entity.await_count, 2)
         sleep.assert_awaited_once()
         client.assert_awaited_once()
