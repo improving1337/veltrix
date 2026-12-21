@@ -2,7 +2,9 @@
 import asyncio
 import logging
 import os
+import sys
 import threading
+import time
 from contextlib import contextmanager
 
 
@@ -51,12 +53,40 @@ class SessionWarnings(logging.Filter):
                             count, count - 1)
 
 
-async def monitor_loop(warnings):
+class LoopWatchdog:
+    """Sample the loop thread during stalls without recording source or local variables."""
+    def __init__(self):
+        self.thread_id = threading.get_ident()
+        self.last_tick = time.monotonic()
+        self.stop = threading.Event()
+        self.thread = threading.Thread(target=self.watch, daemon=True, name="panel-watchdog")
+
+    def watch(self):
+        next_report = 0
+        while not self.stop.wait(0.25):
+            now = time.monotonic()
+            delay = now - self.last_tick
+            if delay < 2 or now < next_report:
+                continue
+            next_report = now + 10
+            frame = sys._current_frames().get(self.thread_id)
+            stack = []
+            while frame and len(stack) < 8:
+                code = frame.f_code
+                stack.append(f"{os.path.basename(code.co_filename)}:{frame.f_lineno} {code.co_name}")
+                frame = frame.f_back
+            del frame
+            logging.warning("[PANEL] Цикл не отвечает %.2f с. Стек: %s", delay, " ← ".join(stack))
+
+
+async def monitor_loop(warnings, watchdog=None):
     loop = asyncio.get_running_loop()
     report_at = loop.time() + 10
     while True:
         expected = loop.time() + 1
         await asyncio.sleep(1)
+        if watchdog is not None:
+            watchdog.last_tick = time.monotonic()
         now = loop.time()
         if now - expected >= 1:
             logging.warning("[PANEL] Задержка цикла событий %.2f с", now - expected)
@@ -70,10 +100,13 @@ async def diagnostics(app):
     handlers = list(logging.getLogger().handlers)
     for handler in handlers:
         handler.addFilter(warnings)
-    task = asyncio.create_task(monitor_loop(warnings), name="panel-diagnostics")
+    watchdog = LoopWatchdog()
+    watchdog.thread.start()
+    task = asyncio.create_task(monitor_loop(warnings, watchdog), name="panel-diagnostics")
     try:
         yield
     finally:
+        watchdog.stop.set()
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
         for handler in handlers:

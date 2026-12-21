@@ -73,3 +73,22 @@ class PanelRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 await panel_runtime.monitor_loop(warnings)
             log.assert_called_once_with("[PANEL] Задержка цикла событий %.2f с", 10)
             warnings.report.assert_called_once_with()
+
+    def test_watchdog_captures_stalled_thread_without_local_values(self):
+        import threading
+        secret = "private-local-value"
+        captured = threading.Event()
+        watchdog = panel_runtime.LoopWatchdog()
+        watchdog.last_tick -= 3
+        with patch("panel_runtime.logging.warning", side_effect=lambda *args: captured.set()) as log:
+            watchdog.thread.start()
+            try:
+                self.assertTrue(captured.wait(2))
+            finally:
+                watchdog.stop.set()
+                watchdog.thread.join(1)
+            stack = log.call_args.args[-1]
+            self.assertIn("test_panel_runtime.py:", stack)
+            self.assertNotIn(secret, stack)
+            self.assertNotIn(str(Path.cwd()), stack)
+            self.assertFalse(watchdog.thread.is_alive())

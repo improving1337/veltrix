@@ -29,22 +29,33 @@ export function upload(path, file, fields = {}, field = 'file') {
 
 export function useData(path, interval = 0) {
   const [snapshot, setSnapshot] = useState({path, data:null, error:''})
-  const generation = useRef(0)
+  const pending = useRef(null)
   const reload = useCallback(async () => {
     if (!path) return
-    const id = ++generation.current
+    const controller = new AbortController()
+    pending.current = controller
+    const timeout = setTimeout(() => controller.abort(), 60000)
     try {
-      const data = await api(path)
-      if (id === generation.current) setSnapshot({path, data, error:''})
+      const data = await api(path, {signal:controller.signal})
+      if (pending.current === controller) setSnapshot({path, data, error:''})
       return data
     } catch (error) {
-      if (id === generation.current) setSnapshot(s => ({path, data:s.path === path ? s.data : null, error:error.message}))
+      const message = controller.signal.aborted ? 'Сервер не ответил за минуту. Повторите запрос.' : error.message
+      if (pending.current === controller) setSnapshot(s => ({path, data:s.path === path ? s.data : null, error:message}))
+    } finally {
+      clearTimeout(timeout)
+      if (pending.current === controller) pending.current = null
     }
   }, [path])
   useEffect(() => {
     reload()
-    const timer = interval && setInterval(() => {if (!document.hidden) reload()}, interval)
-    return () => {clearInterval(timer); ++generation.current}
+    // A slow response must still render when it takes longer than the polling interval.
+    const timer = interval && setInterval(() => {if (!document.hidden && !pending.current) reload()}, interval)
+    return () => {
+      clearInterval(timer)
+      pending.current?.abort()
+      pending.current = null
+    }
   }, [reload, interval])
   return {...(snapshot.path === path ? snapshot : {data:null, error:''}), reload}
 }
