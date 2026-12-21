@@ -858,6 +858,7 @@ class Monitor:
         self.discovery_wakeup = asyncio.Event()
         self.last_hint = 0
         self.discovery_after = 0
+        self.last_discovery_success = None
         self.preferences = preferences or (lambda: {})
         # Optional Telegram user IDs from the application's authenticated accounts.
         # Different session filenames may represent the same real Telegram account.
@@ -1630,6 +1631,7 @@ class Monitor:
                 self.telegram_channel_id = getattr(entity, 'channel_id', None) or getattr(entity, 'id', None)
                 # Probe cheaply, then fill gaps oldest first before advancing the cursor.
                 cursor = self.state.get('last_post_id') or 0
+                read_started = monotonic()
                 messages = await client.get_messages(entity, limit=1)
                 latest = (messages[0] if messages else None) if isinstance(messages, (tuple, list)) else messages
                 known = {p['post_id'] for p in self.state['posts']}
@@ -1664,6 +1666,8 @@ class Monitor:
                         ids_of_new_posts.append(post['post_id'])
                         new_posts.append(post)
                 self.state['last_post_id'] = high_water
+                # checked_at also advances on errors. Keep successful reads in memory only.
+                self.last_discovery_success = read_started
                 if publications or high_water != cursor:
                     self.save()
                 if publications and self.on_discovery:
@@ -2127,6 +2131,7 @@ class Monitor:
         self.action_tasks.clear()
 
     async def loop(self):
+        self.last_discovery_success = None
         async def dispatch_loop():
             while self.state['active']:
                 try:

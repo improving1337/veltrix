@@ -92,6 +92,7 @@ class Login:
         self.updater = updater
         self.activity = activity
         self.status = status
+        self.autopilot_status = None
         self.users = users
         self.token = env("PANEL_BOT_TOKEN") or env("TELEGRAM_BOT_TOKEN") or env("BOT_TOKEN")
         self.owners = set(filter(None, re.split(r"[,\s]+", env("PANEL_ADMIN_IDS"))))
@@ -630,10 +631,33 @@ class Login:
             self.sql("DELETE FROM update_receipt WHERE uid=? AND target=?", (uid, target))
 
     async def handle(self, uid, data, message_id=None):
+        if data == "autopilot" or data.startswith("autopilot:"):
+            if uid not in self.owners or not self.autopilot_status:
+                return "Нет доступа"
+            page = data.partition(":")[2] or "0"
+            if not re.fullmatch(r"[0-9]{1,9}", page):
+                return "Неизвестная страница"
+            text, page, pages = self.autopilot_status(int(page))
+            controls = []
+            if page:
+                controls.append(button("⬅️", f"autopilot:{page - 1}"))
+            controls.append(button("🔄 Обновить", f"autopilot:{page}"))
+            if page + 1 < pages:
+                controls.append(button("➡️", f"autopilot:{page + 1}"))
+            payload = dict(chat_id=uid, text=text, parse_mode="HTML",
+                           link_preview_options={"is_disabled": True},
+                           reply_markup={"inline_keyboard": [controls]})
+            if message_id and data != "autopilot":
+                await self.api("editMessageText", message_id=message_id, **payload)
+            else:
+                await self.api("sendMessage", **payload)
+            return "Готово"
         if data in ("status", "show_status"):
             if uid not in self.owners or not self.status:
                 return "Нет доступа"
             rows = [[button("🔄 Обновить", "status")]]
+            if self.autopilot_status:
+                rows.append([button("🤖 Статус автопилота", "autopilot")])
             if message_id and data == "status":
                 await self.edit(uid, message_id, self.status(), rows)
             else:
@@ -725,6 +749,7 @@ class Login:
                 await asyncio.sleep(5)
         await self.api(
             "setMyCommands", commands=[
+                dict(command="autopilot", description="🤖 Статус автопилота"),
                 dict(command="status", description="📊 Статус аккаунтов"),
                 dict(command="update", description="📦 Обновить панель из GitHub"),
                 dict(command="security", description="🔒 Защита входа в панель"),
@@ -753,9 +778,9 @@ class Login:
                             self.spawn(self.update_panel(uid))
                         else:
                             await self.send(uid, "Команда доступна владельцу панели.", [])
-                    elif msg.get("text", "").split("@", 1)[0].strip() == "/status":
+                    elif (command := msg.get("text", "").split("@", 1)[0].strip()) in ("/status", "/autopilot"):
                         if uid in self.owners:
-                            await self.handle(uid, "status")
+                            await self.handle(uid, command[1:])
                         else:
                             await self.send(uid, "Команда доступна владельцу панели.", [])
                     elif msg.get("text", "").startswith("/start "):

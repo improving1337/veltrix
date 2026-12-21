@@ -58,6 +58,7 @@ import panel_settings
 import panel_users
 import panel_auth
 import panel_update
+import panel_runtime
 import vpn
 import scenarios
 
@@ -3717,6 +3718,7 @@ async def main():
         await sessions.close()
         await deploy.shutdown()
 
+    app.cleanup_ctx.append(panel_runtime.diagnostics)
     app.cleanup_ctx.append(background)
     chat = r"/api/accounts/{acc}/chats/{chat_id:-?\d+}"
     app.add_routes([
@@ -3819,6 +3821,7 @@ async def main():
                        comment_candidates=comment_candidates)
     global AUTOPILOT_HUB
     AUTOPILOT_HUB = app["automatic_hub"]
+    login.autopilot_status = AUTOPILOT_HUB.bot_status
     AUTOPILOT_HUB.on_post = login.notify_publication
     AUTOPILOT_HUB.on_discovery = lambda ident: publish({"type": "publication", "channel": ident})
     app[channels.ORDER_JOBS_DIRECTORY] = BASE_DIR / "order_jobs"
@@ -3902,7 +3905,8 @@ async def main():
 
 if __name__ == "__main__":
     try:
-        asyncio.run(main())
+        with panel_runtime.single_instance(BASE_DIR):
+            asyncio.run(main())
     except KeyboardInterrupt:
         print("\n[STOP] Программа остановлена.", flush=True)
     except Exception as exc:

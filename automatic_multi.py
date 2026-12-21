@@ -8,12 +8,16 @@ import asyncio
 import hashlib
 import json
 import logging
+import math
+from html import escape
 from pathlib import Path
+from time import monotonic
 
 from aiohttp import web
 
 import panel_users
-from automatic import MAX_PARALLEL_ACTIONS, MembershipRequests, Monitor, clean_link, utc_now
+from automatic import (MAX_PARALLEL_ACTIONS, MOSCOW, MembershipRequests, Monitor, clean_link,
+                       parse_timestamp, utc_now, within_window)
 from comment_agents import CommentAgents
 
 LOG = logging.getLogger(__name__)
@@ -124,6 +128,92 @@ class Hub:
                    for ident in self.order]
         path.write_text(json.dumps({'version': 1, 'channels': records}, ensure_ascii=False, indent=2), encoding='utf-8')
         path.replace(self.registry_path)
+
+    @staticmethod
+    def _channel_health(mon, now, connected):
+        if not mon.state['active']:
+            return '🔴 выключен'
+        if not mon.task or mon.task.done() or mon.task.cancelling():
+            return '🔴 мониторинг остановлен'
+        if mon.discovery_after > now:
+            return f'🟡 пауза Telegram ещё {math.ceil(mon.discovery_after - now)} с'
+        if not connected:
+            return '🔴 нет подключения к Telegram'
+        if mon.state.get('error'):
+            return '🟡 ошибка мониторинга'
+        if mon.last_discovery_success is None:
+            return '🟡 ждём первое чтение'
+        age = max(0, int(now - mon.last_discovery_success))
+        if age >= 10:
+            return f'🟡 задержка · канал прочитан {age} с назад'
+        mode = '' if mon.state.get('execute_plan') else ' · только наблюдение'
+        return f'🟢 готов · канал прочитан {age} с назад{mode}'
+
+    def bot_status(self, page):
+        """Read only the current page of active post snapshots for the owner bot."""
+        now = utc_now()
+        monitors = list(self.monitors.values())
+        posts = [(parse_timestamp(post['post_date']), mon, post)
+                 for mon in monitors for post in mon.state['posts']
+                 if not post.get('missing') and within_window(post, now)]
+        posts.sort(key=lambda item: (item[0], item[2]['post_id']), reverse=True)
+        size = 6
+        channel_size = 10
+        channel_pages = math.ceil(len(monitors) / channel_size)
+        pages = max(1, channel_pages, math.ceil(len(posts) / size))
+        page = min(max(0, page), pages - 1)
+        lines = ['🤖 <b>Автопилот</b> · ' + now.astimezone(MOSCOW).strftime('%H:%M:%S МСК'),
+                 '<b>Готовность к новым постам</b>']
+        if not monitors:
+            lines.append('Нет подключённых каналов.')
+        else:
+            connected = bool(self.clients())
+            tick = monotonic()
+            start = page % channel_pages * channel_size
+            for mon in monitors[start:start + channel_size]:
+                name = escape(mon.state['channel'].rstrip('/').split('/')[-1])
+                lines.append(f"@{name} — {self._channel_health(mon, tick, connected)}")
+        lines.append(f"\nАктивные посты: {len(posts)}")
+        if not posts:
+            lines.append('Сейчас нет активных постов.')
+        elif page * size >= len(posts):
+            lines.append('Посты показаны на предыдущих страницах.')
+        for _, mon, post in posts[page * size:(page + 1) * size]:
+            data = mon.snapshot_post(post, now)
+            channel = mon.state['channel']
+            ident = int(data['post_id'])
+            link = escape(channel.rstrip('/'))
+            label = escape(channel.rstrip('/').split('/')[-1])
+            paused = not mon.state['active'] or not data['execution_enabled']
+            title = f'<a href="{link}/{ident}">@{label} · пост №{ident}</a>'
+            lines.extend(['', title + (' · пауза' if paused else '')])
+            for key, name, field in (('views', '👁 Просмотры', 'view_target'),
+                                     ('reactions', '❤️ Реакции', 'reaction_target'),
+                                     ('reposts', '↗️ Репосты', 'repost_target')):
+                summary = data['execution_' + key]
+                target = summary['target'] or data.get(field) or 0
+                due = parse_timestamp(summary['next_due_at'])
+                if target and summary['done'] >= target:
+                    status = 'готово'
+                elif paused:
+                    status = 'пауза'
+                elif due:
+                    seconds = math.ceil((due - now).total_seconds())
+                    hours, rest = divmod(seconds, 3600)
+                    minutes, secs = divmod(rest, 60)
+                    status = f'через {hours:02}:{minutes:02}:{secs:02}' if seconds > 0 else 'в очереди'
+                elif summary['running']:
+                    status = 'выполняется'
+                elif key == 'reactions' and (data.get('suggestion') or {}).get('status') == 'pending':
+                    status = 'готовится план'
+                else:
+                    status = 'время не назначено' if target else 'нет плана'
+                if summary['errors']:
+                    status += f" · ошибок: {summary['errors']}"
+                lines.append(f"{name} <b>{summary['done']}/{target}</b> · {status}")
+        if pages > 1:
+            lines.append(f'\nСтраница {page + 1}/{pages}')
+        return '\n'.join(lines), page, pages
 
     def snapshot(self, request=None):
         user = panel_users.access(request)
