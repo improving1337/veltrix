@@ -15,6 +15,40 @@ from automatic_multi import Hub, _JsonRequest, channel_key
 
 
 class ViewCurveTests(unittest.TestCase):
+    def test_next_schedule_skips_overdue_and_finished_actions(self):
+        now = datetime(2026, 12, 8, tzinfo=timezone.utc)
+        plan = {'actions': [
+            dict(status=status, due=(now + timedelta(seconds=offset)).isoformat())
+            for status, offset in [('pending', -60), ('done', 5), ('pending', 80), ('pending', 18)]]}
+        summary = automatic.execution_summary(plan, now)
+        self.assertEqual(summary['next_scheduled_at'], (now + timedelta(seconds=18)).isoformat())
+        self.assertIsNone(automatic.execution_summary(plan, now + timedelta(minutes=2))['next_scheduled_at'])
+
+
+    def test_reactions_follow_completed_views_and_catch_up_after_delay(self):
+        now = datetime(2026, 12, 8, tzinfo=timezone.utc)
+        views = {'actions': [
+            dict(account=i, status='pending', due=(now + timedelta(minutes=i)).isoformat())
+            for i in range(100)]}
+        reactions = {'actions': [
+            dict(account=i, status='pending', due=now.isoformat()) for i in range(10)]}
+        pool = set(range(100))
+        changed, ready = automatic.sync_reactions(views, reactions, now, pool)
+        self.assertTrue(changed)
+        self.assertEqual(ready, {0})
+        for action in views['actions'][:50]:
+            action['status'] = 'done'
+        reactions['actions'][0]['status'] = 'done'
+        later = now + timedelta(hours=2)
+        changed, ready = automatic.sync_reactions(views, reactions, later, pool)
+        self.assertFalse(changed)
+        self.assertEqual(ready, {1, 2, 3, 4})
+        for action in views['actions']:
+            action['status'] = 'done'
+        self.assertEqual(automatic.sync_reactions(views, reactions, later, pool)[1], set(range(1, 10)))
+        self.assertEqual(automatic.sync_reactions({'actions': []}, reactions, later, pool), (False, None))
+
+
     def test_hybrid_opening_matches_scheduled_views_and_keeps_a_morning_rise(self):
         for hour, bounds in ((0, (30, 32)), (6, (33, 37)), (14, (38, 42)), (23, (33, 37))):
             with self.subTest(hour=hour):

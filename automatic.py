@@ -709,6 +709,32 @@ MAX_ACTIONS_PER_TICK = 4
 MAX_PARALLEL_ACTIONS = 3
 
 
+def sync_reactions(view_plan, reaction_plan, now, pool):
+    """Match pending reactions to view milestones, including late recommendations."""
+    views = sorted((a for a in view_plan['actions'] if a['status'] != 'duplicate'),
+                   key=lambda a: a['due'])
+    reactions = [a for a in reaction_plan['actions'] if a['status'] != 'duplicate']
+    if not views or not reactions:
+        return False, None
+    pending = sorted((a for a in reactions if a['status'] == 'pending'), key=lambda a: a['due'])
+    completed = sum(a['status'] == 'done' for a in views)
+    # Start together, then round the proportional target to the nearest integer.
+    opening = any(a['status'] == 'pending' and a['account'] in pool
+                  and parse_timestamp(a['due']) <= now for a in views)
+    changed = not reaction_plan.get('synced_to_views')
+    reaction_plan['synced_to_views'] = True
+    ready = set()
+    for i, action in enumerate(pending, start=len(reactions) - len(pending)):
+        milestone = math.ceil((i + 0.5) * len(views) / len(reactions)) if i else 1
+        due = views[milestone - 1]['due']
+        if action['due'] != due:
+            action['due'] = due
+            changed = True
+        if completed >= milestone or (i == 0 and opening):
+            ready.add(action['account'])
+    return changed, ready
+
+
 def timed_slots(total, weights, published, now, *, day2_pct=None, retained=(), deadline=None, opening_pct=None,
                 next_hours=(None, None), opening_burst=True):
     """Spread new actions through the future part of the publication window."""
@@ -797,7 +823,7 @@ def timed_slots(total, weights, published, now, *, day2_pct=None, retained=(), d
     return sorted(slots)
 
 
-def execution_summary(plan):
+def execution_summary(plan, now=None):
     """Public counters and the next scheduled time, without account identities.
 
     The next time is taken from the persisted action schedule rather than from
@@ -812,7 +838,10 @@ def execution_summary(plan):
     running = sum(a.get('status') == 'running' for a in actions)
     next_due = [parse_timestamp(a.get('due')) for a in actions if a.get('status') == 'pending']
     next_due = [due for due in next_due if due is not None]
+    now = now or utc_now()
+    upcoming = min((due for due in next_due if due > now), default=None)
     return {'target': target, 'done': done, 'pending': pending,
+            'next_scheduled_at': upcoming.isoformat() if upcoming else None,
             'errors': errors, 'running': running,
             'next_due_at': min(next_due).isoformat() if next_due else None,
             'completed': target > 0 and done >= target and not (pending or running or errors)}
@@ -1222,16 +1251,16 @@ class Monitor:
         reaction_plan = execution.get('reactions') or {}
         result['model_reaction_hours'] = apportion(
             reaction_plan.get('target', suggestion.get('total', 0)), self.reaction_weights(post))
-        result['execution_views'] = execution_summary(execution.get('views'))
-        result['execution_reactions'] = execution_summary(execution.get('reactions'))
+        result['execution_views'] = execution_summary(execution.get('views'), now)
+        result['execution_reactions'] = execution_summary(execution.get('reactions'), now)
         result['reaction_target'] = reaction_plan.get('target', suggestion.get('total', post.get('reaction_budget', 0)))
-        result['execution_reposts'] = execution_summary(execution.get('reposts'))
+        result['execution_reposts'] = execution_summary(execution.get('reposts'), now)
         result['repost_target'] = post_repost_target(post, result['view_target'], settings.get('max_reposts'))
         if post.get('giveaway') and not reaction_plan:
             result['reaction_target'] = 0
         poll = post.get('poll')
         if poll:
-            result['execution_votes'] = execution_summary(execution.get('votes'))
+            result['execution_votes'] = execution_summary(execution.get('votes'), now)
             target = vote_target(result['view_target'], poll['percent']) if poll['weights'] else 0
             votes = execution.get('votes') or {}
             choices = (votes.get('signature') or {}).get('options')
@@ -1874,6 +1903,8 @@ class Monitor:
         else:
             hours = settings['hours']
         weights = post['view_curve'] if new_view_timing else hours
+        if service == 'reactions' and execution.get('views', {}).get('actions'):
+            weights = post.get('view_curve') or hours
         day2_pct = settings['view_day2_pct'] if new_view_timing else None
         hybrid_views = service == 'views' and 'hybrid_opening_pct' in post
         if hybrid_views:
@@ -1976,7 +2007,10 @@ class Monitor:
                 if not within_window(post, now) or post.get('missing') or not settings['execute_plan']:
                     continue
                 giveaway = bool(post.get('giveaway'))
-                reactions_open = not giveaway and within_window(post, now, MONITOR_HOURS)
+                reactions_open = not giveaway and (
+                    within_window(post, now, MONITOR_HOURS)
+                    or bool(post.get('execution', {}).get('reactions', {}).get('synced_to_views'))
+                )
                 votes_open = not giveaway and poll_open(post, now)
                 pool = live
                 if settings['subscribers_only']:
@@ -2030,6 +2064,11 @@ class Monitor:
                 elif reactions_open and opening and pool:
                     planned |= self.update_execution_plan(post, 'reactions', 1, [(opening['emoji'], 1)], now, pool)
                     post['execution']['reactions']['opening_only'] = True
+                ready_reactions = None
+                if reaction_ready or (reactions_open and opening and pool):
+                    changed, ready_reactions = sync_reactions(
+                        view_plan, post['execution']['reactions'], now, pool)
+                    planned |= changed
                 for service, plan in post.get('execution', {}).items():
                     if giveaway and service != 'views':
                         continue
@@ -2038,6 +2077,8 @@ class Monitor:
                     if service == 'reactions' and not (reaction_ready or (reactions_open and opening)):
                         continue
                     for action in plan['actions']:
+                        if service == 'reactions' and ready_reactions is not None and action['account'] not in ready_reactions:
+                            continue
                         if (action['status'] == 'pending' and action['account'] in pool
                                 and parse_timestamp(action['due']) <= now):
                             due.append((parse_timestamp(action['due']), post['post_id'], service, action['account']))

@@ -518,15 +518,19 @@ function PostDetail({post,close}) {
       <div className="grid gap-2 sm:grid-cols-2">
         {actions.map(([key,label])=>{
           const action=progress(post,key)
-          const seconds=action.next_due_at?Math.max(0,Math.ceil((Date.parse(action.next_due_at)-now)/1000)):null
-          const next=seconds>0?'Через '+(seconds>=3600?Math.floor(seconds/3600)+' ч ':'')+
-            (seconds>=60?Math.floor(seconds%3600/60)+' мин ':'')+seconds%60+' с':'В ближайшей очереди'
+          const scheduled=[action.next_due_at,action.next_scheduled_at].find(time=>Date.parse(time)>now)
+          const seconds=Math.ceil((Date.parse(scheduled)-now)/1000)
+          const delay=(seconds>=3600?Math.floor(seconds/3600)+' ч ':'')+
+            (seconds>=60?Math.floor(seconds%3600/60)+' мин ':'')+seconds%60+' с'
+          const next=scheduled?'Следующее по плану через '+delay+' · '+moscow(scheduled,{dateStyle:'short',timeStyle:'medium'})+' МСК':
+            action.next_due_at?'Время по плану наступило · ждём запуска':null
           return action?.target>0&&<div key={key} className="grid gap-2 rounded-lg border border-divider p-3 text-sm">
             <span className="flex justify-between gap-2">{label}<b>{action.done}/{action.target}</b></span>
             <Progress value={100*action.done/action.target} aria-label={label}/>
             <span className="text-xs text-muted-foreground">{post.status==='deleted'?'Выполнение прекращено':
-              seconds!=null?next+' · '+moscow(action.next_due_at):action.running?'Выполняется':
-                key==='reactions'&&post.suggestion?.status==='pending'?'Готовится план реакций':'В ожидании: '+action.pending} · ошибок: {action.errors}</span>
+              action.running?'Выполняется'+(scheduled?' · '+next:''):next||(
+                action.completed?'План выполнен':
+                key==='reactions'&&post.suggestion?.status==='pending'?'Готовится план реакций':'В ожидании: '+action.pending)} · ошибок: {action.errors}</span>
           </div>
         })}
       </div>
