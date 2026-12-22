@@ -272,7 +272,7 @@ function ChannelSchedule({channel,path,refresh}) {
       </tr>)}</tbody>
     </table>}
     <p className="text-sm text-muted-foreground">На первые 10 секунд после публикации запланировано 15% просмотров первого часа.</p>
-    {hybrid?<p className="text-sm text-muted-foreground">Первый час: 38–42% днём и 30–32% глубокой ночью по МСК. Далее плавный спад с небольшим утренним подъёмом в пределах 48 часов.</p>:
+    {hybrid?<p className="text-sm text-muted-foreground">На первый час приходится 36–38% просмотров днём и 30–32% глубокой ночью по МСК. Далее плавный спад с небольшим утренним подъёмом в пределах 48 часов.</p>:
       <ScheduleBars key={hourField} values={form[hourField]} realistic={realistic}
         onChange={values=>update(hourField,values)}/>}
     <FormActions>

@@ -49,8 +49,25 @@ class ViewCurveTests(unittest.TestCase):
         self.assertEqual(automatic.sync_reactions({'actions': []}, reactions, later, pool), (False, None))
 
 
+    def test_hybrid_reaction_intervals_vary_but_survive_restart(self):
+        now = datetime(2026, 12, 8, tzinfo=timezone.utc)
+        views = {'actions': [dict(account=i, status='done' if i < 50 else 'pending',
+                                  due=(now + timedelta(seconds=i)).isoformat()) for i in range(100)]}
+        reactions = {'actions': [dict(account=i, status='pending', due=now.isoformat()) for i in range(10)]}
+        schedules = []
+        for seed in ('post1', 'post2'):
+            _, ready = automatic.sync_reactions(views, reactions, now, {}, timing_seed=seed)
+            self.assertEqual(len(ready), 5)
+            restored = json.loads(json.dumps(reactions))
+            self.assertFalse(automatic.sync_reactions(views, restored, now, {}, timing_seed=seed)[0])
+            times = [(automatic.parse_timestamp(a['due']) - now).total_seconds() for a in reactions['actions']]
+            self.assertEqual(times[0], 0)
+            self.assertEqual([t // 10 for t in times], list(range(10)))
+            schedules.append(times)
+        self.assertNotEqual(*schedules)
+
     def test_hybrid_opening_matches_scheduled_views_and_keeps_a_morning_rise(self):
-        for hour, bounds in ((0, (30, 32)), (6, (33, 37)), (14, (38, 42)), (23, (33, 37))):
+        for hour, bounds in ((0, (30, 32)), (6, (33, 35)), (14, (36, 38)), (23, (33, 35))):
             with self.subTest(hour=hour):
                 published = datetime(2026, 12, 8, hour, tzinfo=automatic.MOSCOW)
                 rng = MagicMock()
@@ -62,7 +79,7 @@ class ViewCurveTests(unittest.TestCase):
                 self.assertEqual((opening, upper), bounds)
                 counts = automatic.view_counts(10000, weights, None, opening)
                 slots = automatic.timed_slots(10000, weights, published, published,
-                                              opening_pct=opening)
+                                              opening_pct=opening, hybrid_views=True)
                 by_hour = [0] * 48
                 for slot in slots:
                     age = automatic.parse_timestamp(slot) - published
@@ -72,7 +89,13 @@ class ViewCurveTests(unittest.TestCase):
                 self.assertEqual(sum(automatic.parse_timestamp(s) < published + timedelta(seconds=10)
                                      for s in slots), 15 * opening)
                 self.assertEqual(sum(automatic.parse_timestamp(s) < published + timedelta(seconds=30)
-                                     for s in slots), 50 * opening)
+                                     for s in slots), 30 * opening)
+                ages = [(automatic.parse_timestamp(s) - published).total_seconds() for s in slots]
+                quarters = [sum(30 + i * 892.5 <= age < 30 + (i + 1) * 892.5 for age in ages)
+                            for i in range(4)]
+                self.assertEqual(quarters, sorted(quarters, reverse=True))
+                self.assertAlmostEqual(sum(3540 <= age < 3600 for age in ages),
+                                       counts[1] / 60, delta=3)
                 self.assertGreater(counts[23], counts[24])
                 if hour == 0:
                     rounded = automatic.view_counts(250, weights, None, opening)
@@ -80,13 +103,39 @@ class ViewCurveTests(unittest.TestCase):
                     self.assertGreaterEqual(morning_peak - rounded[5], 3)
                     self.assertGreaterEqual(morning_peak - rounded[10], 3)
 
+    def test_hybrid_evening_falls_to_moscow_night_then_recovers(self):
+        for hour in (20, 21, 22):
+            local = datetime(2026, 12, 22, hour, 20, tzinfo=automatic.MOSCOW)
+            for seed in range(20):
+                with self.subTest(hour=hour, seed=seed):
+                    weights, opening = automatic.hybrid_view_profile(
+                        local.astimezone(timezone.utc), 8.5, random.Random(seed))
+                    counts = automatic.view_counts(461, weights, None, opening)
+                    self.assertEqual(sum(counts), 461)
+                    self.assertGreater(counts[1], .45 * counts[0])
+                    self.assertEqual(counts[:6], sorted(counts[:6], reverse=True))
+                    trough = 24 + 4 - hour
+                    self.assertLessEqual(counts[trough], 7)
+                    self.assertLess(counts[trough], counts[trough - 3])
+                    self.assertGreater(counts[trough + 4], 2 * counts[trough])
+                    self.assertGreater(counts[trough + 4], counts[trough + 8])
+
+    def test_hybrid_second_hour_does_not_accelerate_after_opening(self):
+        for hour in range(24):
+            published = datetime(2026, 12, 22, hour, tzinfo=automatic.MOSCOW)
+            for seed in range(10):
+                weights, opening = automatic.hybrid_view_profile(published, 8.5, random.Random(seed))
+                counts = automatic.view_counts(10000, weights, None, opening)
+                self.assertLessEqual(counts[1], 70 * opening)
+                self.assertEqual(sum(counts), 10000)
+
     def test_late_evening_hybrid_has_an_early_tail_and_visible_morning_rise(self):
         published = datetime(2026, 12, 8, 22, 1, tzinfo=automatic.MOSCOW)
-        rng = MagicMock(randint=lambda *_: 40, uniform=lambda *_: 0)
+        rng = MagicMock(randint=lambda *_: 36, uniform=lambda *_: 0)
         weights, opening = automatic.hybrid_view_profile(published, 8.5, rng)
-        counts = automatic.view_counts(250, weights, None, opening)
-        self.assertEqual((counts[0], sum(counts)), (100, 250))
-        self.assertGreaterEqual(counts[1], 20)
+        counts = automatic.view_counts(2500, weights, None, opening)
+        self.assertEqual((counts[0], sum(counts)), (900, 2500))
+        self.assertGreaterEqual(counts[1], 200)
         self.assertGreater(counts[1], counts[2])
         self.assertGreater(counts[2], counts[3])
         self.assertGreater(counts[9], counts[8])
@@ -98,10 +147,10 @@ class ViewCurveTests(unittest.TestCase):
         plans = []
         for seed in (4, 11):
             rng = random.Random(seed)
-            rng.randint = lambda *_: 40
+            rng.randint = lambda *_: 36
             weights, opening = automatic.hybrid_view_profile(published, 8.5, rng)
-            counts = automatic.view_counts(300, weights, None, opening)
-            self.assertEqual((counts[0], sum(counts)), (120, 300))
+            counts = automatic.view_counts(3000, weights, None, opening)
+            self.assertEqual((counts[0], sum(counts)), (1080, 3000))
             self.assertGreater(max(counts[9:11]), counts[7])
             plans.append(counts)
         self.assertNotEqual(plans[0][2:8], plans[1][2:8])

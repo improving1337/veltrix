@@ -35,6 +35,7 @@ DEFAULT_VIEW_ACTIVITY = [43, 29, 20, 13, 12, 15, 26, 47, 73, 80, 75, 67,
 DEFAULT_VIEW_DAY2_PCT = 10
 DEFAULT_MORNING_PEAK = 8.5
 VIEW_HOURS = 48
+HYBRID_FIRST_30S_PCT = 30
 VIEW_SHAPE_SPREAD = .07
 MOSCOW = timezone(timedelta(hours=3))
 
@@ -575,30 +576,43 @@ def view_day_totals(total, day2_pct):
 
 
 def hybrid_view_profile(published, morning_peak, rng=random):
-    """Reserve the first hour and weight the rest with a decaying morning wave."""
+    """Blend post-age decay with a Moscow night trough and a configurable morning peak."""
     local = published.astimezone(MOSCOW)
     hour = local.hour + local.minute / 60 + local.second / 3600
     # Ease down from 22:00 to midnight and back up from 05:00 to 07:00.
     night_hour = hour - 24 if hour >= 18 else hour
     night = max(0, min(1, (night_hour + 2) / 2, (7 - night_hour) / 2))
     night *= night * (3 - 2 * night)
-    baseline = round(40 - 10 * night)
-    opening = rng.randint(max(30, baseline - 2), baseline + 2)
+    baseline = round(37 - 6 * night)
+    opening = rng.randint(baseline - 1, baseline + 1)
     peak_age = (morning_peak - hour) % 24
     # Late evening posts also carry into the next morning, even at the daytime opening share.
     overnight = max(0, min(1, (night_hour + 6) / 4, (7 - night_hour) / 2))
     overnight *= overnight * (3 - 2 * overnight)
-    hourly_variation = [rng.uniform(-.18, .18) for _ in range(VIEW_HOURS)]
+    hourly_variation = [rng.uniform(-.12, .12) for _ in range(VIEW_HOURS)]
 
     def weight(age):
-        decay = math.exp(-age / 8)
-        early_tail = .9 * math.exp(-max(0, age - 1) / 2)
-        wave = math.exp(-.5 * ((age - peak_age) / 1.3) ** 2)
-        baseline = early_tail + decay * (1 + (.65 + 1.75 * overnight) * wave)
-        return baseline * (1 + hourly_variation[int(age)] * (1 - .65 * wave))
+        # The dip follows Moscow time, while the initial decline follows post age.
+        distance = (hour + age - 4.5 + 12) % 24 - 12
+        # A fresh overnight post already has a reduced first hour. Phase in
+        # the trough gradually, and let the long tail decay on the second day.
+        dip = .80 * math.exp(-.5 * (distance / 2.2) ** 2) * min(1, max(0, (22 - age) / 5))
+        activity = 1 - dip
+        fresh = night * min(1, max(0, (5 - age) / 3))
+        early = math.exp(-(age - 1.5) / 2.1) * (activity + fresh * dip)
+        tail = .07 * math.exp(-age / 11) * activity
+        wave = math.exp(-.5 * ((age - peak_age) / 1.65) ** 2)
+        morning = (.04 + .11 * overnight) * wave
+        variation = hourly_variation[int(age)] * (1 - .7 * wave)
+        return (early + tail + morning) * (1 + variation)
 
-    return [sum(weight(h + (part + .5) / 4) for part in range(4)) / 4
-            for h in range(VIEW_HOURS)], opening
+    weights = [sum(weight(h + (part + .5) / 4) for part in range(4)) / 4
+               for h in range(VIEW_HOURS)]
+    # The first 30 seconds use 30% of hour one. Keep hour two below
+    # the remaining pace even on posts published near the night trough.
+    second_pct = (100 - HYBRID_FIRST_30S_PCT) * opening / 100
+    weights[1] = min(weights[1], sum(weights[2:]) * second_pct / (100 - opening - second_pct))
+    return weights, opening
 
 
 def validate_view_profile(activity, percent, morning_peak=DEFAULT_MORNING_PEAK, opening=None, next_hours=(None, None)):
@@ -709,7 +723,7 @@ MAX_ACTIONS_PER_TICK = 4
 MAX_PARALLEL_ACTIONS = 3
 
 
-def sync_reactions(view_plan, reaction_plan, now, pool):
+def sync_reactions(view_plan, reaction_plan, now, pool, *, timing_seed=None):
     """Match pending reactions to view milestones, including late recommendations."""
     views = sorted((a for a in view_plan['actions'] if a['status'] != 'duplicate'),
                    key=lambda a: a['due'])
@@ -718,14 +732,19 @@ def sync_reactions(view_plan, reaction_plan, now, pool):
         return False, None
     pending = sorted((a for a in reactions if a['status'] == 'pending'), key=lambda a: a['due'])
     completed = sum(a['status'] == 'done' for a in views)
-    # Start together, then round the proportional target to the nearest integer.
+    # Keep one reaction per proportional interval. Seed by publication so
+    # restarts and repeated dispatches preserve the same positions.
+    offsets = [0.5] * len(reactions)
+    if timing_seed is not None:
+        rng = random.Random(str(timing_seed))
+        offsets = [rng.uniform(.05, .95) for _ in reactions]
     opening = any(a['status'] == 'pending' and a['account'] in pool
                   and parse_timestamp(a['due']) <= now for a in views)
     changed = not reaction_plan.get('synced_to_views')
     reaction_plan['synced_to_views'] = True
     ready = set()
     for i, action in enumerate(pending, start=len(reactions) - len(pending)):
-        milestone = math.ceil((i + 0.5) * len(views) / len(reactions)) if i else 1
+        milestone = math.ceil((i + offsets[i]) * len(views) / len(reactions)) if i else 1
         due = views[milestone - 1]['due']
         if action['due'] != due:
             action['due'] = due
@@ -736,7 +755,7 @@ def sync_reactions(view_plan, reaction_plan, now, pool):
 
 
 def timed_slots(total, weights, published, now, *, day2_pct=None, retained=(), deadline=None, opening_pct=None,
-                next_hours=(None, None), opening_burst=True):
+                next_hours=(None, None), opening_burst=True, hybrid_views=False):
     """Spread new actions through the future part of the publication window."""
     published = parse_timestamp(published)
     window = len(weights)
@@ -791,9 +810,13 @@ def timed_slots(total, weights, published, now, *, day2_pct=None, retained=(), d
                                                  reserved_counts, fractions[:24])
     slots = []
 
-    def spread(start, stop, count):
+    def spread(start, stop, count, slowdown=0):
         for j in range(count):
             fraction = (j + random.uniform(.1, .9)) / count
+            if slowdown:
+                # Invert the cumulative share for a linearly decreasing rate.
+                initial = 1 + slowdown
+                fraction = 2 * fraction / (initial + math.sqrt(initial**2 - 4 * slowdown * fraction))
             slots.append((start + (stop - start) * fraction).isoformat())
 
     for h, count in enumerate(by_hour):
@@ -809,7 +832,8 @@ def timed_slots(total, weights, published, now, *, day2_pct=None, retained=(), d
             quota = count + len(saved)
             windows = [(10, max(1, (quota * 15 + 50) // 100))]
             if opening_burst:
-                windows.append((30, (quota + 1) // 2))
+                half_minute = (quota * HYBRID_FIRST_30S_PCT + 50) // 100 if hybrid_views else (quota + 1) // 2
+                windows.append((30, half_minute))
             for seconds, cumulative in windows:
                 boundary = published + timedelta(seconds=seconds)
                 if not start < boundary < stop:
@@ -819,7 +843,12 @@ def timed_slots(total, weights, published, now, *, day2_pct=None, retained=(), d
                 spread(start, boundary, take)
                 count -= take
                 start = boundary
-        spread(start, stop, count)
+        slowdown = 0
+        if hybrid_views and h == 0 and count and len(by_hour) > 1:
+            # End at the second-hour rate without accelerating on a rising profile.
+            duration_hours = (stop - start).total_seconds() / 3600
+            slowdown = max(0, 1 - by_hour[1] * duration_hours / count)
+        spread(start, stop, count, slowdown)
     return sorted(slots)
 
 
@@ -1962,7 +1991,7 @@ class Monitor:
             opening_pct, next_hours = post['hybrid_opening_pct'], (None, None)
         slots = timed_slots(needed, weights, post['post_date'], now, day2_pct=day2_pct,
                             retained=fixed + pending, deadline=deadline, opening_pct=opening_pct,
-                            next_hours=next_hours)
+                            next_hours=next_hours, hybrid_views=hybrid_views)
         if (slots and service in ('views', 'reactions', 'reposts') and not (fixed or pending)
                 and not (service == 'views' and day2_pct == 100)
                 and parse_timestamp(slots[0]) < parse_timestamp(post['post_date']) + timedelta(hours=1)):
@@ -2067,7 +2096,8 @@ class Monitor:
                 ready_reactions = None
                 if reaction_ready or (reactions_open and opening and pool):
                     changed, ready_reactions = sync_reactions(
-                        view_plan, post['execution']['reactions'], now, pool)
+                        view_plan, post['execution']['reactions'], now, pool,
+                        timing_seed=post['post_date'] if 'hybrid_opening_pct' in post else None)
                     planned |= changed
                 for service, plan in post.get('execution', {}).items():
                     if giveaway and service != 'views':
