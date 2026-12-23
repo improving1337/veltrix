@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 
 from aiohttp import web
+from state_io import write_in_thread
 from telethon import errors, functions
 
 
@@ -81,7 +82,7 @@ class AccountSecurity:
         # Do not revoke another session which this panel is also using.
         if sum(getattr(a.me, "id", None) == account.me.id for a in self.accounts().values()) > 1:
             record["error"] = "Этот Telegram-аккаунт добавлен несколько раз; оставьте одну сессию в панели."
-            self.save()
+            await write_in_thread(self.save)
             return
         now = self.clock()
         if now < record.get("next_2fa_check", 0) and now < record.get("next_sessions_check", 0):
@@ -99,7 +100,7 @@ class AccountSecurity:
                 record["next_2fa_check"] = now + 86400
                 record["two_factor_status"] = "Не подтверждено; повтор через 24 часа"
                 record["error"] = type(exc).__name__
-            self.save()
+            await write_in_thread(self.save)
         # Password errors do not prevent an independent session check.
         if now >= record.get("next_sessions_check", 0):
             try:
@@ -109,7 +110,7 @@ class AccountSecurity:
                     raise RuntimeError("CurrentSessionMissing")
                 if len(auths) > 1:
                     record["session_status"] = "Проверяется завершение других сессий"
-                    self.save()
+                    await write_in_thread(self.save)
                     confirmed = await self.request(account.client(functions.auth.ResetAuthorizationsRequest()))
                     if not confirmed:
                         raise RuntimeError("SessionResetUnconfirmed")
@@ -131,7 +132,7 @@ class AccountSecurity:
                 record["next_sessions_check"] = now + 86400
                 record["error"] = type(exc).__name__
         record["checked_at"] = self.clock()
-        self.save()
+        await write_in_thread(self.save)
 
     async def ensure_2fa(self, account, record, identity, *, password_factory=lambda: secrets.token_urlsafe(24)):
         password_info = await self.request(account.client(functions.account.GetPasswordRequest()))
@@ -197,7 +198,7 @@ class AccountSecurity:
                 raise web.HTTPBadRequest(text='{"error":"enabled должен быть boolean"}', content_type="application/json")
             async with self.lock:
                 self.state["enabled"] = data["enabled"]
-                self.save()
+                await write_in_thread(self.save)
             return web.json_response({"enabled": self.state["enabled"]})
 
         app.router.add_get("/api/security", status)

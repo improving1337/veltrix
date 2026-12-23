@@ -11,6 +11,7 @@ import math
 import os
 import random
 import re
+import tempfile
 from copy import copy, deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -20,6 +21,8 @@ from types import SimpleNamespace
 from weakref import WeakValueDictionary
 
 from aiohttp import web
+
+from state_io import write_in_thread
 
 import panel_users
 from deepseek import chat as deepseek_chat
@@ -719,8 +722,9 @@ POLL_SECONDS = 600
 DISCOVERY_SECONDS = 1
 MAX_STORED_POSTS = 300
 NEW_POST_BATCH = 100
-MAX_ACTIONS_PER_TICK = 4
 MAX_PARALLEL_ACTIONS = 3
+DISCOVERY_TIMEOUT = 20
+ACTION_TIMEOUT = 90
 
 
 def sync_reactions(view_plan, reaction_plan, now, pool, *, timing_seed=None):
@@ -738,16 +742,17 @@ def sync_reactions(view_plan, reaction_plan, now, pool, *, timing_seed=None):
     if timing_seed is not None:
         rng = random.Random(str(timing_seed))
         offsets = [rng.uniform(.05, .95) for _ in reactions]
-    opening = any(a['status'] == 'pending' and a['account'] in pool
-                  and parse_timestamp(a['due']) <= now for a in views)
+    opening = any(a['status'] == 'running' or (
+        a['status'] == 'pending' and a['account'] in pool and parse_timestamp(a['due']) <= now
+    ) for a in views)
     changed = not reaction_plan.get('synced_to_views')
     reaction_plan['synced_to_views'] = True
     ready = set()
     for i, action in enumerate(pending, start=len(reactions) - len(pending)):
         milestone = math.ceil((i + offsets[i]) * len(views) / len(reactions)) if i else 1
         due = views[milestone - 1]['due']
-        if action['due'] != due:
-            action['due'] = due
+        if action['due'] != due or action.get('after_views') != milestone:
+            action.update(due=due, after_views=milestone)
             changed = True
         if completed >= milestone or (i == 0 and opening):
             ready.add(action['account'])
@@ -864,14 +869,16 @@ def execution_summary(plan, now=None):
     done = sum(a.get('status') == 'done' for a in actions)
     pending = sum(a.get('status') == 'pending' for a in actions)
     errors = sum(a.get('status') in ('error', 'unknown') for a in actions)
-    running = sum(a.get('status') == 'running' for a in actions)
+    running = [a for a in actions if a.get('status') == 'running']
+    sending = min((stamp for a in running if (stamp := parse_timestamp(a.get('sending_at')))), default=None)
     next_due = [parse_timestamp(a.get('due')) for a in actions if a.get('status') == 'pending']
     next_due = [due for due in next_due if due is not None]
     now = now or utc_now()
     upcoming = min((due for due in next_due if due > now), default=None)
     return {'target': target, 'done': done, 'pending': pending,
             'next_scheduled_at': upcoming.isoformat() if upcoming else None,
-            'errors': errors, 'running': running,
+            'errors': errors, 'running': len(running),
+            'sending_since': sending.isoformat() if sending else None,
             'next_due_at': min(next_due).isoformat() if next_due else None,
             'completed': target > 0 and done >= target and not (pending or running or errors)}
 
@@ -966,6 +973,10 @@ class Monitor:
             except Exception:
                 LOG.exception('Cannot load automatic monitor state')
         self.task = None
+        self.control_lock = asyncio.Lock()
+        self.save_lock = asyncio.Lock()
+        self.save_requested = self.save_completed = 0
+        self.archived_posts = {}
         self.analysis_tasks = {}
         self.analysis_semaphore = asyncio.Semaphore(2)
         self.lock = asyncio.Lock()
@@ -1012,15 +1023,71 @@ class Monitor:
         if migrated:
             self.save()
 
-    def save(self):
-        self.storage.parent.mkdir(parents=True, exist_ok=True)
-        temp = self.storage.with_suffix('.tmp')
-        # Stream the snapshot instead of allocating a copy of the entire JSON in memory.
-        with temp.open('w', encoding='utf-8') as stream:
-            json.dump(self.state, stream, ensure_ascii=False, separators=(',', ':'))
-        temp.replace(self.storage)
+    @staticmethod
+    def _encode(value):
+        return json.dumps(value, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
 
-    def account_identity(self, name, client=None, recorded_id=None):
+    async def _cache_history(self):
+        # Finished posts no longer receive samples or plans. Allow a grace
+        # period for late replies and exclude jobs that can still change.
+        now = utc_now()
+        busy = set(self.analysis_tasks) | {key[0] for key in self.action_tasks}
+        history = {}
+        deadline = monotonic() + .01
+        for post in tuple(self.state['posts']):
+            if (within_window(post, now, view_window(post) + 1)
+                    or post.get('post_id') in busy or 'settings' not in post
+                    or post.get('giveaway') or post.get('missing')):
+                continue
+            key = id(post)
+            history[key] = self.archived_posts.get(key) or (post, self._encode(post))
+            if monotonic() >= deadline:
+                await asyncio.sleep(0)
+                deadline = monotonic() + .01
+        self.archived_posts = history
+
+    def _snapshot_parts(self):
+        # Freeze the live state in one loop turn. Avoid allocating one large
+        # Unicode string or concatenating all historical posts on every save.
+        header = self._encode({k: v for k, v in self.state.items() if k != 'posts'})
+        chunks = [header[:-1], b',"posts":[']
+        for index, post in enumerate(self.state['posts']):
+            if index:
+                chunks.append(b',')
+            cached = self.archived_posts.get(id(post))
+            chunks.append(cached[1] if cached else self._encode(post))
+        chunks.append(b']}')
+        return chunks
+
+    def _write_snapshot(self, chunks):
+        self.storage.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=self.storage.parent, delete=False) as stream:
+            temp = Path(stream.name)
+            try:
+                stream.writelines(chunks)
+                stream.close()
+                temp.replace(self.storage)
+            finally:
+                temp.unlink(missing_ok=True)
+
+    def save(self):
+        """Synchronous initialization and offline callers only."""
+        self.archived_posts.clear()
+        self._write_snapshot(self._snapshot_parts())
+
+    async def persist(self):
+        # A writer includes all mutations already queued when it takes the lock.
+        self.save_requested += 1
+        request = self.save_requested
+        async with self.save_lock:
+            if request <= self.save_completed:
+                return
+            await self._cache_history()
+            revision = self.save_requested
+            await write_in_thread(self._write_snapshot, self._snapshot_parts())
+            self.save_completed = revision
+
+    def account_identity(self, name, client=None, recorded_id=None, *, ids=None):
         """Stable user identity when possible; fall back to the live client/name.
 
         `recorded_id` keeps an attempted action reserved even if the original
@@ -1028,7 +1095,8 @@ class Monitor:
         """
         if recorded_id and str(recorded_id).startswith('tg:'):
             return recorded_id
-        ids = self.account_ids() or {}
+        if ids is None:
+            ids = self.account_ids() or {}
         user_id = ids.get(name)
         if user_id is None and client is not None:
             user_id = getattr(client, '_self_id', None)
@@ -1041,20 +1109,17 @@ class Monitor:
     def live_accounts(self):
         """One session per real Telegram user, even when aliases are connected."""
         chosen = {}
+        ids = self.account_ids() or {}
         for name, client in sorted(self.clients().items()):
             if not client or (callable(getattr(type(client), 'available', None)) and not client.available()) or (
                     not callable(getattr(type(client), 'available', None)) and hasattr(client, 'is_connected') and not client.is_connected()):
                 continue
-            identity = self.account_identity(name, client)
+            identity = self.account_identity(name, client, ids=ids)
             if identity not in chosen:
                 chosen[identity] = (name, client)
         return {name: client for name, client in chosen.values()}
 
-    def action_identity(self, action):
-        name = action.get('account')
-        return self.account_identity(name, self.clients().get(name), action.get('account_id'))
-
-    def deduplicate_actions(self, plan):
+    def deduplicate_actions(self, plan, identity_for):
         """Remove duplicate pending work, and discount historical double attempts.
 
         Prefer an already attempted operation over a pending one: a previous
@@ -1066,14 +1131,14 @@ class Monitor:
         priority = {'done': 0, 'running': 1, 'unknown': 2, 'error': 3, 'pending': 4}
         keep_by_identity = {}
         for action in actions:
-            identity = self.action_identity(action)
+            identity = identity_for(action)
             previous = keep_by_identity.get(identity)
             if previous is None or priority.get(action.get('status'), 5) < priority.get(previous.get('status'), 5):
                 keep_by_identity[identity] = action
         updated = []
         changed = False
         for action in actions:
-            identity = self.action_identity(action)
+            identity = identity_for(action)
             # Persist a stable Telegram identity for future session/alias changes.
             if identity.startswith('tg:') and action.get('account_id') != identity:
                 action['account_id'] = identity
@@ -1136,8 +1201,8 @@ class Monitor:
                                          for name, client in live.items()))
         return {name: live[name] for name, confirmed in zip(live, included) if confirmed}
 
-    def roster_identity(self, name, client):
-        identity = self.account_identity(name, client)
+    def roster_identity(self, name, client, ids=None):
+        identity = self.account_identity(name, client, ids=ids)
         return identity if identity.startswith('tg:') else f'name:{name}'
 
     def subscriber_roster(self):
@@ -1153,7 +1218,8 @@ class Monitor:
         if not isinstance(roster, dict):
             return {}
         identities = set(roster.get('identities', []))
-        return {name: client for name, client in live.items() if self.roster_identity(name, client) in identities}
+        ids = self.account_ids() or {}
+        return {name: client for name, client in live.items() if self.roster_identity(name, client, ids) in identities}
 
     async def refresh_subscriber_roster(self, link, *, force=False):
         async with self.roster_lock:
@@ -1166,12 +1232,13 @@ class Monitor:
             if force:
                 self.membership_cache.clear()
             confirmed = await self.subscriber_accounts(live, channel)
+            ids = self.account_ids() or {}
             self.state['subscriber_roster'] = {
                 'checked_at': utc_now().isoformat(),
                 'channel': link.lower(),
-                'identities': sorted(self.roster_identity(name, client) for name, client in confirmed.items()),
+                'identities': sorted(self.roster_identity(name, client, ids) for name, client in confirmed.items()),
             }
-            self.save()
+            await self.persist()
 
     @staticmethod
     def needs_subscribers(post, settings, reactions_open=True, votes_open=False):
@@ -1213,7 +1280,7 @@ class Monitor:
             self.alerted_posts.pop(next(iter(self.alerted_posts)))
         self.on_post(self.state['channel'], message_id)
 
-    def view_target(self, post, available=None):
+    def view_target(self, post, available=None, *, save=True):
         settings = self.post_settings(post)
         base = max(0, int(settings['max_views']))
         if available is None:
@@ -1229,7 +1296,8 @@ class Monitor:
             high = min(limit, high)
             budget = {'base': base, 'target': random.randint(low, max(low, high))}
             post['view_budget'] = budget
-            self.save()
+            if save:
+                self.save()
         if settings['subscribers_only'] and available < base:
             return available
         return min(available, int(budget['target']))
@@ -1263,7 +1331,7 @@ class Monitor:
         if settings['subscribers_only'] or (age is not None and age >= window * 3600):
             result['view_target'] = planned_views or (post.get('view_budget') or {}).get('target', 0)
         else:
-            result['view_target'] = planned_views or self.view_target(post)
+            result['view_target'] = planned_views or self.view_target(post, save=False)
         if window == VIEW_HOURS:
             curve = post['view_curve']
             percent = settings['view_day2_pct']
@@ -1282,6 +1350,21 @@ class Monitor:
             reaction_plan.get('target', suggestion.get('total', 0)), self.reaction_weights(post))
         result['execution_views'] = execution_summary(execution.get('views'), now)
         result['execution_reactions'] = execution_summary(execution.get('reactions'), now)
+        if reaction_plan.get('synced_to_views'):
+            # The displayed schedule must match the saved per-view milestones.
+            hourly = [0] * window
+            published = parse_timestamp(post['post_date'])
+            for action in reaction_plan['actions']:
+                due = parse_timestamp(action.get('due'))
+                if published and due and action['status'] != 'duplicate':
+                    index = int((due - published).total_seconds() // 3600)
+                    if 0 <= index < window:
+                        hourly[index] += 1
+            result['model_reaction_hours'] = hourly
+            milestone = min((a.get('after_views', 0) for a in reaction_plan['actions']
+                             if a['status'] == 'pending'), default=0)
+            if milestone > 1 and milestone > result['execution_views']['done']:
+                result['execution_reactions']['after_views'] = milestone
         result['reaction_target'] = reaction_plan.get('target', suggestion.get('total', post.get('reaction_budget', 0)))
         result['execution_reposts'] = execution_summary(execution.get('reposts'), now)
         result['repost_target'] = post_repost_target(post, result['view_target'], settings.get('max_reposts'))
@@ -1312,9 +1395,14 @@ class Monitor:
         result.pop('execution', None)  # Don't send account identities or action logs to browser.
         return result
 
+    def monitoring(self):
+        return bool(self.state['active'] and self.task and not self.task.done()
+                    and not self.task.cancelling())
+
     def snapshot(self):
         now = utc_now()
         st = {k: v for k, v in self.state.items() if k not in ('posts', 'subscriber_roster')}
+        st['monitoring'] = self.monitoring()
         roster = self.subscriber_roster()
         st['subscriber_count'] = len(roster['identities']) if roster is not None else None
         st['subscribers_checked_at'] = roster.get('checked_at') if roster is not None else None
@@ -1428,7 +1516,8 @@ class Monitor:
         for start in range(0, len(posts), NEW_POST_BATCH):
             batch = posts[start:start + NEW_POST_BATCH]
             ids = [post['post_id'] for post in batch]
-            messages = await client.get_messages(entity, ids=ids)
+            async with asyncio.timeout(DISCOVERY_TIMEOUT):
+                messages = await client.get_messages(entity, ids=ids)
             if len(ids) == 1 and not isinstance(messages, (tuple, list)):
                 messages = [messages]
             by_id = {message.id: message for message in (messages or [])
@@ -1436,11 +1525,11 @@ class Monitor:
             for post in batch:
                 msg = by_id.get(post['post_id'])
                 if msg is None:
-                    self.mark_deleted(post, now)
+                    await self.mark_deleted(post, now)
                     continue
                 self.sample_message(post, msg, now)
 
-    def mark_deleted(self, post, now):
+    async def mark_deleted(self, post, now):
         post.update(missing=True, deleted_at=now, last_checked=now)
         if poll := post.get('poll'):
             poll['closed'] = True
@@ -1461,7 +1550,7 @@ class Monitor:
             elif entry['status'] == 'queued' and self.stop_giveaway_order:
                 self.stop_giveaway_order(entry['order_id'])
                 entry.update(status='skipped', note='Пост удалён')
-        self.save()
+        await self.persist()
 
     @staticmethod
     def sample_message(post, msg, now):
@@ -1646,7 +1735,7 @@ class Monitor:
         for post in self.state["posts"]:
             if post.get("missing"):
                 if not post.get("deleted_at"):
-                    self.mark_deleted(post, utc_now().isoformat())
+                    await self.mark_deleted(post, utc_now().isoformat())
                 continue
             entry = post.get("giveaway")
             if not entry or entry["status"] != "pending":
@@ -1655,7 +1744,7 @@ class Monitor:
             now = utc_now()
             if not deadline or deadline <= now:
                 entry.update(status="expired", note="Розыгрыш завершён")
-                self.save()
+                await self.persist()
                 continue
             link = f"{channel}/{post['post_id']}"
             order_id = self.giveaway_order_id(link)
@@ -1673,7 +1762,7 @@ class Monitor:
                              related_count=len(dependencies))
                 if cutoff < deadline.timestamp():
                     entry['schedule_deadline'] = datetime.fromtimestamp(cutoff, MOSCOW).isoformat()
-            self.save()
+            await self.persist()
 
     async def refresh(self, sample_stats=True):
         async with self.lock:
@@ -1682,33 +1771,34 @@ class Monitor:
             try:
                 client = self.client(random_reader=True)
                 channel = self.state['channel']
-                entity = (await client.get_input_entity(channel.rsplit('/', 1)[-1])
-                          if hasattr(client, 'get_input_entity') else await self.channel_entity(channel, client))
-                now_dt = utc_now()
-                now = now_dt.isoformat()
-                self.telegram_channel_id = getattr(entity, 'channel_id', None) or getattr(entity, 'id', None)
-                # Probe cheaply, then fill gaps oldest first before advancing the cursor.
-                cursor = self.state.get('last_post_id') or 0
-                read_started = monotonic()
-                messages = await client.get_messages(entity, limit=1)
-                latest = (messages[0] if messages else None) if isinstance(messages, (tuple, list)) else messages
-                known = {p['post_id'] for p in self.state['posts']}
-                known_groups = {p.get('grouped_id') for p in self.state['posts'] if p.get('grouped_id')}
-                publications = []
-                high_water = cursor
-                if latest and not isinstance(latest, types.MessageEmpty):
-                    high_water = max(cursor, latest.id)
-                if self.state.get('last_post_id') is not None and high_water > cursor + 1:
-                    batch = await self.new_messages(client, entity, cursor)
-                    batch = [m for m in batch if not isinstance(m, types.MessageEmpty)]
-                    publications = await self.discover_publications(client, entity, batch)
-                    high_water = max((m.id for m in batch), default=cursor)
-                elif (latest and not isinstance(latest, types.MessageEmpty)
-                        and not getattr(latest, 'action', None)
-                        and latest.id not in known
-                        and getattr(latest, 'grouped_id', None) not in known_groups):
-                    publications = [await self.resolve_album(client, entity, latest)
-                                    if getattr(latest, 'grouped_id', None) else latest]
+                async with asyncio.timeout(DISCOVERY_TIMEOUT):
+                    entity = (await client.get_input_entity(channel.rsplit('/', 1)[-1])
+                              if hasattr(client, 'get_input_entity') else await self.channel_entity(channel, client))
+                    now_dt = utc_now()
+                    now = now_dt.isoformat()
+                    self.telegram_channel_id = getattr(entity, 'channel_id', None) or getattr(entity, 'id', None)
+                    # Probe cheaply, then fill gaps oldest first before advancing the cursor.
+                    cursor = self.state.get('last_post_id') or 0
+                    read_started = monotonic()
+                    messages = await client.get_messages(entity, limit=1)
+                    latest = (messages[0] if messages else None) if isinstance(messages, (tuple, list)) else messages
+                    known = {p['post_id'] for p in self.state['posts']}
+                    known_groups = {p.get('grouped_id') for p in self.state['posts'] if p.get('grouped_id')}
+                    publications = []
+                    high_water = cursor
+                    if latest and not isinstance(latest, types.MessageEmpty):
+                        high_water = max(cursor, latest.id)
+                    if self.state.get('last_post_id') is not None and high_water > cursor + 1:
+                        batch = await self.new_messages(client, entity, cursor)
+                        batch = [m for m in batch if not isinstance(m, types.MessageEmpty)]
+                        publications = await self.discover_publications(client, entity, batch)
+                        high_water = max((m.id for m in batch), default=cursor)
+                    elif (latest and not isinstance(latest, types.MessageEmpty)
+                            and not getattr(latest, 'action', None)
+                            and latest.id not in known
+                            and getattr(latest, 'grouped_id', None) not in known_groups):
+                        publications = [await self.resolve_album(client, entity, latest)
+                                        if getattr(latest, 'grouped_id', None) else latest]
                 ids_of_new_posts = []
                 new_posts = []
                 for message in sorted(publications, key=lambda item: item.id):
@@ -1727,12 +1817,19 @@ class Monitor:
                 # checked_at also advances on errors. Keep successful reads in memory only.
                 self.last_discovery_success = read_started
                 if publications or high_water != cursor:
-                    self.save()
+                    await self.persist()
                 if publications and self.on_discovery:
                     self.on_discovery()
                 if self.on_publication:
                     for post in new_posts:
                         self.on_publication(channel, post)
+                # A slow older post must not delay preparing the new one.
+                analyses_started = False
+                for post in self.state['posts']:
+                    if self.needs_analysis(post, now_dt):
+                        post['suggestion'] = {'status': 'pending', 'message': 'Анализ новости в DeepSeek…'}
+                        self.request_analysis(post['post_id'])
+                        analyses_started = True
                 # An independent window for every post. Newly seen posts
                 # have already had their initial sample; do not duplicate it.
                 eligible = [p for p in self.state['posts']
@@ -1755,14 +1852,8 @@ class Monitor:
                         self.state['posts'] = sorted(retained, key=lambda p: p['post_id'])
                 recovered = bool(self.state['error'])
                 self.state.update({'checked_at': now, 'error': ''})
-                analyses_started = False
-                for post in self.state['posts']:
-                    if self.needs_analysis(post, now_dt):
-                        post['suggestion'] = {'status': 'pending', 'message': 'Анализ новости в DeepSeek…'}
-                        self.request_analysis(post['post_id'])
-                        analyses_started = True
                 if sampled or trimmed or recovered or analyses_started:
-                    self.save()
+                    await self.persist()
                 await self.queue_giveaways(client)
                 await self.dispatch_actions()
             except asyncio.CancelledError:
@@ -1770,12 +1861,13 @@ class Monitor:
             except Exception as exc:
                 if isinstance(exc, (FloodWaitError, FloodPremiumWaitError)):
                     self.discovery_after = monotonic() + exc.seconds
-                message = str(exc)[:500]
+                message = ('Telegram не ответил вовремя. Повторяем проверку.'
+                           if isinstance(exc, TimeoutError) else str(exc)[:500] or type(exc).__name__)
                 self.state['checked_at'] = utc_now().isoformat()
                 if message != self.state['error']:
                     self.state['error'] = message
-                    self.save()
-                    LOG.warning('Channel monitoring: %s', exc)
+                    await self.persist()
+                    LOG.warning('Channel monitoring: %s', message)
 
     async def channel_reactions(self, channel=None):
         channel = channel or self.state['channel']
@@ -1830,7 +1922,7 @@ class Monitor:
             if result is not None and not result.get('missing'):
                 result['suggestion'] = suggestion
                 if not testing:
-                    self.save()
+                    await self.persist()
                     await self.dispatch_actions()
 
         reaction_error = None
@@ -1864,7 +1956,7 @@ class Monitor:
             if starter:
                 emoji = starter[0]['emoji']
                 post['opening_reaction'] = {'emoji': emoji, 'wire': wire_emojis[emoji]}
-                self.save()
+                await self.persist()
                 await self.dispatch_actions()
         if missing_key:
             self.set_repost_budget(post, context)
@@ -1948,14 +2040,29 @@ class Monitor:
                      'options' if service == 'votes' else 'emojis': [[emoji, count] for emoji, count in (emojis or [])]}
         if new_view_timing:
             signature['view_day2_pct'] = day2_pct
-        reconciled = self.deduplicate_actions(prior)
+        # Providers rebuild their maps from the entire account registry.
+        # Read each once per plan, including for legacy actions without a saved ID.
         if live is None:
             live = self.live_accounts()
-        aliases = {self.account_identity(name, client): name for name, client in live.items()}
+        ids = self.account_ids() or {}
+        clients = None
+
+        def identity_for(action):
+            nonlocal clients
+            recorded = action.get('account_id')
+            if recorded and str(recorded).startswith('tg:'):
+                return recorded
+            if clients is None:
+                clients = self.clients()
+            name = action.get('account')
+            return self.account_identity(name, clients.get(name), ids=ids)
+
+        reconciled = self.deduplicate_actions(prior, identity_for)
+        aliases = {self.account_identity(name, client, ids=ids): name for name, client in live.items()}
         retained = []
         for action in prior.get('actions', []):
             if action.get('status') == 'pending' and action.get('account') not in live:
-                replacement = aliases.get(self.action_identity(action))
+                replacement = aliases.get(identity_for(action))
                 if replacement is None:
                     if service in ('views', 'reposts', 'votes') and len(live) < target:
                         retained.append(action)
@@ -1980,9 +2087,9 @@ class Monitor:
         pending = ([a for a in prior.get('actions', []) if a.get('status') == 'pending']
                    if preserve_times else [])
         pending = sorted(pending, key=lambda a: a['due'])[:max(0, target - len(fixed))]
-        reserved = {self.action_identity(a) for a in fixed + pending}
+        reserved = {identity_for(a) for a in fixed + pending}
         candidates = [(name, client) for name, client in live.items()
-                      if self.account_identity(name, client) not in reserved]
+                      if self.account_identity(name, client, ids=ids) not in reserved]
         random.shuffle(candidates)  # Do not always choose the first account names.
         needed = min(max(0, target - len(fixed) - len(pending)), len(candidates))
         opening_pct = settings.get('opening_views_pct') if service == 'views' and new_view_timing else None
@@ -1997,7 +2104,7 @@ class Monitor:
                 and parse_timestamp(slots[0]) < parse_timestamp(post['post_date']) + timedelta(hours=1)):
             slots[0] = now.isoformat()
         new_actions = [
-            {'account': name, 'account_id': self.account_identity(name, client),
+            {'account': name, 'account_id': self.account_identity(name, client, ids=ids),
              'due': due, 'status': 'pending'}
             for (name, client), due in zip(candidates, slots)
         ]
@@ -2021,10 +2128,12 @@ class Monitor:
         return True
 
     async def dispatch_actions(self):
-        """Schedule due actions without blocking the 45-second stats monitoring."""
+        """Reserve only work that can start now, without an unbounded queue of tasks."""
         if not self.state['active']:
             return
         async with self.action_lock:
+            if not self.state['active']:
+                return
             now = utc_now()
             planned = False
             due = []
@@ -2053,7 +2162,7 @@ class Monitor:
                     pool = subscribers
                 if post.get('missing'):
                     continue
-                view_target = self.view_target(post, len(pool))
+                view_target = self.view_target(post, len(pool), save=False)
                 planned |= self.update_execution_plan(post, 'views', view_target, [], now, pool)
                 view_plan = post['execution']['views']
                 planned_views = view_plan['target']
@@ -2078,7 +2187,7 @@ class Monitor:
                     if recommendation.get('policy_version') not in (2, REACTION_POLICY_VERSION):
                         recommendation = validated_reaction_plan(recommendation, int(settings['max_reactions']), settings['allowed_reactions'])
                         post['suggestion'] = recommendation
-                        self.save()
+                        planned = True
                     emojis = [(r['emoji'], r['count']) for r in recommendation.get('reactions', [])
                               if r.get('emoji') in ALLOWED_EMOJI and int(r.get('count', 0)) > 0]
                     target = min(int(settings['max_reactions']), sum(n for _, n in emojis), len(pool))
@@ -2106,27 +2215,62 @@ class Monitor:
                         continue
                     if service == 'reactions' and not (reaction_ready or (reactions_open and opening)):
                         continue
+                    first_reaction = service == 'reactions' and not any(
+                        a['status'] not in ('pending', 'duplicate') for a in plan['actions'])
                     for action in plan['actions']:
+                        if action['status'] != 'pending' or action['account'] not in pool:
+                            continue
                         if service == 'reactions' and ready_reactions is not None and action['account'] not in ready_reactions:
                             continue
-                        if (action['status'] == 'pending' and action['account'] in pool
-                                and parse_timestamp(action['due']) <= now):
-                            due.append((parse_timestamp(action['due']), post['post_id'], service, action['account']))
-            if planned:
-                self.save()
-            # Oldest first; limit each heartbeat to avoid a backlog stampede.
-            for _, post_id, service, account in sorted(due)[:MAX_ACTIONS_PER_TICK]:
-                key = (post_id, service, account)
-                if key not in self.action_tasks:
-                    action = next(a for a in self.find_post(post_id)['execution'][service]['actions']
-                                  if a['account'] == account)
-                    action['status'] = 'running'
-                    action['started_at'] = utc_now().isoformat()
-                    self.save()  # crash-safe at-most-once action
+                        when = parse_timestamp(action['due'])
+                        if when and when <= now:
+                            key = (post['post_id'], service, action['account'])
+                            due.append((when, key, action, first_reaction))
+
+            # Give only the earliest eligible reaction per post priority over a
+            # backlog. Remaining work stays in due-time order across services.
+            due.sort(key=lambda item: (item[0], item[1]))
+            first = {}
+            for entry in due:
+                if entry[3]:
+                    first.setdefault(entry[1][0], entry)
+            batch = {}
+            try:
+                for _, key, action, _ in (*first.values(), *due):
+                    if self.action_semaphore.locked():
+                        break
+                    if key in batch or key in self.action_tasks:
+                        continue
+                    await self.action_semaphore.acquire()
+                    batch[key] = action
+                    action.update(status='running', started_at=now.isoformat())
+                # Persist the whole batch before the first Telegram request.
+                if planned or batch:
+                    await self.persist()
+                if not self.state['active']:
+                    return
+                for key, action in list(batch.items()):
+                    if action['status'] != 'running':
+                        continue
+                    post_id, service, _ = key
                     task = asyncio.create_task(self.perform_action(post_id, service, action, channel))
                     self.action_tasks[key] = task
-                    task.add_done_callback(lambda t, k=key: self.action_tasks.pop(k, None)
-                                           if self.action_tasks.get(k) is t else None)
+                    task.add_done_callback(lambda t, k=key: self._action_finished(k, t))
+                    del batch[key]
+            finally:
+                # Reservations without a task were never sent.
+                for action in batch.values():
+                    self.action_semaphore.release()
+                    if action['status'] == 'running':
+                        action['status'] = 'pending'
+                        action.pop('started_at', None)
+
+    def _action_finished(self, key, task):
+        self.action_semaphore.release()
+        if self.action_tasks.get(key) is task:
+            self.action_tasks.pop(key)
+        if not task.cancelled() and (error := task.exception()):
+            LOG.warning('Automatic action: %s', type(error).__name__)
 
     async def perform_action(self, post_id, service, action, channel):
         """Use the existing post services."""
@@ -2155,18 +2299,18 @@ class Monitor:
                         return not poll_open(post, utc_now())
                     extra = {'option': action['option'], 'poll_id': post['poll']['id'],
                              'wait_before_action': vote_closed}
-                async with self.action_semaphore:
-                    if self.post_settings(post)['subscribers_only']:
-                        if not self.saved_subscribers({action['account']: client}):
-                            action['status'] = 'pending'
-                            action.pop('started_at', None)
-                            return
-                    if service == 'votes' and not poll_open(post, utc_now()):
-                        action.update(status='error', note='Опрос закрыт или время голосования истекло')
+                if self.post_settings(post)['subscribers_only']:
+                    if not self.saved_subscribers({action['account']: client}):
+                        action['status'] = 'pending'
+                        action.pop('started_at', None)
                         return
-                    result = await asyncio.wait_for(
-                        joiner._join(client, 'post', (channel, post_id), extra),
-                        timeout=90)
+                if service == 'votes' and not poll_open(post, utc_now()):
+                    action.update(status='error', note='Опрос закрыт или время голосования истекло')
+                    return
+                action['sending_at'] = utc_now().isoformat()
+                result = await asyncio.wait_for(
+                    joiner._join(client, 'post', (channel, post_id), extra),
+                    timeout=ACTION_TIMEOUT)
             status, note = result
             if action.get('status') == 'duplicate':
                 # This may happen when upgrading while an old duplicate request
@@ -2191,7 +2335,7 @@ class Monitor:
                     action['status'] = 'unknown'
                     action['note'] = f'Результат неизвестен ({type(exc).__name__}): {str(exc)[:150]}'
         finally:
-            self.save()
+            await self.persist()
 
     async def cancel_actions(self):
         tasks = list(self.action_tasks.values())
@@ -2208,7 +2352,9 @@ class Monitor:
                 try:
                     await self.dispatch_actions()
                 except asyncio.CancelledError:
-                    raise
+                    if asyncio.current_task().cancelling():
+                        raise
+                    LOG.warning('Automatic dispatch: interrupted operation')
                 except Exception as exc:
                     logging.warning('Automatic dispatch: %s', type(exc).__name__)
                 await asyncio.sleep(.5)
@@ -2217,7 +2363,17 @@ class Monitor:
             while self.state['active']:
                 self.discovery_wakeup.clear()
                 next_poll = monotonic() + DISCOVERY_SECONDS
-                await self.refresh()
+                try:
+                    await self.refresh()
+                except asyncio.CancelledError:
+                    if asyncio.current_task().cancelling():
+                        raise
+                    self.state['error'] = 'Чтение канала прервано. Повторяем проверку.'
+                except Exception as exc:
+                    # In particular, handling a network error may itself fail
+                    # to persist. Keep the monitor alive for the next poll.
+                    self.state['error'] = f'Ошибка проверки канала ({type(exc).__name__})'
+                    LOG.warning('Automatic refresh: %s', type(exc).__name__)
                 if not self.state['active']:
                     break
                 try:
@@ -2231,22 +2387,38 @@ class Monitor:
     async def start(self, request):
         payload = await request.json()
         link = clean_link(payload.get('channel', ''))
+        if self.control_lock.locked():
+            raise web.HTTPConflict(text='Предыдущая команда мониторинга ещё выполняется.')
+        async with self.control_lock:
+            return await self._start(link)
+
+    async def _start(self, link):
         if not self.available_count():
             raise web.HTTPBadRequest(text=json.dumps({'error': 'Сначала подключи хотя бы один аккаунт'}, ensure_ascii=False), content_type='application/json')
         # Restart on same running channel does not discard existing active posts.
-        if self.state['active'] and self.state['channel'].lower() == link.lower():
-            if not self.task or self.task.done():
+        same_channel = self.state['channel'].lower() == link.lower()
+        if self.state['active'] and same_channel:
+            if not self.monitoring():
+                if self.task and not self.task.done():
+                    raise web.HTTPConflict(text='Мониторинг ещё останавливается. Повторите запуск через несколько секунд.')
                 self.task = asyncio.create_task(self.loop())
+                # The new loop performs its own first refresh.
+                return web.json_response(self.snapshot())
             if self.state['subscribers_only']:
                 await self.refresh_subscriber_roster(link, force=True)
             await self.refresh()  # The button performs an immediate re-check.
             return web.json_response(self.snapshot())
-        try:
-            latest = await self.latest_message(link)
-        except Exception as exc:
-            raise web.HTTPBadRequest(text=json.dumps({
-                'error': f'Не удалось найти последний пост: {str(exc)[:250]}'
-            }, ensure_ascii=False), content_type='application/json')
+        # A resumed channel reads missed posts from its saved cursor in the loop.
+        baseline = self.state.get('last_post_id') if same_channel else None
+        if baseline is None:
+            try:
+                async with asyncio.timeout(DISCOVERY_TIMEOUT):
+                    latest = await self.latest_message(link)
+                baseline = latest.id if latest else 0
+            except Exception as exc:
+                raise web.HTTPBadRequest(text=json.dumps({
+                    'error': f'Не удалось найти последний пост: {str(exc)[:250]}'
+                }, ensure_ascii=False), content_type='application/json')
         if self.task:
             self.task.cancel()
             await asyncio.gather(self.task, return_exceptions=True)
@@ -2255,11 +2427,6 @@ class Monitor:
         await self.cancel_analyses()
         self.alerts_since = utc_now().replace(microsecond=0)
         self.last_hint = 0
-        # Resume at the saved cursor so posts made during a pause are read in order.
-        same_channel = self.state['channel'].lower() == link.lower()
-        baseline = latest.id if latest else 0
-        if same_channel and self.state.get('last_post_id') is not None:
-            baseline = self.state['last_post_id']
         previous_posts = self.state['posts'] if same_channel else []
         if not same_channel:
             self.state['subscriber_roster'] = None
@@ -2270,11 +2437,17 @@ class Monitor:
             'last_post_id': baseline, 'checked_at': utc_now().isoformat(),
             'posts': previous_posts, 'error': '',
         })
-        self.save()
+        await self.persist()
         self.task = asyncio.create_task(self.loop())
         return web.json_response(self.snapshot())
 
     async def stop(self, request):
+        if self.control_lock.locked():
+            raise web.HTTPConflict(text='Предыдущая команда мониторинга ещё выполняется.')
+        async with self.control_lock:
+            return await self._stop()
+
+    async def _stop(self):
         self.state['active'] = False
         if self.task:
             self.task.cancel()
@@ -2282,7 +2455,7 @@ class Monitor:
             self.task = None
         await self.cancel_analyses()
         await self.cancel_actions()
-        self.save()
+        await self.persist()
         return web.json_response(self.snapshot())
 
     async def cancel_analyses(self):
@@ -2313,7 +2486,7 @@ class Monitor:
         except ValueError as exc:
             return web.json_response({'error': str(exc)}, status=400)
         self.state.update(settings)
-        self.save()
+        await self.persist()
         return web.json_response(self.snapshot())
 
     async def configure(self, request):
@@ -2369,7 +2542,7 @@ class Monitor:
                            'execute_plan': execute, 'views_enabled': views_enabled,
                            'subscribers_only': subscribers_only, 'allowed_reactions': allowed,
                            'reaction_prompt': prompt, 'giveaway_entries': giveaway_entries})
-        self.save()
+        await self.persist()
         return web.json_response(self.snapshot())
 
     async def preview_reaction_prompt(self, request):
@@ -2526,7 +2699,7 @@ class Monitor:
             await asyncio.gather(self.task, return_exceptions=True)
         await self.cancel_analyses()
         await self.cancel_actions()
-        self.save()
+        await self.persist()
 
 
 def register(app, clients, directory, account_ids=None):

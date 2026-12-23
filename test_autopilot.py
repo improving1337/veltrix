@@ -2,6 +2,7 @@ import asyncio
 import json
 import random
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
@@ -218,6 +219,174 @@ class RepostBudgetTests(unittest.TestCase):
 
 
 class AutopilotTests(unittest.IsolatedAsyncioTestCase):
+    async def test_slow_save_keeps_loop_responsive_and_coalesces_newer_snapshots(self):
+        mon = self.monitor
+        original = mon._write_snapshot
+        loop = asyncio.get_running_loop()
+        entered, release = asyncio.Event(), threading.Event()
+        writes = []
+
+        def write(payload):
+            writes.append(json.loads(b''.join(payload))['last_post_id'])
+            loop.call_soon_threadsafe(entered.set)
+            if not release.wait(3):
+                raise TimeoutError('event loop stalled')
+            original(payload)
+
+        with patch.object(mon, '_write_snapshot', write):
+            mon.state['last_post_id'] = 1
+            first = asyncio.create_task(mon.persist())
+            try:
+                await asyncio.wait_for(entered.wait(), 2)
+                first.cancel()
+                mon.state['last_post_id'] = 2
+                second = asyncio.create_task(mon.persist())
+                await asyncio.sleep(0)
+                mon.state['last_post_id'] = 3
+                third = asyncio.create_task(mon.persist())
+                await asyncio.sleep(0)
+                self.assertEqual(writes, [1])
+            finally:
+                release.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await first
+            await asyncio.gather(second, third)
+        self.assertEqual(writes, [1, 3])
+        self.assertEqual(json.loads(mon.storage.read_bytes())['last_post_id'], 3)
+
+    async def test_dispatch_persists_batch_before_sending_and_retries_failed_storage(self):
+        mon = self.monitor
+        mon.state.update(channel='https://t.me/example', active=True, execute_plan=True,
+                         max_views=100, max_reactions=0)
+        post = mon.add_post(self.message(1, 'Test'), self.now.isoformat())
+        mon.account_ids = MagicMock(side_effect=lambda: {n: int(n) for n in self.clients})
+        mon.clients = MagicMock(side_effect=lambda: self.clients)
+        mon.perform_action = AsyncMock()
+        with patch('automatic.utc_now', return_value=self.now + timedelta(minutes=45)):
+            with patch.object(mon, '_write_snapshot', side_effect=OSError('disk full')):
+                with self.assertRaises(OSError):
+                    await mon.dispatch_actions()
+            actions = post['execution']['views']['actions']
+            self.assertTrue(actions)
+            self.assertTrue(all(a['status'] == 'pending' for a in actions))
+            self.assertFalse(mon.action_tasks)
+            for action in actions:
+                action['due'] = self.now.isoformat()
+            mon.account_ids.reset_mock()
+            mon.clients.reset_mock()
+            with patch.object(mon, '_write_snapshot', wraps=mon._write_snapshot) as write:
+                await mon.dispatch_actions()
+                write.assert_called_once()
+            self.assertLessEqual(mon.account_ids.call_count, 3)
+            self.assertLessEqual(mon.clients.call_count, 2)
+            stored = json.loads(mon.storage.read_bytes())['posts'][0]['execution']['views']['actions']
+            self.assertEqual(sum(a['status'] == 'running' for a in stored), automatic.MAX_PARALLEL_ACTIONS)
+            await asyncio.gather(*mon.action_tasks.values())
+            self.assertEqual(mon.perform_action.await_count, automatic.MAX_PARALLEL_ACTIONS)
+
+    async def test_history_cache_keeps_live_updates_and_drops_trimmed_posts(self):
+        mon = self.monitor
+        old, fresh = self.post(1, age=72), self.post(2, age=0)
+        old['settings'] = fresh['settings'] = mon.capture_settings()
+        mon.state['posts'] = [old, fresh]
+        with patch('automatic.utc_now', return_value=self.now):
+            await mon.persist()
+            cached = mon.archived_posts[id(old)]
+            fresh['post_text'] = 'После обновления 🔥'
+            await mon.persist()
+            self.assertIs(mon.archived_posts[id(old)], cached)
+            self.assertEqual(json.loads(mon.storage.read_bytes())['posts'], [old, fresh])
+            mon.state['posts'] = [fresh]
+            await mon.persist()
+            self.assertFalse(mon.archived_posts)
+            self.assertEqual(json.loads(mon.storage.read_bytes())['posts'], [fresh])
+
+    async def test_first_reaction_gets_next_free_slot_without_booking_backlog(self):
+        mon = self.monitor
+        mon.state.update(active=True, channel='https://t.me/example', execute_plan=True,
+                         max_views=80, max_reactions=8, view_mode='hybrid')
+        mon.action_semaphore = asyncio.Semaphore(1)
+        post = mon.add_post(self.message(2, 'Пост'), self.now.isoformat())
+        post['repost_pct'] = 0
+        post['suggestion'] = automatic.validated_reaction_plan({}, 8)
+        now = self.now + timedelta(minutes=5)
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def send(*args):
+            entered.set()
+            await release.wait()
+            return ('ok', 'sent')
+
+        with (patch('automatic.utc_now', return_value=now),
+              patch('posts.ReactionJoiner._join', side_effect=send) as react,
+              patch('posts.ViewsJoiner._join', new_callable=AsyncMock) as view):
+            await mon.action_semaphore.acquire()
+            await mon.dispatch_actions()
+            self.assertFalse(mon.action_tasks)
+            snapshot = mon.snapshot_post(post, now)
+            self.assertEqual(snapshot['execution_reactions']['running'], 0)
+            self.assertEqual(snapshot['execution_views']['running'], 0)
+            mon.action_semaphore.release()
+            await mon.dispatch_actions()
+            await asyncio.wait_for(entered.wait(), 1)
+            await mon.dispatch_actions()
+            snapshot = mon.snapshot_post(post, now)
+            self.assertEqual(snapshot['execution_reactions']['sending_since'], now.isoformat())
+            self.assertEqual(len(mon.action_tasks), 1)
+            self.assertEqual(sum(snapshot['model_reaction_hours']), 8)
+            self.assertEqual(len(snapshot['model_reaction_hours']), 48)
+            view.assert_not_awaited()
+            react.assert_awaited_once()
+            release.set()
+            await asyncio.gather(*mon.action_tasks.values())
+            self.assertFalse(mon.action_semaphore.locked())
+            self.assertEqual(mon.snapshot_post(post, now)['execution_reactions']['done'], 1)
+
+    async def test_reaction_timeout_releases_capacity_and_does_not_repeat(self):
+        mon = self.monitor
+        mon.state.update(active=True, channel='https://t.me/example', execute_plan=True,
+                         max_views=0, max_reactions=1)
+        mon.action_semaphore = asyncio.Semaphore(1)
+        post = mon.add_post(self.message(1, 'Текст'), self.now.isoformat())
+        post['suggestion'] = automatic.validated_reaction_plan({}, 1)
+        post['repost_pct'] = 0
+
+        async def hang(*args):
+            await asyncio.Event().wait()
+
+        with (patch('automatic.utc_now', return_value=self.now),
+              patch('automatic.ACTION_TIMEOUT', .02),
+              patch('posts.ReactionJoiner._join', side_effect=hang) as send):
+            await mon.dispatch_actions()
+            await asyncio.gather(*mon.action_tasks.values())
+            await mon.dispatch_actions()
+            send.assert_awaited_once()
+            self.assertFalse(mon.action_semaphore.locked())
+            self.assertEqual(post['execution']['reactions']['actions'][0]['status'], 'unknown')
+
+    async def test_discovery_timeout_recovers_and_analysis_precedes_old_stats(self):
+        mon = self.monitor
+        mon.state.update(active=True, channel='https://t.me/example', last_post_id=1,
+                         posts=[self.post(1)], execute_plan=False)
+        mon.request_analysis = MagicMock()
+        async def hang(*args, **kwargs):
+            await asyncio.Event().wait()
+        reader = SimpleNamespace(get_input_entity=AsyncMock(), get_messages=hang)
+        self.clients = {'reader': reader}
+        with patch('automatic.utc_now', return_value=self.now), patch('automatic.DISCOVERY_TIMEOUT', .02):
+            await mon.refresh()
+            self.assertIn('не ответил', mon.state['error'])
+            self.assertEqual(mon.state['last_post_id'], 1)
+            reader.get_messages = AsyncMock(return_value=[self.message(2, 'Новый')])
+            mon.sample_existing = AsyncMock(side_effect=TimeoutError())
+            await mon.refresh()
+            self.assertEqual(mon.state['last_post_id'], 2)
+            mon.request_analysis.assert_any_call(2)
+            mon.sample_existing = AsyncMock()
+            await mon.refresh()
+            self.assertFalse(mon.state['error'])
+            self.assertEqual([p['post_id'] for p in mon.state['posts']], [1, 2])
+
     async def test_panel_spreads_are_frozen_for_each_post(self):
         mon = self.monitor
         settings = {'view_spread': 25, 'reaction_spread': 30}
@@ -723,9 +892,11 @@ class AutopilotTests(unittest.IsolatedAsyncioTestCase):
         subscribers = {name: self.clients[name] for name in map(str, range(0, 40, 2))}
         with (patch('automatic.env_value', return_value=''), patch('automatic.utc_now', return_value=self.now),
               patch('automatic.random.randint', side_effect=lambda low, high: high),
-              patch.object(mon, 'subscriber_accounts', AsyncMock(return_value=subscribers))):
+              patch.object(mon, 'subscriber_accounts', AsyncMock(return_value=subscribers)),
+              patch.object(mon, 'perform_action', AsyncMock())):
             await mon.analyze(3)
             await mon.dispatch_actions()
+            await asyncio.gather(*mon.action_tasks.values())
         restored = automatic.Monitor(mon.storage, lambda: self.clients, mon.account_ids)
         saved = restored.find_post(3)
         plan = saved['execution']['reposts']
@@ -788,6 +959,7 @@ class AutopilotTests(unittest.IsolatedAsyncioTestCase):
             await mon.analyze(4)
             mon.state['active'] = True
             await mon.dispatch_actions()
+            await asyncio.gather(*mon.action_tasks.values())
         messages = session.post.call_args.kwargs['json']['messages']
         self.assertEqual(json.loads(messages[1]['content']), {
             'question': 'Кто победит?', 'description': 'Описание матча', 'quiz': False,
@@ -1223,11 +1395,36 @@ class AutopilotTests(unittest.IsolatedAsyncioTestCase):
         mon = self.monitor
         channel = 'https://t.me/example'
         mon.state.update(active=False, channel=channel, last_post_id=42, subscribers_only=False)
-        with (patch.object(mon, 'latest_message', new=AsyncMock(return_value=self.message(45, 'Новый'))),
+        with (patch.object(mon, 'latest_message', new=AsyncMock()) as latest,
               patch.object(mon, 'loop', new=AsyncMock())):
             await mon.start(_JsonRequest({'channel': channel}))
             await mon.task
+        latest.assert_not_awaited()
         self.assertEqual(mon.state['last_post_id'], 42)
+
+    async def test_start_during_stop_cannot_create_a_second_loop(self):
+        mon = self.monitor
+        channel = 'https://t.me/example'
+        mon.state.update(active=True, channel=channel, last_post_id=42, subscribers_only=False)
+        cancelling, release = asyncio.Event(), asyncio.Event()
+
+        async def cleanup():
+            cancelling.set()
+            await release.wait()
+
+        with patch.object(mon, 'cancel_actions', cleanup):
+            stop = asyncio.create_task(mon.stop(None))
+            await cancelling.wait()
+            try:
+                with self.assertRaises(web.HTTPConflict):
+                    await mon.start(_JsonRequest({'channel': channel}))
+            finally:
+                release.set()
+                await stop
+        with patch.object(mon, 'loop', asyncio.Event().wait):
+            await mon.start(_JsonRequest({'channel': channel}))
+            self.assertTrue(mon.monitoring())
+            self.assertEqual(mon.state['last_post_id'], 42)
 
     async def test_discovery_catches_burst_before_service_message_once(self):
         mon = self.monitor

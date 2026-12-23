@@ -1,3 +1,4 @@
+import asyncio
 import tempfile
 import unittest
 from datetime import timedelta
@@ -34,6 +35,7 @@ class BotAutopilotTests(unittest.IsolatedAsyncioTestCase):
         })
 
     async def test_report_and_refresh(self):
+        self.mon.task = asyncio.current_task()
         self.mon.state['posts'] = [self.post(i) for i in range(1, 8)]
         self.mon.state['posts'].extend([dict(self.post(8), missing=True),
                                        dict(self.post(9), post_date=(self.now-timedelta(days=5)).isoformat())])
@@ -41,7 +43,7 @@ class BotAutopilotTests(unittest.IsolatedAsyncioTestCase):
         method, payload = self.bot.api.await_args
         self.assertEqual(method, ('sendMessage',))
         for value in ('Активные посты: 7', 'https://t.me/example/7', '1/3', 'через 00:01:01',
-                      'ошибок: 1', '1/1</b> · готово', '0/2</b> · в очереди', 'Страница 1/2'):
+                      'ошибок: 1', '1/1</b> · готово', '0/2</b> · ожидает запуска', 'Страница 1/2'):
             self.assertIn(value, payload['text'])
         self.assertNotIn('пост №1<', payload['text'])
         self.assertEqual(payload['reply_markup']['inline_keyboard'][0][-1]['callback_data'], 'autopilot:1')
@@ -56,6 +58,37 @@ class BotAutopilotTests(unittest.IsolatedAsyncioTestCase):
         self.mon.state['posts'].clear()
         await self.bot.handle('1', 'autopilot:1', 42)
         self.assertIn('нет активных постов', self.bot.api.await_args.kwargs['text'])
+
+    async def test_stopped_loop_pauses_queue_and_can_restart_without_reset(self):
+        self.hub.order = ['test']
+        self.mon.clients = lambda: {'reader': object()}
+        self.mon.state.update(posts=[self.post(1)], last_post_id=1)
+        self.mon.task = asyncio.create_task(asyncio.sleep(0))
+        await self.mon.task
+        self.assertEqual(self.hub.snapshot()['active_channels'], 0)
+        text = self.hub.bot_status(0)[0]
+        self.assertIn('мониторинг остановлен', text)
+        self.assertIn('пауза', text)
+        self.assertNotIn('через', text)
+        self.assertNotIn('в очереди', text)
+        with patch.object(self.mon, 'loop', asyncio.Event().wait):
+            await self.hub.start_all(None)
+            self.assertEqual(self.hub.snapshot()['active_channels'], 1)
+            self.assertTrue(self.mon.snapshot()['monitoring'])
+            self.assertEqual(self.mon.snapshot()['posts'][0]['execution_views']['done'], 1)
+            await self.mon.stop(None)
+            self.assertFalse(self.mon.snapshot()['monitoring'])
+
+    async def test_running_reaction_precedes_distant_timer(self):
+        self.mon.task = asyncio.current_task()
+        post = self.post(1214)
+        self.mon.state['posts'] = [post]
+        post['execution']['reactions'] = dict(target=23, actions=[
+            dict(status='running', sending_at=(self.now - timedelta(seconds=7)).isoformat()),
+            dict(status='pending', due=(self.now + timedelta(minutes=15)).isoformat())])
+        text = self.hub.bot_status(0)[0]
+        self.assertIn('0/23</b> · ждём ответ Telegram · 7 с', text)
+        self.assertNotIn('через 00:15:00', text)
 
     async def test_owner_only(self):
         for command in ('autopilot', 'autopilot:0'):

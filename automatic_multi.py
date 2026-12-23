@@ -133,7 +133,7 @@ class Hub:
     def _channel_health(mon, now, connected):
         if not mon.state['active']:
             return '🔴 выключен'
-        if not mon.task or mon.task.done() or mon.task.cancelling():
+        if not mon.monitoring():
             return '🔴 мониторинг остановлен'
         if mon.discovery_after > now:
             return f'🟡 пауза Telegram ещё {math.ceil(mon.discovery_after - now)} с'
@@ -184,7 +184,7 @@ class Hub:
             ident = int(data['post_id'])
             link = escape(channel.rstrip('/'))
             label = escape(channel.rstrip('/').split('/')[-1])
-            paused = not mon.state['active'] or not data['execution_enabled']
+            paused = not mon.monitoring() or not data['execution_enabled']
             title = f'<a href="{link}/{ident}">@{label} · пост №{ident}</a>'
             lines.extend(['', title + (' · пауза' if paused else '')])
             for key, name, field in (('views', '👁 Просмотры', 'view_target'),
@@ -197,15 +197,24 @@ class Hub:
                     status = 'готово'
                 elif paused:
                     status = 'пауза'
+                elif summary['running']:
+                    started = parse_timestamp(summary['sending_since'])
+                    if started:
+                        elapsed = max(0, int((now - started).total_seconds()))
+                        status = f'ждём ответ Telegram · {elapsed} с'
+                    else:
+                        status = 'подготовка к отправке'
+                elif due and due <= now and summary.get('after_views'):
+                    status = f"ждём просмотры · {data['execution_views']['done']} из {summary['after_views']}"
                 elif due:
                     seconds = math.ceil((due - now).total_seconds())
                     hours, rest = divmod(seconds, 3600)
                     minutes, secs = divmod(rest, 60)
-                    status = f'через {hours:02}:{minutes:02}:{secs:02}' if seconds > 0 else 'в очереди'
-                elif summary['running']:
-                    status = 'выполняется'
+                    status = f'через {hours:02}:{minutes:02}:{secs:02}' if seconds > 0 else (f'задержка запуска · {-seconds} с' if seconds < 0 else 'ожидает запуска')
                 elif key == 'reactions' and (data.get('suggestion') or {}).get('status') == 'pending':
                     status = 'готовится план'
+                elif summary['errors'] and not summary['pending']:
+                    status = 'завершено с ошибками'
                 else:
                     status = 'время не назначено' if target else 'нет плана'
                 if summary['errors']:
@@ -232,7 +241,7 @@ class Hub:
         return {
             'server_now': utc_now().isoformat(), 'channels': items,
             'channel_count': len(items),
-            'active_channels': sum(x['active'] for x in items),
+            'active_channels': sum(x['monitoring'] for x in items),
             'connected_accounts': items[0]['connected_accounts'] if items else len(self.clients()),
             'active_posts_count': sum(x['active_posts_count'] for x in items),
         }
@@ -294,7 +303,7 @@ class Hub:
                 except Exception as exc:
                     mon.state['error'] = str(exc)[:500]
                     mon.state['active'] = False
-                    mon.save()
+                    await mon.persist()
         return web.json_response(self.snapshot(request))
 
     async def remove(self, request):
@@ -372,14 +381,14 @@ class Hub:
         failures = {}
         for ident in list(self.order):
             mon = self.monitors[ident]
-            if mon.state['active']:
+            if mon.monitoring():
                 continue
             try:
                 await mon.start(_JsonRequest({'channel': mon.state['channel']}))
             except Exception as exc:
                 failures[ident] = str(exc)[:250]
                 mon.state['error'] = failures[ident]
-                mon.save()
+                await mon.persist()
         data = self.snapshot(request)
         data['start_errors'] = failures
         return web.json_response(data)

@@ -11,10 +11,11 @@ import {Dialog} from '@dashral/ui/components/dialog'
 import {Input} from '@dashral/ui/components/input'
 import {MetricCard} from '@dashral/ui/components/metric-card'
 import {Progress} from '@dashral/ui/components/progress'
-import {del,moscow,num,post,useAction,useData,url} from './api'
+import {api,del,moscow,num,post,useAction,useData,url} from './api'
 import {RefreshAccounts,Check,Empty,FormActions,Loading,Picker,Problem,TextArea,useConfirm} from './ui'
 import {PageHeader} from './page-header'
 import CommentAgents from './comment-agents'
+import {actionTiming} from './autopilotTiming'
 
 const actions=[['views','Просмотры'],['reactions','Реакции'],['reposts','Репосты'],['votes','Голоса']]
 const postKinds={ad:'Реклама',giveaway:'Розыгрыш',poll:'Голосование реакциями',news:'Новость'}
@@ -61,14 +62,31 @@ export function Autopilot() {
   const confirm=useConfirm()
   const channels=monitor.data?.channels||[]
   const channel=channels.find(item=>item.id===selected)
+  const monitoring=channel?.monitoring??channel?.active
+  const [commandLabel,setCommandLabel]=useState('')
   const channelPath=channel?'/api/automatic/channels/'+url(channel.id):null
-  const posts=(channel?[channel]:channels).flatMap(item=>(item.posts||[]).map(post=>({...post,channel: item.channel,channelId:item.id})))
+  const posts=(channel?[channel]:channels).flatMap(item=>(item.posts||[]).map(post=>({...post,channel: item.channel,channelId:item.id,monitoring:item.monitoring??item.active})))
     .sort((left,right)=>Date.parse(right.post_date)-Date.parse(left.post_date))
   const detail=posts.find(post=>post.channelId===postDetail?.channelId&&post.post_id===postDetail?.post_id) || postDetail
   function command(cmd) {
     action.run(async()=>{
       if(cmd.startsWith('stop')&&!await confirm({title:channel?'Остановить мониторинг канала?':'Остановить мониторинг всех каналов?'}))return
-      await post(channel?channelPath+'/'+cmd:'/api/automatic/'+cmd+'-all');await monitor.reload()
+      const controller=new AbortController()
+      const timer=setTimeout(()=>controller.abort(),30000)
+      setCommandLabel(cmd==='stop'?'Останавливаем…':'Запускаем…')
+      try {
+        const path=channel?channelPath+'/'+cmd:'/api/automatic/'+cmd+'-all'
+        const result=await api(path,{method:'POST',data:{},signal:controller.signal})
+        const failures=Object.values(result?.start_errors||{})
+        if(failures.length)throw Error(failures.join(' · '))
+      }catch(error){
+        if(controller.signal.aborted)throw Error('Сервер не подтвердил команду за 30 секунд. Проверьте статус канала перед повторной попыткой.')
+        throw error
+      }finally{
+        clearTimeout(timer)
+        setCommandLabel('')
+        void reload()
+      }
     })
   }
   const columns=[
@@ -98,7 +116,12 @@ export function Autopilot() {
       {can('automatic.settings')&&channel&&<Button variant="outline" onClick={()=>setSettings(true)}><Settings2/>Настройки</Button>}
       {canManageAgents&&<Button variant="outline" onClick={()=>setAgents(true)}><Bot/>Агенты</Button>}
       {can('automatic.remove')&&!can('automatic.settings')&&channel&&<Button variant="outline" color="destructive" onClick={removeChannel}>Удалить канал</Button>}
-      {can('automatic.control')&&(channel ? <Button variant="outline" disabled={action.busy} onClick={()=>command(channel.active?'stop':'start')}>{channel.active?<CircleStop/>:<CirclePlay/>}{channel.active?'Остановить':'Запустить'}</Button> :
+      {can('automatic.control')&&(channel ? <>
+        <Button variant="outline" disabled={action.busy} onClick={()=>command(monitoring?'stop':'start')}>
+          {monitoring?<CircleStop/>:<CirclePlay/>}{commandLabel||(monitoring?'Остановить':'Запустить')}
+        </Button>
+        {channel.active&&!monitoring&&!commandLabel&&<Button variant="outline" disabled={action.busy} onClick={()=>command('stop')}>Выключить</Button>}
+      </> :
         (viewer.owner||viewer.all_channels)&&channels.length>0&&<><Button variant="outline" disabled={action.busy} onClick={()=>command('start')}><CirclePlay/>Запустить все</Button>
           <Button variant="outline" disabled={action.busy} onClick={()=>command('stop')}><CircleStop/>Остановить все</Button></>)}
     </PageHeader>
@@ -110,17 +133,17 @@ export function Autopilot() {
     <Problem message={monitor.error||action.error||channel?.error}/>
     {can('automatic.view')&&(!monitor.data&&!monitor.error?<Loading/>:<>
       <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
-        <MetricCard label={channel?'Мониторинг':'Активные каналы'} value={channel?Number(channel.active):monitor.data?.active_channels??null}
-          formatValue={channel?()=>channel.active?'Работает':'Остановлен':undefined} icon={<Bot/>}/>
+        <MetricCard label={channel?'Мониторинг':'Активные каналы'} value={channel?Number(monitoring):monitor.data?.active_channels??null}
+          formatValue={channel?()=>monitoring?'Работает':'Остановлен':undefined} icon={<Bot/>}/>
         <MetricCard label="Активные посты" value={(channel||monitor.data)?.active_posts_count??null} icon={<Activity/>}/>
         <MetricCard label="Доступные аккаунты" value={(channel||monitor.data)?.connected_accounts??null} icon={<RefreshAccounts reload={monitor.reload}/>}/>
         <MetricCard label={channel?'Последние просмотры':'Каналы'} value={channel?channel.views??null:monitor.data?.channel_count??null} icon={<Activity/>}/>
       </div>
-      {channel&&<Card title={name(channel.channel)} description={`Режим «${viewModeLabel(channel.view_mode)}»`} action={activeBadge(channel.active)}>
+      {channel&&<Card title={name(channel.channel)} description={`Режим «${viewModeLabel(channel.view_mode)}»`} action={activeBadge(monitoring)}>
         <div className="flex flex-wrap gap-2">
           <Badge variant="soft" color={channel.execute_plan?'success':'neutral'}>{channel.execute_plan?'Автовыполнение':'Наблюдение'}</Badge>
           {channel.subscribers_only&&<Badge variant="soft" color="info">Только подписчики{channel.subscriber_count!=null?' · '+channel.subscriber_count:''}</Badge>}
-          <span className="text-sm text-muted-foreground">Последняя проверка {moscow(channel.last_checked)}</span>
+          <span className="text-sm text-muted-foreground">Последняя проверка {moscow(channel.checked_at)}</span>
         </div>
         {can('automatic.settings')&&<ChannelSchedule key={channel.id} channel={channel} path={channelPath} refresh={monitor.reload}/>}
       </Card>}
@@ -142,7 +165,7 @@ export function Autopilot() {
     </Dialog>
     {can('automatic.settings')&&settings&&channel&&<ChannelSettings channel={channel} path={channelPath} close={()=>setSettings(false)} refresh={monitor.reload}
       remove={can('automatic.remove')?removeChannel:null}/>}
-    {can('automatic.view')&&detail&&channels.some(item=>item.id===detail.channelId)&&<PostDetail post={detail} close={()=>setPostDetail(null)}/>}
+    {can('automatic.view')&&detail&&channels.some(item=>item.id===detail.channelId)&&<PostDetail post={detail} serverNow={monitor.data?.server_now} offline={!!monitor.error} close={()=>setPostDetail(null)}/>}
     {can('automatic.test')&&testing&&channels.length>0&&<TestPost channels={channels} initialId={channel?.id} close={()=>setTesting(false)}/>}
     {canManageAgents&&agents&&<CommentAgents close={()=>setAgents(false)}/>}
   </>
@@ -489,14 +512,18 @@ function TestPost({channels,initialId,close}) {
   </Dialog>
 }
 
-function PostDetail({post,close}) {
+function PostDetail({post,serverNow,offline,close}) {
   const can=useCan()
   const [metric,setMetric]=useState('views')
-  const [now,setNow]=useState(Date.now)
+  const [now,setNow]=useState(()=>Date.parse(serverNow)||Date.now())
   useEffect(()=>{
-    const timer=setInterval(()=>setNow(Date.now()),1000)
+    const start=performance.now()
+    const server=Date.parse(serverNow)||Date.now()
+    setNow(server)
+    const timer=setInterval(()=>setNow(server+performance.now()-start),1000)
     return ()=>clearInterval(timer)
-  },[])
+  },[serverNow])
+  const stale=offline||now-Date.parse(serverNow)>15000
   const chart=metric==='views'?['model_view_hours','observed_view_hours','План просмотров']:['model_reaction_hours','observed_reaction_hours','План реакций']
   const observed=post[chart[1]]?.some(Number.isFinite)?post[chart[1]]:null
   const counter=metric==='views'?post.views:post.actual_reactions
@@ -518,19 +545,11 @@ function PostDetail({post,close}) {
       <div className="grid gap-2 sm:grid-cols-2">
         {actions.map(([key,label])=>{
           const action=progress(post,key)
-          const scheduled=[action.next_due_at,action.next_scheduled_at].find(time=>Date.parse(time)>now)
-          const seconds=Math.ceil((Date.parse(scheduled)-now)/1000)
-          const delay=(seconds>=3600?Math.floor(seconds/3600)+' ч ':'')+
-            (seconds>=60?Math.floor(seconds%3600/60)+' мин ':'')+seconds%60+' с'
-          const next=scheduled?'Следующее по плану через '+delay+' · '+moscow(scheduled,{dateStyle:'short',timeStyle:'medium'})+' МСК':
-            action.next_due_at?'Время по плану наступило · ждём запуска':null
+          const timing=stale?'Нет свежих данных · обновляем статус':actionTiming(post,key,action,now)
           return action?.target>0&&<div key={key} className="grid gap-2 rounded-lg border border-divider p-3 text-sm">
             <span className="flex justify-between gap-2">{label}<b>{action.done}/{action.target}</b></span>
             <Progress value={100*action.done/action.target} aria-label={label}/>
-            <span className="text-xs text-muted-foreground">{post.status==='deleted'?'Выполнение прекращено':
-              action.running?'Выполняется'+(scheduled?' · '+next:''):next||(
-                action.completed?'План выполнен':
-                key==='reactions'&&post.suggestion?.status==='pending'?'Готовится план реакций':'В ожидании: '+action.pending)} · ошибок: {action.errors}</span>
+            <span className="text-xs text-muted-foreground">{timing} · ошибок: {action.errors}</span>
           </div>
         })}
       </div>
